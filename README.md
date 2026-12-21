@@ -1,0 +1,47 @@
+# smll-be-vulkan
+
+The Vulkan backend for [SMLL](https://github.com/briar-systems/smll), the machine learning library for [Mach](https://github.com/briar-systems/mach). Add it to a project that should run on a GPU. SMLL alone runs on the CPU and does not depend on this package.
+
+## Use it
+
+In a project that already [depends on SMLL](https://github.com/briar-systems/smll/blob/main/doc/install.md):
+
+```sh
+mach dep add . smll_be_vk --git https://github.com/briar-systems/smll-be-vulkan
+```
+
+This also pins the Vulkan bindings and the shader library. The program links the system's Vulkan loader, which takes three changes to `mach.toml`:
+
+1. Add `env = "gnu"` to `[target.linux-x86_64]` and `[target.linux-aarch64]`, which lets a Linux target link system libraries.
+2. Add `link = ["vulkan-linux", "vulkan-windows", "vulkan-darwin"]` to your `[artifact.app]` table.
+3. Copy the three `[link.vulkan-*]` tables from [the Vulkan demo's manifest](https://github.com/briar-systems/smll/blob/main/demo/vulkan/mach.toml).
+
+[The demo's source](https://github.com/briar-systems/smll/blob/main/demo/vulkan/src/main.mach) shows the `vkGetInstanceProcAddr` declaration and how to open a device. SMLL's [device guide](https://github.com/briar-systems/smll/blob/main/doc/devices.md) covers placing tapes and models on it. On Linux a program that links system libraries starts no CPU worker threads until it installs a host-thread backend, as that guide explains.
+
+SMLL's demos use this backend for chat, training, images and speech.
+
+## What it does
+
+The backend requires Vulkan 1.1 and no optional device feature. It stores `single`, `half`, `bfloat` and `int32` tensors, and no `double`. Commands whose operands are all `int32` compute in exact 32-bit integers, and the 16-bit precisions pack two elements per word and compute in `single`. One device runs one command stream at a time.
+
+Tensors live in device-local memory, or in mapped memory on devices that share it with the host. Commands, zero fills and uploads are recorded into a ring of frames, each with its own command buffer, descriptor pool, staging range and fence, so a training step queues without host round trips until something is read back. Each frame tracks the buffers it has read and written and places a barrier only where a command depends on an earlier one. Buffers are bound to regions of shared 64 MiB memory blocks, so allocating a tensor rarely reaches the driver, and emptied blocks are kept up to a fixed budget.
+
+Elementwise operations, gathers and scatters use one invocation per output. Normalization and sparse cross-entropy process one row per workgroup. Affine LayerNorm first broadcasts the bias into the result, then the row kernel accumulates the scaled normalized values. Products run in a register-blocked kernel that keeps each invocation's outputs in registers and streams operand slabs through shared memory. Reductions and long contractions use one workgroup per output with a shared-memory tree, and split very long inner axes into two passes through a device scratch buffer.
+
+## Work on it
+
+```sh
+mach dep pull .
+mach build .
+mach test .
+```
+
+- [Device implementation](src/device.mach) · [Shader](src/compute.mach) · [Reference](doc/smll_be_vk/README.md)
+
+The unit tests need no GPU. SMLL's [Vulkan demo](https://github.com/briar-systems/smll/tree/main/demo/vulkan) checks every mode, every precision, hazard ordering, gradients, host callbacks and a full AdamW training run against the CPU. To run it against a change here, set its `[dep.smll_be_vk]` to `path` with your checkout and run `mach dep pull`.
+
+Edit API comments in `src/` and regenerate the reference with `mach doc .`. Contributions follow the [organization's guide](https://github.com/briar-systems/.github/blob/main/CONTRIBUTING.md).
+
+## License
+
+Released under the [MIT License](LICENSE).

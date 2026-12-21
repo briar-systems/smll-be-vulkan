@@ -77,7 +77,9 @@ version = "^10.21.1"
 pin = "7b40f5541ede9fb1c36299a13800495fca2a8304"
 
 [dep.smll]
-path = "../.."
+git = "https://github.com/briar-systems/smll"
+ref = "commit/2c7e7a14657c724c2cb6bffcf532d702f613979b"
+pin = "2c7e7a14657c724c2cb6bffcf532d702f613979b"
 
 [dep.vk]
 git = "https://github.com/briar-systems/mach-vk"
