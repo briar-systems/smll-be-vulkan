@@ -66,6 +66,9 @@ pub val ENTROPY_GRAD: u32 = 30;  # softmax minus the target indicator
 
 pub val ADAPTIVE: u32 = 31;  # normalized optimizer direction
 
+pub val Q4: u32 = 32;  # product with packed four-bit weights
+pub val Q8: u32 = 33;  # product with packed eight-bit weights
+
 pub val ROW:     u32 = 3;  # one workgroup per dense row
 pub val ELEMENT: u32 = 0;  # one invocation per output element
 pub val TILED:   u32 = 1;  # one product workgroup per output block, through the product entry point

@@ -15,6 +15,7 @@ use shader.atomic;
 use shader.math;
 use shader.sync;
 use A: smll.backend.activation;
+use P: smll.backend.packing;
 use L: smll_be_vk.layout;
 
 val WORKGROUP:              u32 = 2;
@@ -270,6 +271,68 @@ fun fold[T](value: T, p: Place, first: u32, last: u32, stride: u32) T {
     ret out;
 }
 
+fun packed() u1 {
+    ret s.op == L.Q4 || s.op == L.Q8;
+}
+
+# weight k of the packed row starting at word start
+fun weight(start: u32, k: u32) f32 {
+    val i: u32 = k % P.GROUP;
+    if (s.op == L.Q4) {
+        val block: u32 = start + k / P.GROUP * P.Q4_WORDS;
+        val byte:  u32 = i % P.HALF;
+        val shift: u32 = byte % P.PER_WORD * P.BYTE + i / P.HALF * P.NIBBLE;
+        val code:  u32 = (right.values[block + 1 + byte / P.PER_WORD] >> shift) & P.LOW;
+        ret right.values[block]:~f32 * (code:~i32 - P.Q4_ZERO)::f32;
+    }
+
+    val block: u32 = start + k / P.GROUP * P.Q8_WORDS;
+    val code:  u32 = (right.values[block + 1 + i / P.PER_WORD] >> (i % P.PER_WORD * P.BYTE)) & P.FULL;
+    ret right.values[block]:~f32 * (code:~i32 - P.Q8_ZERO)::f32;
+}
+
+# products of four activations from inner element k with the codes a word holds in the low bits of its bytes, unscaled
+fun decoded(a: u32, k: u32, bits: u32, mask: u32, zero: i32) f32 {
+    var out: f32 = 0.0;
+    var i:   u32 = 0;
+    for (i < P.PER_WORD) {
+        if (k + i < s.inner) { out = out + real(L.A, a + k + i) * (((bits >> (i * P.BYTE)) & mask):~i32 - zero)::f32; }
+        i = i + 1;
+    }
+    ret out;
+}
+
+# activations at p.a through the packed row at p.b, scaling a block at a time
+fun unpack(p: Place) f32 {
+    var out: f32 = 0.0;
+    var g:   u32 = 0;
+    for (g * P.GROUP < s.inner) {
+        val k:    u32 = g * P.GROUP;
+        var part: f32 = 0.0;
+        var w:    u32 = 0;
+        if (s.op == L.Q4) {
+            val block: u32 = p.b + g * P.Q4_WORDS;
+            for (w < P.HALF / P.PER_WORD) {
+                val bits: u32 = right.values[block + 1 + w];
+                val low:  f32 = decoded(p.a, k + w * P.PER_WORD, bits, P.LOW, P.Q4_ZERO);
+                part = part + low + decoded(p.a, k + P.HALF + w * P.PER_WORD, bits >> P.NIBBLE, P.LOW, P.Q4_ZERO);
+                w    = w + 1;
+            }
+            out = out + right.values[block]:~f32 * part;
+        }
+        or {
+            val block: u32 = p.b + g * P.Q8_WORDS;
+            for (w < P.GROUP / P.PER_WORD) {
+                part = part + decoded(p.a, k + w * P.PER_WORD, right.values[block + 1 + w], P.FULL, P.Q8_ZERO);
+                w    = w + 1;
+            }
+            out = out + right.values[block]:~f32 * part;
+        }
+        g = g + 1;
+    }
+    ret out;
+}
+
 fun empty[T]() T {
     var out: T = 0i32::T;
     $if ($type_of(out) == i32) {
@@ -415,6 +478,7 @@ fun element[T]() {
     if (s.op == L.GATHER) {
         store[T](p.y, load[T](L.A, p.a + right.values[p.b] * s.astep));
     }
+    or (packed()) { store_real(p.y, unpack(p)); }
     or (s.op == L.PRODUCT || s.op == L.SUM || s.op == L.MAXIMUM) {
         store[T](p.y, fold[T](empty[T](), p, 0, s.inner, 1));
     }
@@ -425,6 +489,15 @@ fun element[T]() {
 rec Slabs {
     a: [LOADS]u32;
     b: [LOADS]u32;
+}
+
+# element k along the contraction of the right operand's column at b
+fun factor[T](b: u32, k: u32) T {
+    val x: T = 0i32::T;
+    $if ($type_of(x) == f32) {
+        if (packed()) { ret weight(b, k); }
+    }
+    ret load[T](L.B, b + k * s.bstep);
 }
 
 # read the slabs starting at inner element k into registers, zero beyond the operands.
@@ -454,7 +527,7 @@ fun fetch[T](into: *Slabs, a: u32, b: u32, r0: u32, c0: u32, k: u32) {
             kk = n % block_k;
         }
         var v: T = 0i32::T;
-        if (c0 + c < s.d3 && k + kk < s.inner) { v = load[T](L.B, b + (k + kk) * s.bstep + (c0 + c) * s.b3); }
+        if (c0 + c < s.d3 && k + kk < s.inner) { v = factor[T](b + (c0 + c) * s.b3, k + kk); }
         into.b[t] = v:~u32;
         t         = t + 1;
     }
