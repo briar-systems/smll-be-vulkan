@@ -1,6 +1,6 @@
 [project]
 id = "smll_be_vk"
-version = "0.2.0"
+version = "0.3.0"
 mach = "^8.23.0"
 src = "src"
 work = "out/{target.name}/{profile.name}"
@@ -142,13 +142,13 @@ simd = "scalarize"
 
 [dep.std]
 git = "https://github.com/briar-systems/mach-std"
-version = "^10.21.1"
-pin = "7b40f5541ede9fb1c36299a13800495fca2a8304"
+version = "^10.23.0"
+pin = "4189632cdc0478fc476bfc87ce28f25517663b80"
 
 [dep.smll]
 git = "https://github.com/briar-systems/smll"
-version = "^0.2.0"
-pin = "de1ea945e3cb05442321b698a9c4b97c2224c121"
+version = "^0.3.0"
+pin = "851a6969659aab9e96a9794444bdc162fb8bdeb0"
 
 [dep.vk]
 git = "https://github.com/briar-systems/mach-vk"
