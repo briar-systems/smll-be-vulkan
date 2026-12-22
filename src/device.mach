@@ -1176,10 +1176,10 @@ fun reserve(d: *Device, bytes: usize) u1 {
     ret 1;
 }
 
-# replace the storage code of one binding
+# replace the storage code of one binding, and whether it shares the output buffer
 fun retype(types: u32, binding: u32, code: u32) u32 {
     val shift: u32 = binding * L.TYPE_WIDTH;
-    ret (types & ~(L.TYPE_MASK << shift)) | (code << shift);
+    ret (types & ~((L.TYPE_MASK | L.ALIASED) << shift)) | (code << shift);
 }
 
 # storage codes of a kernel that reads only its first input, which then picks the kernel

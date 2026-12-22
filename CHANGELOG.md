@@ -9,6 +9,10 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+### Fixed
+
+- The maxima of windows and the probabilities of scores without added terms run in the kernels made for `half` and `bfloat`, and no longer in the slower ones for operands of different precisions. On an RTX 2080 SUPER, the maxima of 3 by 3 windows with stride 2 over 16 images of 64 channels at 112 by 112 take 0.32 ms instead of 0.38 in `half` and 0.21 instead of 0.33 in `bfloat`.
+
 ## [0.2.0] - 2026-12-22
 
 Runs the commands SMLL 0.2.0 added for convolutions, scales and shifts, softmax and pooling in kernels of their own. On an RTX 2080 SUPER, SmolLM2-135M in `bfloat` writes 124 tokens a second instead of 60.
