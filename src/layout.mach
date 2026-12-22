@@ -87,6 +87,8 @@ pub val Q8: u32 = 33;  # product with packed eight-bit weights
 
 pub val CONVOLVE: u32 = 34;  # sweep of filters over a source, see Sweep
 
+pub val AFFINE: u32 = 35;  # scale and shift, both read from the second input
+
 pub val ELEMENT: u32 = 0;  # one invocation per output element
 pub val GROUPED: u32 = 1;  # one workgroup per output and inner chunk
 pub val ROW:     u32 = 2;  # one workgroup per dense row
@@ -138,7 +140,7 @@ pub val INTEGER: u32 = 1;  # exact two's complement arithmetic over int32 operan
 # b1:     second input stride along d1
 # b2:     second input stride along d2
 # b3:     second input stride along d3
-# bstep:  second input stride along the inner axis
+# bstep:  second input stride along the inner axis, or from a scale to its shift
 # y:      output offset
 # y0:     output stride along d0
 # y1:     output stride along d1

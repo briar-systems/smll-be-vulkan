@@ -73,6 +73,7 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `Q4` | `u32` | `32` | product with packed four-bit weights |
 | `Q8` | `u32` | `33` | product with packed eight-bit weights |
 | `CONVOLVE` | `u32` | `34` | sweep of filters over a source, see Sweep |
+| `AFFINE` | `u32` | `35` | scale and shift, both read from the second input |
 | `ELEMENT` | `u32` | `0` | one invocation per output element |
 | `GROUPED` | `u32` | `1` | one workgroup per output and inner chunk |
 | `ROW` | `u32` | `2` | one workgroup per dense row |
@@ -184,7 +185,7 @@ push constants in physical elements, mirroring the backend command
 | `b1` | `u32` | second input stride along d1 |
 | `b2` | `u32` | second input stride along d2 |
 | `b3` | `u32` | second input stride along d3 |
-| `bstep` | `u32` | second input stride along the inner axis |
+| `bstep` | `u32` | second input stride along the inner axis, or from a scale to its shift |
 | `y` | `u32` | output offset |
 | `y0` | `u32` | output stride along d0 |
 | `y1` | `u32` | output stride along d1 |
