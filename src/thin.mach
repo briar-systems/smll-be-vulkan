@@ -13,6 +13,7 @@ use W: smll_be_vk.walk;
 #[gpu.spec(0)]
 var block_m: u32 = 4;
 
+#[relax("float-contract")]
 fun four(x: f32) f32x4 {
     ret f32x4{x, x, x, x};
 }
@@ -24,16 +25,19 @@ rec Row {
     live: u32;
 }
 
+#[relax("float-contract")]
 fun row(p: L.Sweep, at: W.Seat, deep: u32, down: i32) Row {
     val y: u32 = (at.y + down):~u32;
     ret Row{base: at.base + deep + y * p.y.source + at.x:~u32 * p.x.source, x: at.x, live: (at.live != 0 && y < p.y.extent)::u32};
 }
 
+#[relax("float-contract")]
 fun load($code: u32, p: L.Sweep, r: Row, along: i32, step: u32) f32 {
     if (r.live == 0 || (r.x + along):~u32 >= p.x.extent) { ret 0.0; }
     ret W.source(code, r.base + step);
 }
 
+#[relax("float-contract")]
 fun save(p: L.Sweep, b: W.Part, m: u32, j: u32, value: f32x4) {
     val spot: W.Spot = W.spot(p, b, j);
     if (spot.live == 0) { ret; }
@@ -47,6 +51,7 @@ fun save(p: L.Sweep, b: W.Part, m: u32, j: u32, value: f32x4) {
 }
 
 # weights of one tap for the maps of an invocation
+#[relax("float-contract")]
 fun weights($code: u32, p: L.Sweep, i: u32, maps: u32) f32x4 {
     if (block_m == 1) { ret four(W.filter(code, i)); }
     var w: f32x4 = four(0.0);
@@ -57,6 +62,7 @@ fun weights($code: u32, p: L.Sweep, i: u32, maps: u32) f32x4 {
     ret w;
 }
 
+#[relax("float-contract")]
 fun thin($code: u32) {
     val p:    L.Sweep = W.plan;
     val turn: u32     = (p.planes * p.y.places * p.x.places + L.RUN - 1) / L.RUN;
@@ -120,24 +126,28 @@ fun thin($code: u32) {
     save(p, b, m, j + 3 * turn, a3);
 }
 
+#[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.GROUP, 1, 1)]
 fun single() {
     thin(L.SINGLE);
 }
 
+#[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.GROUP, 1, 1)]
 fun half() {
     thin(L.HALF);
 }
 
+#[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.GROUP, 1, 1)]
 fun bfloat() {
     thin(L.BFLOAT);
 }
 
+#[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.GROUP, 1, 1)]
 fun mixed() {

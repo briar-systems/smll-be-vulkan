@@ -338,6 +338,7 @@ fun main() {
 }
 
 # a scale and shift apart from the other elementwise work, whose tests of the operation would cost it time
+#[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.TILE, L.TILE, 1)]
 fun affine() {

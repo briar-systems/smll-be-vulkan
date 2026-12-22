@@ -17,6 +17,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 ### Changed
 
 - SMLL at or after [a9a4397](https://github.com/briar-systems/smll/commit/a9a439743cdd797406852610ab63d35ff9cdcad0) is required.
+- The kernels of products, convolutions and the scale and shift state that a multiplication and an addition may round once. Drivers did this already, because the compiler did not forbid it. The statement keeps their speed with a compiler that does ([#16](https://github.com/briar-systems/smll-be-vulkan/issues/16)).
 - A pipeline is built when a command first needs it. Opening a device is quicker, and the first use of each kernel takes longer where the driver has no cached build of it.
 
 ## [0.1.1] - 2026-12-22

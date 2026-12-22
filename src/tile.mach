@@ -42,11 +42,13 @@ rec Slabs {
     b: [LOADS]u32;
 }
 
+#[relax("float-contract")]
 fun packed() u1 {
     ret s.op == L.Q4 || s.op == L.Q8;
 }
 
 # weight k of the packed row starting at word start
+#[relax("float-contract")]
 fun weight(start: u32, k: u32) f32 {
     val i: u32 = k % P.GROUP;
     if (s.op == L.Q4) {
@@ -63,6 +65,7 @@ fun weight(start: u32, k: u32) f32 {
 }
 
 # element k along the contraction of the right operand's column at b
+#[relax("float-contract")]
 fun factor[T](b: u32, k: u32) T {
     val x: T = 0i32::T;
     $if ($type_of(x) == f32) {
@@ -73,6 +76,7 @@ fun factor[T](b: u32, k: u32) T {
 
 # read the slabs starting at inner element k into registers, zero beyond the operands.
 # contiguous operands load along their contiguous axis
+#[relax("float-contract")]
 fun fetch[T](into: *Slabs, a: u32, b: u32, r0: u32, c0: u32, k: u32) {
     var t: u32 = 0;
     for (t < block_m * block_k / L.THREADS) {
@@ -105,6 +109,7 @@ fun fetch[T](into: *Slabs, a: u32, b: u32, r0: u32, c0: u32, k: u32) {
 }
 
 # write fetched slabs into the panels, in the same placement fetch read them
+#[relax("float-contract")]
 fun stage(from: *Slabs) {
     var t: u32 = 0;
     for (t < block_m * block_k / L.THREADS) {
@@ -135,6 +140,7 @@ fun stage(from: *Slabs) {
 # one output block of one batch. both operands are staged a slab at a time through workgroup memory, the next
 # slab loading into registers while the current one is multiplied, and each invocation accumulates a block of
 # outputs spread across the tile so neighbours read and write neighbours
+#[relax("float-contract")]
 fun blocked[T]() {
     val tx: u32 = lane % (block_n / thread_n);
     val ty: u32 = lane / (block_n / thread_n);
@@ -198,6 +204,7 @@ fun blocked[T]() {
     }
 }
 
+#[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.THREADS, 1, 1)]
 fun product() {

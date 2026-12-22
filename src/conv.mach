@@ -50,6 +50,7 @@ rec Cursor {
     t: W.Tap;
 }
 
+#[relax("float-contract")]
 fun filters($code: u32, p: L.Sweep, b: W.Part, base: u32, maps: u32, by: W.Tap, c: *Cursor, into: *Slabs) {
     val at: u32 = base + c.t.deep * p.filter.deep + c.t.v * p.y.every * p.y.filter + c.t.u * p.x.every * p.x.filter;
     var i:  u32 = 0;
@@ -64,6 +65,7 @@ fun filters($code: u32, p: L.Sweep, b: W.Part, base: u32, maps: u32, by: W.Tap, 
     c.t = W.after(b, c.t, by);
 }
 
+#[relax("float-contract")]
 fun pixels($code: u32, p: L.Sweep, b: W.Part, at: W.Seat, by: W.Tap, c: *Cursor, into: *Slabs) {
     var i: u32 = 0;
     for (i < block_k * block_n / L.THREADS) {
@@ -81,6 +83,7 @@ fun pixels($code: u32, p: L.Sweep, b: W.Part, at: W.Seat, by: W.Tap, c: *Cursor,
 }
 
 # as pixels, for the same contracted element at several places
+#[relax("float-contract")]
 fun column($code: u32, p: L.Sweep, b: W.Part, at: *Seats, by: W.Tap, c: *Cursor, into: *Slabs) {
     val depth: u32 = c.t.deep * p.source.deep;
     var i:     u32 = 0;
@@ -98,6 +101,7 @@ fun column($code: u32, p: L.Sweep, b: W.Part, at: *Seats, by: W.Tap, c: *Cursor,
     c.t = W.after(b, c.t, by);
 }
 
+#[relax("float-contract")]
 fun stage(from: *Slabs) {
     val across: u32 = block_m + PAD;
     val along:  u32 = block_n + PAD;
@@ -121,6 +125,7 @@ fun stage(from: *Slabs) {
     }
 }
 
+#[relax("float-contract")]
 fun sweep($code: u32) {
     val p:    L.Sweep = W.plan;
     val area: u32     = p.planes * p.y.places * p.x.places;
@@ -220,24 +225,28 @@ fun sweep($code: u32) {
     }
 }
 
+#[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.THREADS, 1, 1)]
 fun single() {
     sweep(L.SINGLE);
 }
 
+#[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.THREADS, 1, 1)]
 fun half() {
     sweep(L.HALF);
 }
 
+#[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.THREADS, 1, 1)]
 fun bfloat() {
     sweep(L.BFLOAT);
 }
 
+#[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.THREADS, 1, 1)]
 fun mixed() {
