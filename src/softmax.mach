@@ -1,0 +1,385 @@
+# rows of probabilities and their gradient
+#
+# a row belongs to a workgroup, whose neighbouring invocations take neighbouring pairs of elements, placed so that a pair
+# fills a word of 16-bit storage. a strip of the row fits the registers of the workgroup, so a row of one strip is read
+# once. rows that fit one invocation belong to one each, and a long row is shared by several workgroups in two passes
+
+use shader.math;
+use L: smll_be_vk.layout;
+use smll_be_vk.operand.Place;
+use smll_be_vk.operand.barrier;
+use smll_be_vk.operand.element;
+use smll_be_vk.operand.group;
+use smll_be_vk.operand.groups;
+use smll_be_vk.operand.lane;
+use smll_be_vk.operand.output;
+use smll_be_vk.operand.place;
+use smll_be_vk.operand.s;
+use smll_be_vk.operand.storage;
+use smll_be_vk.operand.store_pair;
+use smll_be_vk.operand.store_real;
+
+val PAIRS: u32 = L.HELD / 2;  # pairs of a strip an invocation holds
+val RADIX: u32 = 8;           # partial results settled together, whose square is the workgroup
+
+val NEG_INFINITY: u32 = 0xff800000;
+val NAN:          u32 = 0x7fc00000;
+val INVALID:      u32 = 0xffffffff;
+
+# L.SCORES, L.BIASED or L.GRADIENT
+#[gpu.spec(0)]
+var kind: u32 = 0;
+# L.WHOLE, L.LONE, L.MEASURE, or L.SETTLE in the entry points that join
+#[gpu.spec(1)]
+var way: u32 = 0;
+
+# peak and sum of every part of every shared row, parts of a row being neighbours
+rec Masses {
+    values: []u32;
+}
+
+#[gpu.storage(1, 1, "readonly")]
+var masses: Masses;
+
+# greatest score of some elements and the sum of the exponentials of their distances from it
+rec Mass {
+    peak: f32;
+    sum:  f32;
+}
+
+# what an invocation holds of a strip
+rec Held {
+    at: [L.HELD]f32;
+}
+
+#[gpu.shared]
+var peaks: [L.GROUP]f32;
+#[gpu.shared]
+var sums:  [L.GROUP]f32;
+
+fun masked(x: f32) u1 {
+    ret x:~u32 == NEG_INFINITY;
+}
+
+# the exponential of x less a peak, zero for negative infinity whatever the peak is
+fun power(x: f32, peak: f32) f32 {
+    if (masked(x)) { ret 0.0; }
+    ret math.exp(x - peak);
+}
+
+fun join(a: Mass, b: Mass) Mass {
+    if (b.peak > a.peak) { ret Mass{peak: b.peak, sum: a.sum * power(a.peak, b.peak) + b.sum}; }
+    ret Mass{peak: a.peak, sum: a.sum + b.sum * power(b.peak, a.peak)};
+}
+
+# the mass of the whole workgroup from that of each invocation
+fun gather(own: Mass) Mass {
+    peaks[lane] = own.peak;
+    sums[lane]  = own.sum;
+    barrier();
+
+    if (lane < RADIX) {
+        var part: Mass = own;
+        var i:    u32  = 1;
+        for (i < RADIX) {
+            val at: u32 = lane + i * RADIX;
+            part = join(part, Mass{peak: peaks[at], sum: sums[at]});
+            i    = i + 1;
+        }
+        peaks[lane] = part.peak;
+        sums[lane]  = part.sum;
+    }
+    barrier();
+
+    var all: Mass = Mass{peak: peaks[0], sum: sums[0]};
+    var i:   u32  = 1;
+    for (i < RADIX) {
+        all = join(all, Mass{peak: peaks[i], sum: sums[i]});
+        i   = i + 1;
+    }
+    ret all;
+}
+
+# where a row begins and how its elements fall to the pairs
+# ---
+# at:   first element of every operand
+# lead: elements of the first pair before the row
+# seen: elements that are not hidden
+# from: first strip this invocation takes part in
+# to:   strip after the last one
+rec Row {
+    at:   Place;
+    lead: u32;
+    seen: u32;
+    from: u32;
+    to:   u32;
+}
+
+# element of the row that comes first in pair j of this invocation in strip t, wrapping where the row has not begun
+fun first(r: Row, t: u32, j: u32) u32 {
+    if (way == L.LONE) { ret t * L.HELD + 2 * j - r.lead; }
+    ret t * L.STRIP + 2 * (j * L.GROUP + lane) - r.lead;
+}
+
+# strips that hold the first n elements of a row
+fun strips(r: Row, n: u32) u32 {
+    if (way == L.LONE) { ret (n + r.lead + L.HELD - 1) / L.HELD; }
+    ret (n + r.lead + L.STRIP - 1) / L.STRIP;
+}
+
+fun least(a: u32, b: u32) u32 {
+    if (a < b) { ret a; }
+    ret b;
+}
+
+# workgroups that share a row
+fun parts() u32 {
+    if (way == L.MEASURE || way == L.SETTLE) { ret s.inner / (s.ystep * L.STRIP) + 1; }
+    ret 1;
+}
+
+# the mass of the row in part index from what this invocation found, or from what every part left
+#
+# a pipeline names every buffer its entry point may reach, so only the entry points that join reach the masses
+# ---
+# joins: whether every part left its mass in scratch
+# index: number of the part among those of every row
+# own:   mass of the elements this invocation holds
+fun total($joins: u1, index: u32, own: Mass) Mass {
+    $if (joins) {
+        val count: u32  = parts();
+        val row:   u32  = index - index % count;
+        var some:  Mass = Mass{peak: NEG_INFINITY:~f32};
+        var i:     u32  = lane;
+        for (i < count) {
+            val at: u32 = 2 * (row + i);
+            some = join(some, Mass{peak: masses.values[at]:~f32, sum: masses.values[at + 1]:~f32});
+            i    = i + L.GROUP;
+        }
+        ret gather(some);
+    }
+    $or {
+        if (way == L.LONE) { ret own; }
+        ret gather(own);
+    }
+}
+
+fun leave(index: u32, m: Mass) {
+    if (lane != 0) { ret; }
+    output.values[2 * index]     = m.peak:~u32;
+    output.values[2 * index + 1] = m.sum:~u32;
+}
+
+fun score($code: u32, r: Row, k: u32) f32 {
+    if (k >= r.seen) { ret NEG_INFINITY:~f32; }
+    val z: f32 = element(code, L.A, r.at.a + k) * s.chunk:~f32;
+    if (kind != L.BIASED) { ret z; }
+    ret z + element(code, L.B, r.at.b + k * s.bstep);
+}
+
+fun scores($code: u32, r: Row, t: u32, z: *Held) {
+    var j: u32 = 0;
+    for (j < PAIRS) {
+        val k: u32 = first(r, t, j);
+        z.at[2 * j]     = score(code, r, k);
+        z.at[2 * j + 1] = score(code, r, k + 1);
+        j               = j + 1;
+    }
+}
+
+# store the results this invocation holds of strip t
+fun save(r: Row, t: u32, z: *Held) {
+    var j: u32 = 0;
+    for (j < PAIRS) {
+        val k: u32 = first(r, t, j);
+        if (k < s.inner && k + 1 < s.inner) { store_pair(r.at.y + k, z.at[2 * j], z.at[2 * j + 1]); }
+        or (k < s.inner)                    { store_real(r.at.y + k, z.at[2 * j]); }
+        or (k + 1 < s.inner)                { store_real(r.at.y + k + 1, z.at[2 * j + 1]); }
+        j = j + 1;
+    }
+}
+
+# replace scores by the exponentials of their distances from the greatest one
+fun raise(z: *Held) Mass {
+    var m: Mass = Mass{peak: NEG_INFINITY:~f32};
+    var i: u32  = 0;
+    for (i < L.HELD) {
+        if (z.at[i] > m.peak) { m.peak = z.at[i]; }
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < L.HELD) {
+        var e: f32 = 0.0;
+        if (!masked(z.at[i])) { e = math.exp(z.at[i] - m.peak); }
+        z.at[i] = e;
+        m.sum   = m.sum + e;
+        i       = i + 1;
+    }
+    ret m;
+}
+
+fun distribute($code: u32, $joins: u1, index: u32, r: Row) {
+    var z:    Held;
+    var own:  Mass = Mass{peak: NEG_INFINITY:~f32};
+    val seen: u32  = least(r.to, strips(r, r.seen));
+    var t:    u32  = r.from;
+    for (way != L.SETTLE && t < seen) {
+        scores(code, r, t, ?z);
+        own = join(own, raise(?z));
+        t   = t + 1;
+    }
+
+    val all: Mass = total(joins, index, own);
+    if (way == L.MEASURE) {
+        leave(index, all);
+        ret;
+    }
+
+    val again: u1  = way == L.SETTLE || seen > r.from + 1;
+    val end:   u32 = least(r.to, strips(r, s.inner));
+    # a device may take zero times nan for zero, so a row that hides every element is told apart
+    val empty: u1  = masked(all.peak);
+    val share: f32 = 1.0 / all.sum;
+
+    t = r.from;
+    for (t < end) {
+        var part: Mass = own;
+        if (again) {
+            scores(code, r, t, ?z);
+            part = raise(?z);
+        }
+        val scale: f32 = power(part.peak, all.peak) * share;
+        var j:     u32 = 0;
+        for (j < L.HELD) {
+            if (first(r, t, j / 2) + j % 2 >= r.seen) { z.at[j] = 0.0; }
+            or (empty)                                { z.at[j] = NAN:~f32; }
+            or                                        { z.at[j] = z.at[j] * scale; }
+            j = j + 1;
+        }
+        save(r, t, ?z);
+        t = t + 1;
+    }
+}
+
+fun pairs($code: u32, r: Row, t: u32, p: *Held, g: *Held) {
+    var j: u32 = 0;
+    for (j < L.HELD) {
+        val k: u32 = first(r, t, j / 2) + j % 2;
+        p.at[j] = 0.0;
+        g.at[j] = 0.0;
+        if (k < s.inner) {
+            p.at[j] = element(code, L.A, r.at.a + k);
+            g.at[j] = element(code, L.B, r.at.b + k);
+        }
+        j = j + 1;
+    }
+}
+
+fun derive($code: u32, $joins: u1, index: u32, r: Row) {
+    var p:   Held;
+    var g:   Held;
+    var own: Mass;
+    val end: u32 = least(r.to, strips(r, s.inner));
+    var t:   u32 = r.from;
+    for (way != L.SETTLE && t < end) {
+        pairs(code, r, t, ?p, ?g);
+        var part: f32 = 0.0;
+        var i:    u32 = 0;
+        for (i < L.HELD) {
+            part = part + p.at[i] * g.at[i];
+            i    = i + 1;
+        }
+        own.sum = own.sum + part;
+        t       = t + 1;
+    }
+
+    val all: Mass = total(joins, index, own);
+    if (way == L.MEASURE) {
+        leave(index, all);
+        ret;
+    }
+
+    val again: u1 = way == L.SETTLE || end > r.from + 1;
+    t = r.from;
+    for (t < end) {
+        if (again) { pairs(code, r, t, ?p, ?g); }
+        var i: u32 = 0;
+        for (i < L.HELD) {
+            p.at[i] = p.at[i] * (g.at[i] - all.sum);
+            i       = i + 1;
+        }
+        save(r, t, ?p);
+        t = t + 1;
+    }
+}
+
+fun row($code: u32, $joins: u1) {
+    var index: u32 = group[1] * groups[0] + group[0];
+    if (way == L.LONE) { index = index * L.GROUP + lane; }
+    val number: u32 = index / parts();
+    if (number >= s.d0 * s.d1 * s.d2) { ret; }
+
+    var r: Row = Row{at: place(number), seen: s.inner, to: INVALID};
+    if (storage(L.Y) != L.SINGLE) { r.lead = r.at.y % 2; }
+    if (way == L.MEASURE || way == L.SETTLE) {
+        r.from = index % parts() * s.ystep;
+        r.to   = r.from + s.ystep;
+    }
+    if (kind == L.GRADIENT) {
+        derive(code, joins, index, r);
+        ret;
+    }
+
+    # each row of a matrix sees one element more than the row before it
+    r.seen = least(s.inner, s.chunks + number % s.d2);
+    distribute(code, joins, index, r);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun single() {
+    row(L.SINGLE, 0);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun half() {
+    row(L.HALF, 0);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun bfloat() {
+    row(L.BFLOAT, 0);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun mixed() {
+    row(L.MIXED, 0);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun joined_single() {
+    row(L.SINGLE, 1);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun joined_half() {
+    row(L.HALF, 1);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun joined_bfloat() {
+    row(L.BFLOAT, 1);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun joined_mixed() {
+    row(L.MIXED, 1);
+}

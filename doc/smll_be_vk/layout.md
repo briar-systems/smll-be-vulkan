@@ -37,6 +37,28 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `NARROW_DEEP` | `Blocking` | `Blocking{...}` |  |
 | `SINGLY` | `Blocking` | `Blocking{...}` | maps of an untiled sweep's invocation, which uses no other field |
 | `FEWER` | `Blocking` | `Blocking{...}` |  |
+| `HELD` | `u32` | `16` | elements of a row an invocation of the softmax kernels holds |
+| `STRIP` | `u32` | `HELD * GROUP` | elements of a row a workgroup of them holds |
+| `SCORES` | `u32` | `0` | what a row of the softmax kernels is |
+| `BIASED` | `u32` | `1` | scores and the terms added to them |
+| `GRADIENT` | `u32` | `2` | probabilities and their gradient |
+| `WHOLE` | `u32` | `0` | what computes a row of the softmax kernels |
+| `LONE` | `u32` | `1` | one invocation |
+| `MEASURE` | `u32` | `2` | several workgroups, each first leaving in scratch what its part adds to the row |
+| `SETTLE` | `u32` | `3` | the same workgroups, joining what all of them left |
+| `WAYS` | `u32` | `4` |  |
+| `SCORES_WHOLE` | `Blocking` | `Blocking{...}` | specializations of the softmax kernels, what a row is in m and what computes it in n, which use no other field |
+| `SCORES_LONE` | `Blocking` | `Blocking{...}` |  |
+| `SCORES_MEASURE` | `Blocking` | `Blocking{...}` |  |
+| `SCORES_SETTLE` | `Blocking` | `Blocking{...}` |  |
+| `BIASED_WHOLE` | `Blocking` | `Blocking{...}` |  |
+| `BIASED_LONE` | `Blocking` | `Blocking{...}` |  |
+| `BIASED_MEASURE` | `Blocking` | `Blocking{...}` |  |
+| `BIASED_SETTLE` | `Blocking` | `Blocking{...}` |  |
+| `GRADIENT_WHOLE` | `Blocking` | `Blocking{...}` |  |
+| `GRADIENT_LONE` | `Blocking` | `Blocking{...}` |  |
+| `GRADIENT_MEASURE` | `Blocking` | `Blocking{...}` |  |
+| `GRADIENT_SETTLE` | `Blocking` | `Blocking{...}` |  |
 | `RUN` | `u32` | `4` | places an invocation of the untiled sweep settles |
 | `FILL` | `u32` | `0` | alpha everywhere |
 | `COPY` | `u32` | `1` | identity |
@@ -74,6 +96,8 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `Q8` | `u32` | `33` | product with packed eight-bit weights |
 | `CONVOLVE` | `u32` | `34` | sweep of filters over a source, see Sweep |
 | `AFFINE` | `u32` | `35` | scale and shift, both read from the second input |
+| `SOFTMAX` | `u32` | `36` | probabilities of a row of scores |
+| `SOFTMAX_GRAD` | `u32` | `37` | gradient of the scores from the probabilities and their gradient |
 | `ELEMENT` | `u32` | `0` | one invocation per output element |
 | `GROUPED` | `u32` | `1` | one workgroup per output and inner chunk |
 | `ROW` | `u32` | `2` | one workgroup per dense row |
@@ -170,8 +194,8 @@ push constants in physical elements, mirroring the backend command
 | `d1` | `u32` | second extent |
 | `d2` | `u32` | third extent, product rows |
 | `d3` | `u32` | innermost extent, product columns |
-| `chunk` | `u32` | inner elements per workgroup in grouped mode, epsilon bits in row mode, invocations per output in the vector kernels, or per lot of outputs in their columns entry |
-| `chunks` | `u32` | workgroups per output in grouped mode |
+| `chunk` | `u32` | inner elements per workgroup in grouped mode, epsilon bits in row mode, invocations per output in the vector kernels, or per lot of outputs in their columns entry, bits of the scale of a softmax |
+| `chunks` | `u32` | workgroups per output in grouped mode, elements the first row of each matrix sees in a softmax |
 | `alpha` | `u32` | bits of the result scale or fill value, binary32 for real and two's complement for integer arithmetic |
 | `beta` | `u32` | bits of the previous output scale, encoded like alpha |
 | `a` | `u32` | first input offset |
@@ -191,7 +215,7 @@ push constants in physical elements, mirroring the backend command
 | `y1` | `u32` | output stride along d1 |
 | `y2` | `u32` | output stride along d2 |
 | `y3` | `u32` | output stride along d3 |
-| `ystep` | `u32` | output stride per inner chunk, or per row for scatter |
+| `ystep` | `u32` | output stride per inner chunk, or per row for scatter, or strips of a softmax row per workgroup that shares it |
 
 ### Axis
 

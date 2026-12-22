@@ -270,7 +270,7 @@ fun row_fold(x: f32, maximum: u1) f32 {
 
 fun row() {
     val index: u32 = group[1] * groups[0] + group[0];
-    if (index >= s.d2) { ret; }
+    if (index >= s.d0 * s.d1 * s.d2) { ret; }
     val p:      Place = place(index);
     val loss:   u1    = s.op == L.ENTROPY || s.op == L.ENTROPY_GRAD;
     var center: f32   = 0.0;

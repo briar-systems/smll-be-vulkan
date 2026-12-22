@@ -43,6 +43,35 @@ pub val NARROW_DEEP: Blocking = Blocking{m: 32, n: 128, k: 8, rows: 4, cols: 4, 
 pub val SINGLY: Blocking = Blocking{m: 1};
 pub val FEWER:  Blocking = Blocking{m: 4};
 
+pub val HELD:  u32 = 16;            # elements of a row an invocation of the softmax kernels holds
+pub val STRIP: u32 = HELD * GROUP;  # elements of a row a workgroup of them holds
+
+# what a row of the softmax kernels is
+pub val SCORES:   u32 = 0;  # scores alone
+pub val BIASED:   u32 = 1;  # scores and the terms added to them
+pub val GRADIENT: u32 = 2;  # probabilities and their gradient
+
+# what computes a row of the softmax kernels
+pub val WHOLE:   u32 = 0;  # one workgroup
+pub val LONE:    u32 = 1;  # one invocation
+pub val MEASURE: u32 = 2;  # several workgroups, each first leaving in scratch what its part adds to the row
+pub val SETTLE:  u32 = 3;  # the same workgroups, joining what all of them left
+pub val WAYS:    u32 = 4;
+
+# specializations of the softmax kernels, what a row is in m and what computes it in n, which use no other field
+pub val SCORES_WHOLE:     Blocking = Blocking{m: SCORES, n: WHOLE};
+pub val SCORES_LONE:      Blocking = Blocking{m: SCORES, n: LONE};
+pub val SCORES_MEASURE:   Blocking = Blocking{m: SCORES, n: MEASURE};
+pub val SCORES_SETTLE:    Blocking = Blocking{m: SCORES, n: SETTLE};
+pub val BIASED_WHOLE:     Blocking = Blocking{m: BIASED, n: WHOLE};
+pub val BIASED_LONE:      Blocking = Blocking{m: BIASED, n: LONE};
+pub val BIASED_MEASURE:   Blocking = Blocking{m: BIASED, n: MEASURE};
+pub val BIASED_SETTLE:    Blocking = Blocking{m: BIASED, n: SETTLE};
+pub val GRADIENT_WHOLE:   Blocking = Blocking{m: GRADIENT, n: WHOLE};
+pub val GRADIENT_LONE:    Blocking = Blocking{m: GRADIENT, n: LONE};
+pub val GRADIENT_MEASURE: Blocking = Blocking{m: GRADIENT, n: MEASURE};
+pub val GRADIENT_SETTLE:  Blocking = Blocking{m: GRADIENT, n: SETTLE};
+
 pub val RUN: u32 = 4;  # places an invocation of the untiled sweep settles
 
 pub val FILL:    u32 = 0;   # alpha everywhere
@@ -89,6 +118,9 @@ pub val CONVOLVE: u32 = 34;  # sweep of filters over a source, see Sweep
 
 pub val AFFINE: u32 = 35;  # scale and shift, both read from the second input
 
+pub val SOFTMAX:      u32 = 36;  # probabilities of a row of scores
+pub val SOFTMAX_GRAD: u32 = 37;  # gradient of the scores from the probabilities and their gradient
+
 pub val ELEMENT: u32 = 0;  # one invocation per output element
 pub val GROUPED: u32 = 1;  # one workgroup per output and inner chunk
 pub val ROW:     u32 = 2;  # one workgroup per dense row
@@ -125,8 +157,8 @@ pub val INTEGER: u32 = 1;  # exact two's complement arithmetic over int32 operan
 # d2:     third extent, product rows
 # d3:     innermost extent, product columns
 # chunk:  inner elements per workgroup in grouped mode, epsilon bits in row mode, invocations per output in the vector
-#         kernels, or per lot of outputs in their columns entry
-# chunks: workgroups per output in grouped mode
+#         kernels, or per lot of outputs in their columns entry, bits of the scale of a softmax
+# chunks: workgroups per output in grouped mode, elements the first row of each matrix sees in a softmax
 # alpha:  bits of the result scale or fill value, binary32 for real and two's complement for integer arithmetic
 # beta:   bits of the previous output scale, encoded like alpha
 # a:      first input offset
@@ -146,7 +178,7 @@ pub val INTEGER: u32 = 1;  # exact two's complement arithmetic over int32 operan
 # y1:     output stride along d1
 # y2:     output stride along d2
 # y3:     output stride along d3
-# ystep:  output stride per inner chunk, or per row for scatter
+# ystep:  output stride per inner chunk, or per row for scatter, or strips of a softmax row per workgroup that shares it
 pub rec Shape {
     op:     u32;
     mode:   u32;

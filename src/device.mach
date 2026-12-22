@@ -34,7 +34,7 @@ val STAGING:     usize = 4194304;
 val FOREVER:     u64   = 0xffffffffffffffff;
 val WORD:        usize = 4;
 val TRACKED:     u32   = 32;
-val READS:       u32   = 2;  # buffers one command reads at most
+val READS:       u32   = 3;  # buffers one command reads at most
 val HOST_MEMORY: u32   = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT;
 val LOCAL:       u32   = vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 val USAGE:       u32   = vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -52,6 +52,13 @@ val FEW_OUTPUTS: usize = 1024;
 val CHUNK: usize = 4096;
 # inner elements one workgroup folds a vector at a time, where a product has too few outputs to fill the device
 val VECTOR_CHUNK: usize = 262144;
+# longest softmax row a workgroup computes, and workgroups that share a longer one at most, each taking a strip or more
+val SHARED: usize = 2048;
+val PARTS:  usize = 1024;
+# rows of a softmax that keep the device busy with one invocation for each
+val MANY: usize = 4096;
+# longest of so many rows that an invocation computes faster than a workgroup, for scores, scores with terms and the gradient
+val ALONE: [_]usize = [_]usize{64, 64, 32};
 
 #[embed("{artifact.compute.out}")]
 val COMPUTE_CODE: [_]u8;
@@ -63,6 +70,8 @@ val VECTOR_CODE:  [_]u8;
 val CONV_CODE:    [_]u8;
 #[embed("{artifact.thin.out}")]
 val THIN_CODE:    [_]u8;
+#[embed("{artifact.softmax.out}")]
+val SOFTMAX_CODE: [_]u8;
 
 # one SPIR-V module
 # ---
@@ -73,17 +82,18 @@ rec Shader {
     size: usize;
 }
 
-val SHADERS: u32             = 5;
+val SHADERS: u32             = 6;
 val MODULES: [SHADERS]Shader = [SHADERS]Shader{
     Shader{code: ?COMPUTE_CODE, size: $length_of(COMPUTE_CODE)}, Shader{code: ?TILE_CODE, size: $length_of(TILE_CODE)},
     Shader{code: ?VECTOR_CODE, size: $length_of(VECTOR_CODE)}, Shader{code: ?CONV_CODE, size: $length_of(CONV_CODE)},
-    Shader{code: ?THIN_CODE, size: $length_of(THIN_CODE)}
+    Shader{code: ?THIN_CODE, size: $length_of(THIN_CODE)}, Shader{code: ?SOFTMAX_CODE, size: $length_of(SOFTMAX_CODE)}
 };
 val COMPUTE_MODULE: u32 = 0;
 val TILE_MODULE:    u32 = 1;
 val VECTOR_MODULE:  u32 = 2;
 val CONV_MODULE:    u32 = 3;
 val THIN_MODULE:    u32 = 4;
+val SOFTMAX_MODULE: u32 = 5;
 
 # products with at least this many large blocks use them, smaller ones spread small blocks over more workgroups
 val LARGE_BLOCKS: usize = 64;
@@ -94,11 +104,13 @@ val LARGE_BLOCKS: usize = 64;
 # name:     entry point
 # blocking: tiles it is specialized to, nil for a kernel without
 # typed:    whether the entry points are named by the storage of the inputs, name being unused
+# joins:    whether it reads scratch besides its operands
 rec Entry {
     shader:   u32;
     name:     *u8;
     blocking: *L.Blocking;
     typed:    u1;
+    joins:    u1;
 }
 
 val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
@@ -109,6 +121,18 @@ val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
     Entry{shader: VECTOR_MODULE, name: "columns"},
     Entry{shader: VECTOR_MODULE, name: "blocks"},
     Entry{shader: COMPUTE_MODULE, name: "affine"},
+    Entry{shader: SOFTMAX_MODULE, blocking: ?L.SCORES_WHOLE, typed: 1},
+    Entry{shader: SOFTMAX_MODULE, blocking: ?L.SCORES_LONE, typed: 1},
+    Entry{shader: SOFTMAX_MODULE, blocking: ?L.SCORES_MEASURE, typed: 1},
+    Entry{shader: SOFTMAX_MODULE, blocking: ?L.SCORES_SETTLE, typed: 1, joins: 1},
+    Entry{shader: SOFTMAX_MODULE, blocking: ?L.BIASED_WHOLE, typed: 1},
+    Entry{shader: SOFTMAX_MODULE, blocking: ?L.BIASED_LONE, typed: 1},
+    Entry{shader: SOFTMAX_MODULE, blocking: ?L.BIASED_MEASURE, typed: 1},
+    Entry{shader: SOFTMAX_MODULE, blocking: ?L.BIASED_SETTLE, typed: 1, joins: 1},
+    Entry{shader: SOFTMAX_MODULE, blocking: ?L.GRADIENT_WHOLE, typed: 1},
+    Entry{shader: SOFTMAX_MODULE, blocking: ?L.GRADIENT_LONE, typed: 1},
+    Entry{shader: SOFTMAX_MODULE, blocking: ?L.GRADIENT_MEASURE, typed: 1},
+    Entry{shader: SOFTMAX_MODULE, blocking: ?L.GRADIENT_SETTLE, typed: 1, joins: 1},
     Entry{shader: CONV_MODULE, blocking: ?L.LARGE, typed: 1},
     Entry{shader: CONV_MODULE, blocking: ?L.BROAD, typed: 1},
     Entry{shader: CONV_MODULE, blocking: ?L.NARROW, typed: 1},
@@ -120,6 +144,8 @@ val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
 };
 # entry points of the typed kernels by storage code, with none for integers alone
 val STORED: [VARIANTS]*u8 = [VARIANTS]*u8{"single", "mixed", "half", "bfloat", "mixed"};
+# those of the typed kernels that join what they left in scratch
+val JOINED: [VARIANTS]*u8 = [VARIANTS]*u8{"joined_single", "joined_mixed", "joined_half", "joined_bfloat", "joined_mixed"};
 
 val GENERAL: u32 = 0;
 val LARGE:   u32 = 1;
@@ -128,7 +154,8 @@ val ROWS:    u32 = 3;
 val COLUMNS: u32 = 4;
 val PACKED:  u32 = 5;
 val AFFINE:  u32 = 6;
-val SWEEP:   u32 = 7;  # first kernel of a convolution, the others in the order of a plan
+val SOFTMAX: u32 = 7;                     # first kernel of the rows of a softmax, the ways of each kind being neighbours
+val SWEEP:   u32 = SOFTMAX + 3 * L.WAYS;  # first kernel of a convolution, the others in the order of a plan
 
 # one allocation of driver memory, shared out to buffers of its memory type as regions
 # ---
@@ -342,7 +369,7 @@ fun setup(d: *Device) u1 {
         sType: vk.STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, bindingCount: BINDINGS, pBindings: ?bindings[0]
     };
     if (d.commands.vkCreateDescriptorSetLayout(d.device, ?set_info, nil, ?d.set_layout) != vk.SUCCESS) { ret 0; }
-    set_info.bindingCount      = 1;
+    set_info.bindingCount      = 2;
     bindings[0].descriptorType = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
     if (d.commands.vkCreateDescriptorSetLayout(d.device, ?set_info, nil, ?d.plan_layout) != vk.SUCCESS) { ret 0; }
     var layouts: [LAYOUTS]vk.DescriptorSetLayout = [LAYOUTS]vk.DescriptorSetLayout{d.set_layout, d.plan_layout};
@@ -391,6 +418,7 @@ fun pipeline(d: *Device, number: u32) vk.Pipeline {
     val e:    *Entry = ?ENTRIES[number / VARIANTS];
     var name: *u8    = e.name;
     if (e.typed) { name = STORED[number % VARIANTS]; }
+    if (e.joins) { name = JOINED[number % VARIANTS]; }
     var info: vk.ComputePipelineCreateInfo = vk.ComputePipelineCreateInfo{
         sType: vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, layout: d.layout,
         stage: vk.PipelineShaderStageCreateInfo{sType: vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -417,9 +445,12 @@ fun planned(d: *Device) u1 {
     d.stride = ceil($size_of(L.Sweep), grain) * grain;
     if (!create(d, ?d.plans, d.stride * SUBMIT::usize * FRAMES::usize, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT, 1)) { ret 0; }
 
-    var size:        vk.DescriptorPoolSize       = vk.DescriptorPoolSize{type: vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, descriptorCount: 1};
+    var sizes: [2]vk.DescriptorPoolSize = [2]vk.DescriptorPoolSize{
+        vk.DescriptorPoolSize{type: vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, descriptorCount: 1},
+        vk.DescriptorPoolSize{type: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount: 1}
+    };
     var descriptors: vk.DescriptorPoolCreateInfo = vk.DescriptorPoolCreateInfo{
-        sType: vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, maxSets: 1, poolSizeCount: 1, pPoolSizes: ?size
+        sType: vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, maxSets: 1, poolSizeCount: 2, pPoolSizes: ?sizes[0]
     };
     if (d.commands.vkCreateDescriptorPool(d.device, ?descriptors, nil, ?d.plan_pool) != vk.SUCCESS) { ret 0; }
 
@@ -733,7 +764,7 @@ fun allocate(context: ptr, owner: *A.Allocator, buffer: *B.Buffer) u1 {
         ret 0;
     }
     val f: *Frame = ?d.frames[d.current];
-    order(d, f, nil, nil, w.buffer);
+    order(d, f, nil, nil, nil, w.buffer);
     d.commands.vkCmdFillBuffer(f.cmd, w.buffer, 0, vk.WHOLE_SIZE, 0);
     ret 1;
 }
@@ -755,15 +786,16 @@ fun note(list: *vk.Buffer, count: *u32, b: vk.Buffer) {
 
 # order the next command of a frame, reading a and b and writing y, after every earlier access it conflicts with.
 # a barrier precedes it when it reads or writes a buffer an unordered command wrote, or writes one it read
-fun order(d: *Device, f: *Frame, a: vk.Buffer, b: vk.Buffer, y: vk.Buffer) {
+fun order(d: *Device, f: *Frame, a: vk.Buffer, b: vk.Buffer, w: vk.Buffer, y: vk.Buffer) {
     val h:        *Hazards   = ?f.hazards;
     val written:  *vk.Buffer = ?h.writes[0];
     val conflict: u1         = (a != nil && listed(written, h.written, a)) || (b != nil && listed(written, h.written, b)) ||
-        listed(written, h.written, y) || listed(?h.reads[0], h.read, y);
+        (w != nil && listed(written, h.written, w)) || listed(written, h.written, y) || listed(?h.reads[0], h.read, y);
     if (conflict || h.read + READS > TRACKED || h.written + 1 > TRACKED) { barrier(d, f); }
 
     note(?h.reads[0], ?h.read, a);
     note(?h.reads[0], ?h.read, b);
+    note(?h.reads[0], ?h.read, w);
     note(written, ?h.written, y);
 }
 
@@ -895,12 +927,12 @@ fun transfer(context: ptr, buffer: *B.Buffer, offset: usize, host: ptr, size: us
         if (upload) {
             memory.raw_copy(?staging[at], ?data[done], n);
             var region: vk.BufferCopy = vk.BufferCopy{srcOffset: at, dstOffset: offset + done, size: n};
-            order(d, f, d.staging.buffer, nil, w.buffer);
+            order(d, f, d.staging.buffer, nil, nil, w.buffer);
             d.commands.vkCmdCopyBuffer(f.cmd, d.staging.buffer, w.buffer, 1, ?region);
         }
         or {
             var region: vk.BufferCopy = vk.BufferCopy{srcOffset: offset + done, dstOffset: at, size: n};
-            order(d, f, w.buffer, nil, d.staging.buffer);
+            order(d, f, w.buffer, nil, nil, d.staging.buffer);
             d.commands.vkCmdCopyBuffer(f.cmd, w.buffer, d.staging.buffer, 1, ?region);
             if (!settle(d)) { ret 0; }
             memory.raw_copy(?data[done], ?staging[at], n);
@@ -958,6 +990,8 @@ fun opcode(op: B.Operation) u32 {
     if (sel op.scatter)       { ret L.SCATTER; }
     if (B.convolution(op))    { ret L.CONVOLVE; }
     if (sel op.affine)        { ret L.AFFINE; }
+    if (sel op.softmax)       { ret L.SOFTMAX; }
+    if (sel op.softmax_grad)  { ret L.SOFTMAX_GRAD; }
     ret INVALID;
 }
 
@@ -1037,8 +1071,14 @@ fun record(d: *Device, entry: u32, s: *L.Shape, a: *Allocation, b: *Allocation, 
         if (set == nil) { ret 0; }
     }
 
-    val f: *Frame = ?d.frames[d.current];
-    order(d, f, a.buffer, b.buffer, y.buffer);
+    val f:       *Frame    = ?d.frames[d.current];
+    var scratch: vk.Buffer = nil;
+    if (ENTRIES[entry].joins) {
+        val none: u32 = 0;
+        d.commands.vkCmdBindDescriptorSets(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.layout, 1, 1, ?d.plan_set, 1, ?none);
+        scratch = d.scratch.buffer;
+    }
+    order(d, f, a.buffer, b.buffer, scratch, y.buffer);
     if (f.pipeline != number) {
         d.commands.vkCmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, code);
         f.pipeline = number;
@@ -1115,6 +1155,11 @@ fun reserve(d: *Device, bytes: usize) u1 {
     d.capacity = 0;
     if (!create(d, ?d.scratch, bytes, USAGE, 0)) { ret 0; }
     d.capacity = bytes;
+
+    var whole: vk.DescriptorBufferInfo = info(?d.scratch);
+    var write: vk.WriteDescriptorSet   = vk.WriteDescriptorSet{sType: vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, dstSet: d.plan_set, dstBinding: 1,
+        descriptorCount: 1, descriptorType: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, pBufferInfo: ?whole};
+    d.commands.vkUpdateDescriptorSets(d.device, 1, ?write, 0, nil);
     ret 1;
 }
 
@@ -1194,6 +1239,25 @@ fun swept(d: *Device, p: *S.Plan, s: *L.Shape, a: *Allocation, b: *Allocation, y
         first = first + n;
     }
     ret 1;
+}
+
+# run rows of a softmax or of its gradient, whose length picks what computes each
+# ---
+# kind:  L.SCORES, L.BIASED or L.GRADIENT
+# count: rows
+fun rows(d: *Device, kind: u32, s: *L.Shape, a: *Allocation, b: *Allocation, y: *Allocation, count: usize) u1 {
+    val entry: u32   = SOFTMAX + kind * L.WAYS;
+    val inner: usize = s.inner::usize;
+    if (inner <= L.HELD::usize || (inner <= ALONE[kind] && count >= MANY)) { ret spread(d, entry + L.LONE, s, a, b, y, ceil(count, L.GROUP::usize)); }
+    if (inner <= SHARED)                                                   { ret spread(d, entry + L.WHOLE, s, a, b, y, count); }
+
+    # a row may start one element into its first strip
+    var part: usize = L.STRIP::usize;
+    if (inner / part >= PARTS) { part = ceil(inner, PARTS * part) * part; }
+    val parts: usize = inner / part + 1;
+    if (!reserve(d, count * parts * 2 * WORD)) { ret 0; }
+    s.ystep = (part / L.STRIP::usize)::u32;
+    ret spread(d, entry + L.MEASURE, s, a, b, ?d.scratch, count * parts) && spread(d, entry + L.SETTLE, s, a, b, y, count * parts);
 }
 
 # run a convolution as the product it is, or as a sweep whose long contractions pass through scratch
@@ -1293,7 +1357,18 @@ fun dispatch(context: ptr, command: *B.Command) u1 {
 
     var s:     L.Shape = shape(c, va, vb);
     val inner: usize   = c.inner;
-    if (sel c.op.adaptive) { s.chunk = c.epsilon::f32:~u32; }
+    if (sel c.op.adaptive)     { s.chunk = c.epsilon::f32:~u32; }
+    if (sel c.op.softmax_grad) { ret rows(d, L.GRADIENT, ?s, a, b, y, count); }
+    if (sel c.op.softmax) {
+        s.chunk  = c.softmax.scale::f32:~u32;
+        s.chunks = c.inner::u32;
+        if (c.softmax.visible < inner) { s.chunks = c.softmax.visible::u32; }
+        if (c.b.buffer != nil)         { ret rows(d, L.BIASED, ?s, a, b, y, count); }
+
+        # without terms the storage of the scores alone picks the kernel
+        s.types = retype(s.types, L.B, 0) | ((s.types >> (L.A * L.TYPE_WIDTH)) & L.TYPE_MASK) << (L.B * L.TYPE_WIDTH);
+        ret rows(d, L.SCORES, ?s, a, b, y, count);
+    }
     if (B.rowwise(c.op)) {
         s.mode  = L.ROW;
         s.chunk = c.epsilon::f32:~u32;
