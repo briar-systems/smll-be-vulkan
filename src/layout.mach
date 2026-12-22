@@ -342,3 +342,82 @@ pub rec Sweep {
     first:  u32;
     woven:  u32;
 }
+
+# uniform block of a fused Adam/AdamW update or overflow check
+# ---
+# d0:           outermost extent
+# d1:           second extent
+# d2:           third extent
+# d3:           innermost extent
+# y:            parameter offset
+# y0:           parameter stride along d0
+# y1:           parameter stride along d1
+# y2:           parameter stride along d2
+# y3:           parameter stride along d3
+# m:            first moment offset
+# m0:           first moment stride along d0
+# m1:           first moment stride along d1
+# m2:           first moment stride along d2
+# m3:           first moment stride along d3
+# v:            second moment offset
+# v0:           second moment stride along d0
+# v1:           second moment stride along d1
+# v2:           second moment stride along d2
+# v3:           second moment stride along d3
+# g:            gradient offset
+# g0:           gradient stride along d0
+# g1:           gradient stride along d1
+# g2:           gradient stride along d2
+# g3:           gradient stride along d3
+# flag:         sticky overflow flag offset
+# grad:         gradient storage code
+# check:        nonzero when checking overflow into flag instead of updating state
+# limit:        exclusive IEEE-754 ties-to-even overflow ceiling for the checked precision, as binary32 bits
+# scale:        factor applied to the incoming gradient
+# penalty:      L2 weight decay added into the effective gradient
+# keep:         multiplicative shrinkage kept on the parameter before the update
+# beta1:        first moment decay
+# one_minus_b1: one minus beta1, computed in f64 before narrowing
+# beta2:        second moment decay
+# one_minus_b2: one minus beta2, computed in f64 before narrowing
+# step:         bias-corrected step size subtracted from the parameter
+# epsilon:      bias-corrected stabilizer added to the root of the second moment
+pub rec Adam {
+    d0:           u32;
+    d1:           u32;
+    d2:           u32;
+    d3:           u32;
+    y:            u32;
+    y0:           u32;
+    y1:           u32;
+    y2:           u32;
+    y3:           u32;
+    m:            u32;
+    m0:           u32;
+    m1:           u32;
+    m2:           u32;
+    m3:           u32;
+    v:            u32;
+    v0:           u32;
+    v1:           u32;
+    v2:           u32;
+    v3:           u32;
+    g:            u32;
+    g0:           u32;
+    g1:           u32;
+    g2:           u32;
+    g3:           u32;
+    flag:         u32;
+    grad:         u32;
+    check:        u32;
+    limit:        u32;
+    scale:        f32;
+    penalty:      f32;
+    keep:         f32;
+    beta1:        f32;
+    one_minus_b1: f32;
+    beta2:        f32;
+    one_minus_b2: f32;
+    step:         f32;
+    epsilon:      f32;
+}

@@ -1,0 +1,97 @@
+# fused Adam/AdamW parameter update and overflow check over strided rank-four tensors
+
+use shader.atomic;
+use shader.math;
+use shader.sync;
+use L: smll_be_vk.layout;
+use smll_be_vk.operand.HALF_BITS;
+use smll_be_vk.operand.HALF_MASK;
+use smll_be_vk.operand.four;
+use smll_be_vk.operand.raise;
+
+val FLOAT_MAG: u32 = 0x7fffffff;
+val FLOAT_INF: u32 = 0x7f800000;
+
+rec Words {
+    values: []u32;
+}
+
+#[gpu.storage(0, 0, "readonly")]
+var grad:   Words;
+#[gpu.storage(0, 1)]
+var param:  Words;
+#[gpu.storage(0, 2)]
+var first:  Words;
+#[gpu.storage(0, 3)]
+var second: Words;
+#[gpu.storage(0, 4)]
+var flag:   Words;
+#[gpu.uniform(0, 5)]
+var p:      L.Adam;
+
+#[gpu.builtin("workgroup_id")]
+var group:  u32x3;
+#[gpu.builtin("num_workgroups")]
+var groups: u32x3;
+#[gpu.builtin("local_invocation_index")]
+var lane:   u32;
+
+fun load_grad(i: u32) f32 {
+    if (p.grad == L.SINGLE) { ret grad.values[i]:~f32; }
+    val high: u32 = (grad.values[i >> 1] << ((~i & 1) * HALF_BITS)) & ~HALF_MASK;
+    if (p.grad == L.BFLOAT) { ret high:~f32; }
+    ret raise(four(high))[0];
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun main() {
+    val count: u32 = p.d0 * p.d1 * p.d2 * p.d3;
+    val g:     u32 = group[1] * groups[0] + group[0];
+    if (count == 0 || g > (count - 1) / L.GROUP) { ret; }
+    val index: u32 = g * L.GROUP + lane;
+    if (index >= count) { ret; }
+
+    var yi: u32 = 0;
+    var mi: u32 = 0;
+    var vi: u32 = 0;
+    var gi: u32 = 0;
+    if (index < p.d3) {
+        yi = p.y + index * p.y3;
+        mi = p.m + index * p.m3;
+        vi = p.v + index * p.v3;
+        gi = p.g + index * p.g3;
+    }
+    or {
+        var r:  u32 = index;
+        val i3: u32 = r % p.d3;
+        r = r / p.d3;
+        val i2: u32 = r % p.d2;
+        r = r / p.d2;
+        val i1: u32 = r % p.d1;
+        val i0: u32 = r / p.d1;
+        yi = p.y + i0 * p.y0 + i1 * p.y1 + i2 * p.y2 + i3 * p.y3;
+        mi = p.m + i0 * p.m0 + i1 * p.m1 + i2 * p.m2 + i3 * p.m3;
+        vi = p.v + i0 * p.v0 + i1 * p.v1 + i2 * p.v2 + i3 * p.v3;
+        gi = p.g + i0 * p.g0 + i1 * p.g1 + i2 * p.g2 + i3 * p.g3;
+    }
+
+    val x0:  f32 = param.values[yi]:~f32;
+    val m0:  f32 = first.values[mi]:~f32;
+    val v0:  f32 = second.values[vi]:~f32;
+    val g0:  f32 = load_grad(gi);
+    val eff: f32 = p.scale * g0 + p.penalty * x0;
+    val m1:  f32 = p.one_minus_b1 * eff + p.beta1 * m0;
+    val v1:  f32 = p.one_minus_b2 * (eff * eff) + p.beta2 * v0;
+    val w1:  f32 = p.keep * x0 - p.step * m1 / (math.sqrt(v1) + p.epsilon);
+
+    if (p.check != 0) {
+        if (!((m1:~u32 & FLOAT_MAG) < FLOAT_INF && (v1:~u32 & FLOAT_MAG) < FLOAT_INF && (w1:~u32 & FLOAT_MAG) < p.limit)) {
+            atomic.atomic_store_u32(?flag.values[p.flag], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED, 1);
+        }
+        ret;
+    }
+    param.values[yi]  = w1:~u32;
+    first.values[mi]  = m1:~u32;
+    second.values[vi] = v1:~u32;
+}

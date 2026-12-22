@@ -12,6 +12,7 @@ Version 0.3.0.
 | `pool` | `module` | [`smll_be_vk.pool`](pool.md) |
 | `softmax` | `module` | [`smll_be_vk.softmax`](softmax.md) |
 | `settle` | `module` | [`smll_be_vk.settle`](settle.md) |
+| `adam` | `module` | [`smll_be_vk.adam`](adam.md) |
 | `matrix_half_16x16x16` | `module` | [`smll_be_vk.matrix.half_16x16x16`](matrix/half_16x16x16.md) |
 | `matrix_bfloat_16x16x16` | `module` | [`smll_be_vk.matrix.bfloat_16x16x16`](matrix/bfloat_16x16x16.md) |
 | `smll_be_vk` | `static` | [`smll_be_vk.device`](device.md) |
@@ -22,6 +23,7 @@ Version 0.3.0.
 
 | Module | |
 | :--- | :--- |
+| [`adam`](adam.md) | fused Adam/AdamW parameter update and overflow check over strided rank-four tensors |
 | [`bias`](bias.md) | the bias of a convolution, one term for each channel it writes, which joins a sum just before a kernel stores it |
 | [`compute`](compute.md) | strided device kernels over rank-four output spaces sharing one descriptor layout |
 | [`conv`](conv.md) | convolutions tiled like products, one workgroup per block of maps and places |

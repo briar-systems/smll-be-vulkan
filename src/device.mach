@@ -16,33 +16,36 @@ use std.types.result.res;
 use std.types.size.usize;
 use vk.lib.vk;
 
-val INVALID:     u32   = 0xffffffff;
-val INT32_LOW:   f64   = -2147483648.0;
-val INT32_HIGH:  f64   = 2147483647.0;
-val API_VERSION: u32   = (1u32 << 22) | (1u32 << 12);
-val NEWEST:      u32   = (1u32 << 22) | (3u32 << 12);  # version whose features a device that has it may be asked for
-val BINDINGS:    u32   = 3;
-val PIPELINES:   u32   = SWEEP + S.KERNELS;
-val BESIDE:      u32   = 2;  # bindings of the second set, a plan and scratch or a bias
-val LAYOUTS:     u32   = 2;
-val STORAGES:    u32   = 5;             # storage codes both inputs may share, and L.MIXED
-val VARIANTS:    u32   = 2 * STORAGES;  # those without a bias, then with one
-val SPECIALIZED: u32   = 7;             # fields of a blocking
-val FRAMES:      u32   = 3;
-val BLOCK:       usize = 67108864;     # bytes of driver memory buffers share, a larger buffer taking a block of its own size
-val IDLE:        usize = 268435456;    # bytes of empty blocks kept for reuse at most
-val SUBMIT:      u32   = 128;          # dispatches a frame records before it is submitted, so the device starts early
-val SETS:        u32   = 2 * SUBMIT;   # descriptor sets of a frame, as many as its dispatches can need
-val BUDGET:      usize = 17179869184;  # multiplications of convolutions a frame records, so a submission stays short
-val STAGING:     usize = 4194304;
-val FOREVER:     u64   = 0xffffffffffffffff;
-val WORD:        usize = 4;
-val TRACKED:     u32   = 32;
-val PAIR:        usize = 2;  # words the gradient of an image keeps for a window
-val READS:       u32   = 3;  # buffers one command reads at most
-val HOST_MEMORY: u32   = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT;
-val LOCAL:       u32   = vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-val USAGE:       u32   = vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT;
+val INVALID:       u32   = 0xffffffff;
+val INT32_LOW:     f64   = -2147483648.0;
+val INT32_HIGH:    f64   = 2147483647.0;
+val API_VERSION:   u32   = (1u32 << 22) | (1u32 << 12);
+val NEWEST:        u32   = (1u32 << 22) | (3u32 << 12);  # version whose features a device that has it may be asked for
+val BINDINGS:      u32   = 3;
+val ADAM_BINDINGS: u32   = 5;  # storage buffers of the fused Adam/AdamW kernel
+val ADAM_SLOTS:    u32   = 6;  # those five plus its dynamic uniform block
+val PIPELINES:     u32   = SWEEP + S.KERNELS;
+val ADAM_PIPELINE: u32   = PIPELINES * VARIANTS;
+val BESIDE:        u32   = 2;  # bindings of the second set, a plan and scratch or a bias
+val LAYOUTS:       u32   = 2;
+val STORAGES:      u32   = 5;             # storage codes both inputs may share, and L.MIXED
+val VARIANTS:      u32   = 2 * STORAGES;  # those without a bias, then with one
+val SPECIALIZED:   u32   = 7;             # fields of a blocking
+val FRAMES:        u32   = 3;
+val BLOCK:         usize = 67108864;     # bytes of driver memory buffers share, a larger buffer taking a block of its own size
+val IDLE:          usize = 268435456;    # bytes of empty blocks kept for reuse at most
+val SUBMIT:        u32   = 128;          # dispatches a frame records before it is submitted, so the device starts early
+val SETS:          u32   = 2 * SUBMIT;   # descriptor sets of a frame, as many as its dispatches can need
+val BUDGET:        usize = 17179869184;  # multiplications of convolutions a frame records, so a submission stays short
+val STAGING:       usize = 4194304;
+val FOREVER:       u64   = 0xffffffffffffffff;
+val WORD:          usize = 4;
+val TRACKED:       u32   = 32;
+val PAIR:          usize = 2;  # words the gradient of an image keeps for a window
+val READS:         u32   = 3;  # buffers one command reads at most
+val HOST_MEMORY:   u32   = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT;
+val LOCAL:         u32   = vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+val USAGE:         u32   = vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT;
 
 # reductions and products at least this long reduce across a workgroup
 val GROUP_INNER: usize = 64;
@@ -81,6 +84,8 @@ val POOL_CODE:    [_]u8;
 val SOFTMAX_CODE: [_]u8;
 #[embed("{artifact.settle.out}")]
 val SETTLE_CODE:  [_]u8;
+#[embed("{artifact.adam.out}")]
+val ADAM_CODE:    [_]u8;
 
 # one SPIR-V module
 # ---
@@ -96,7 +101,8 @@ val MODULES: [SHADERS]Shader = [SHADERS]Shader{
     Shader{code: ?COMPUTE_CODE, size: $length_of(COMPUTE_CODE)}, Shader{code: ?TILE_CODE, size: $length_of(TILE_CODE)},
     Shader{code: ?VECTOR_CODE, size: $length_of(VECTOR_CODE)}, Shader{code: ?CONV_CODE, size: $length_of(CONV_CODE)},
     Shader{code: ?THIN_CODE, size: $length_of(THIN_CODE)}, Shader{code: ?SOFTMAX_CODE, size: $length_of(SOFTMAX_CODE)},
-    Shader{code: ?POOL_CODE, size: $length_of(POOL_CODE)}, Shader{code: ?SETTLE_CODE, size: $length_of(SETTLE_CODE)}, Shader{}, Shader{}
+    Shader{code: ?POOL_CODE, size: $length_of(POOL_CODE)}, Shader{code: ?SETTLE_CODE, size: $length_of(SETTLE_CODE)},
+    Shader{code: ?ADAM_CODE, size: $length_of(ADAM_CODE)}, Shader{}, Shader{}
 };
 val COMPUTE_MODULE: u32 = 0;
 val TILE_MODULE:    u32 = 1;
@@ -106,7 +112,8 @@ val THIN_MODULE:    u32 = 4;
 val SOFTMAX_MODULE: u32 = 5;
 val POOL_MODULE:    u32 = 6;
 val SETTLE_MODULE:  u32 = 7;
-val MATRIX_MODULE:  u32 = 8;  # first of those the device multiplies matrices by, one for each format
+val ADAM_MODULE:    u32 = 8;
+val MATRIX_MODULE:  u32 = 9;  # first of those the device multiplies matrices by, one for each format
 
 # products with at least this many large blocks use them, smaller ones spread small blocks over more workgroups
 val LARGE_BLOCKS: usize = 64;
@@ -251,7 +258,7 @@ rec Binding {
 # sets:        descriptor sets allocated while recording
 # bindings:    buffers of each allocated set
 # dispatches:  dispatches recorded
-# pipeline:    pipeline bound in the command buffer, PIPELINES when none
+# pipeline:    pipeline bound in the command buffer, ADAM_PIPELINE + 1 when none
 # bound:       descriptor set of the operands bound in the command buffer, nil when none
 # beside:      descriptor set bound with it, of a plan and of scratch or a bias
 # plan:        offset of that plan
@@ -279,33 +286,36 @@ rec Frame {
 }
 
 rec Device {
-    allocator:   A.Allocator;
-    instance:    vk.Instance;
-    api:         vk.InstanceDispatch;
-    physical:    vk.PhysicalDevice;
-    device:      vk.Device;
-    commands:    vk.DeviceDispatch;
-    queue:       vk.Queue;
-    family:      u32;
-    shared:      u1;
-    matrices:    C.Offer;
-    limits:      vk.PhysicalDeviceLimits;
-    memory:      vk.PhysicalDeviceMemoryProperties;
-    set_layout:  vk.DescriptorSetLayout;
-    plan_layout: vk.DescriptorSetLayout;
-    plan_pool:   vk.DescriptorPool;
-    plan_set:    vk.DescriptorSet;
-    plans:       Allocation;
-    stride:      usize;
-    layout:      vk.PipelineLayout;
-    modules:     [SHADERS]vk.ShaderModule;
-    pipelines:   [PIPELINES * VARIANTS]vk.Pipeline;
-    frames:      [FRAMES]Frame;
-    current:     u32;
-    staging:     Allocation;
-    scratch:     Allocation;
-    capacity:    usize;
-    blocks:      *Block;
+    allocator:       A.Allocator;
+    instance:        vk.Instance;
+    api:             vk.InstanceDispatch;
+    physical:        vk.PhysicalDevice;
+    device:          vk.Device;
+    commands:        vk.DeviceDispatch;
+    queue:           vk.Queue;
+    family:          u32;
+    shared:          u1;
+    matrices:        C.Offer;
+    limits:          vk.PhysicalDeviceLimits;
+    memory:          vk.PhysicalDeviceMemoryProperties;
+    set_layout:      vk.DescriptorSetLayout;
+    plan_layout:     vk.DescriptorSetLayout;
+    plan_pool:       vk.DescriptorPool;
+    plan_set:        vk.DescriptorSet;
+    plans:           Allocation;
+    stride:          usize;
+    layout:          vk.PipelineLayout;
+    modules:         [SHADERS]vk.ShaderModule;
+    pipelines:       [PIPELINES * VARIANTS]vk.Pipeline;
+    adam_set_layout: vk.DescriptorSetLayout;
+    adam_layout:     vk.PipelineLayout;
+    adam_pipeline:   vk.Pipeline;
+    frames:          [FRAMES]Frame;
+    current:         u32;
+    staging:         Allocation;
+    scratch:         Allocation;
+    capacity:        usize;
+    blocks:          *Block;
 }
 
 fun instance(d: *Device, loader: vk.GetInstanceProcAddr) u1 {
@@ -418,6 +428,25 @@ fun setup(d: *Device) u1 {
         pushConstantRangeCount: 1, pPushConstantRanges: ?range
     };
     if (d.commands.vkCreatePipelineLayout(d.device, ?layout, nil, ?d.layout) != vk.SUCCESS) { ret 0; }
+
+    if (d.limits.maxPerStageDescriptorStorageBuffers >= ADAM_BINDINGS) {
+        var adam_bindings: [ADAM_SLOTS]vk.DescriptorSetLayoutBinding;
+        i = 0;
+        for (i < ADAM_SLOTS) {
+            adam_bindings[i] = vk.DescriptorSetLayoutBinding{binding: i, descriptorType: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptorCount: 1, stageFlags: vk.SHADER_STAGE_COMPUTE_BIT};
+            i = i + 1;
+        }
+        adam_bindings[ADAM_BINDINGS].descriptorType = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        var adam_set_info: vk.DescriptorSetLayoutCreateInfo = vk.DescriptorSetLayoutCreateInfo{
+            sType: vk.STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, bindingCount: ADAM_SLOTS, pBindings: ?adam_bindings[0]
+        };
+        if (d.commands.vkCreateDescriptorSetLayout(d.device, ?adam_set_info, nil, ?d.adam_set_layout) != vk.SUCCESS) { ret 0; }
+        var adam_layout_info: vk.PipelineLayoutCreateInfo = vk.PipelineLayoutCreateInfo{
+            sType: vk.STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, setLayoutCount: 1, pSetLayouts: ?d.adam_set_layout
+        };
+        if (d.commands.vkCreatePipelineLayout(d.device, ?adam_layout_info, nil, ?d.adam_layout) != vk.SUCCESS) { ret 0; }
+    }
 
     i = 0;
     for (i < SHADERS) {
@@ -557,7 +586,7 @@ fun frame(d: *Device, f: *Frame) u1 {
 
     var sizes: [BESIDE]vk.DescriptorPoolSize = [BESIDE]vk.DescriptorPoolSize{
         vk.DescriptorPoolSize{type: vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, descriptorCount: SUBMIT},
-        vk.DescriptorPoolSize{type: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount: (BINDINGS + 1) * SUBMIT}
+        vk.DescriptorPoolSize{type: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount: ADAM_BINDINGS * SUBMIT}
     };
     var descriptors: vk.DescriptorPoolCreateInfo = vk.DescriptorPoolCreateInfo{
         sType: vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, maxSets: SETS, poolSizeCount: BESIDE, pPoolSizes: ?sizes[0]
@@ -594,10 +623,13 @@ fun destroy(d: *Device) {
             if (d.pipelines[i] != nil) { d.commands.vkDestroyPipeline(d.device, d.pipelines[i], nil); }
             i = i + 1;
         }
-        if (d.layout != nil)      { d.commands.vkDestroyPipelineLayout(d.device, d.layout, nil); }
-        if (d.set_layout != nil)  { d.commands.vkDestroyDescriptorSetLayout(d.device, d.set_layout, nil); }
-        if (d.plan_layout != nil) { d.commands.vkDestroyDescriptorSetLayout(d.device, d.plan_layout, nil); }
-        if (d.plan_pool != nil)   { d.commands.vkDestroyDescriptorPool(d.device, d.plan_pool, nil); }
+        if (d.adam_pipeline != nil)   { d.commands.vkDestroyPipeline(d.device, d.adam_pipeline, nil); }
+        if (d.adam_layout != nil)     { d.commands.vkDestroyPipelineLayout(d.device, d.adam_layout, nil); }
+        if (d.adam_set_layout != nil) { d.commands.vkDestroyDescriptorSetLayout(d.device, d.adam_set_layout, nil); }
+        if (d.layout != nil)          { d.commands.vkDestroyPipelineLayout(d.device, d.layout, nil); }
+        if (d.set_layout != nil)      { d.commands.vkDestroyDescriptorSetLayout(d.device, d.set_layout, nil); }
+        if (d.plan_layout != nil)     { d.commands.vkDestroyDescriptorSetLayout(d.device, d.plan_layout, nil); }
+        if (d.plan_pool != nil)       { d.commands.vkDestroyDescriptorPool(d.device, d.plan_pool, nil); }
         d.commands.vkDestroyDevice(d.device, nil);
     }
     if (d.instance != nil && d.api.vkDestroyInstance != nil) { d.api.vkDestroyInstance(d.instance, nil); }
@@ -865,19 +897,49 @@ fun note(list: *vk.Buffer, count: *u32, b: vk.Buffer) {
     @count       = @count + 1;
 }
 
-# order the next command of a frame, reading a and b and writing y, after every earlier access it conflicts with.
+# order the next command of a frame, reading a, b and w and writing y, after every earlier access it conflicts with.
 # a barrier precedes it when it reads or writes a buffer an unordered command wrote, or writes one it read
 fun order(d: *Device, f: *Frame, a: vk.Buffer, b: vk.Buffer, w: vk.Buffer, y: vk.Buffer) {
+    var reads:  [READS]vk.Buffer = [READS]vk.Buffer{a, b, w};
+    var writes: [1]vk.Buffer     = [1]vk.Buffer{y};
+    order_many(d, f, ?reads[0], READS, ?writes[0], 1);
+}
+
+# order a command reading nr buffers and writing nw buffers after every earlier access it conflicts with
+fun order_many(d: *Device, f: *Frame, reads: *vk.Buffer, nr: u32, writes: *vk.Buffer, nw: u32) {
     val h:        *Hazards   = ?f.hazards;
     val written:  *vk.Buffer = ?h.writes[0];
-    val conflict: u1         = (a != nil && listed(written, h.written, a)) || (b != nil && listed(written, h.written, b)) ||
-        (w != nil && listed(written, h.written, w)) || listed(written, h.written, y) || listed(?h.reads[0], h.read, y);
-    if (conflict || h.read + READS > TRACKED || h.written + 1 > TRACKED) { barrier(d, f); }
+    var conflict: u1         = 0;
+    var read_n:   u32        = 0;
+    var write_n:  u32        = 0;
+    var i:        u32        = 0;
+    for (i < nr) {
+        if (reads[i] != nil) {
+            if (listed(written, h.written, reads[i])) { conflict = 1; }
+            read_n = read_n + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < nw) {
+        if (writes[i] != nil) {
+            if (listed(written, h.written, writes[i]) || listed(?h.reads[0], h.read, writes[i])) { conflict = 1; }
+            write_n = write_n + 1;
+        }
+        i = i + 1;
+    }
+    if (conflict || h.read + read_n > TRACKED || h.written + write_n > TRACKED) { barrier(d, f); }
 
-    note(?h.reads[0], ?h.read, a);
-    note(?h.reads[0], ?h.read, b);
-    note(?h.reads[0], ?h.read, w);
-    note(written, ?h.written, y);
+    i = 0;
+    for (i < nr) {
+        note(?h.reads[0], ?h.read, reads[i]);
+        i = i + 1;
+    }
+    i = 0;
+    for (i < nw) {
+        note(written, ?h.written, writes[i]);
+        i = i + 1;
+    }
 }
 
 # make every earlier transfer and shader access ordered before every later command and host read
@@ -910,7 +972,7 @@ fun begin(d: *Device) u1 {
     f.recording  = 1;
     f.sets       = 0;
     f.dispatches = 0;
-    f.pipeline   = PIPELINES * VARIANTS;
+    f.pipeline   = ADAM_PIPELINE + 1;
     f.bound      = nil;
     f.beside     = nil;
     f.plan       = 0;
@@ -1031,6 +1093,10 @@ fun stored(dtype: B.DType) u1 {
 }
 
 fun supports(context: ptr, op: B.Operation, dtype: B.DType) u1 {
+    if (sel op.adam) {
+        val d: *Device = context;
+        ret sel dtype.single && d.limits.maxPerStageDescriptorStorageBuffers >= ADAM_BINDINGS;
+    }
     if (sel dtype.int32 && B.floating_only(op)) { ret 0; }
     ret stored(dtype) && opcode(op) != INVALID;
 }
@@ -1143,6 +1209,53 @@ fun shape(c: *B.Command, a: *B.View, b: *B.View) L.Shape {
         b:      c.b.offset::u32, b0: c.b.strides[0]::u32, b1: c.b.strides[1]::u32, b2: c.b.strides[2]::u32, b3: c.b.strides[3]::u32, bstep: c.b.step::u32,
         y:      c.y.offset::u32, y0: c.y.strides[0]::u32, y1: c.y.strides[1]::u32, y2: c.y.strides[2]::u32, y3: c.y.strides[3]::u32, ystep: c.y.step::u32,
         bias:   c.bias.offset::u32};
+}
+
+# encode a fused Adam/AdamW command into uniform block parameters
+fun encode_adam(c: *B.Command) L.Adam {
+    val p:     *B.Adam = c.adam;
+    var limit: u32     = 0x7f800000;
+    if (sel p.round.half)   { limit = 0x477ff000; }
+    or (sel p.round.bfloat) { limit = 0x7f7f8000; }
+    ret L.Adam{
+        d0:           c.dims[0]::u32,
+        d1:           c.dims[1]::u32,
+        d2:           c.dims[2]::u32,
+        d3:           c.dims[3]::u32,
+        y:            c.y.offset::u32,
+        y0:           c.y.strides[0]::u32,
+        y1:           c.y.strides[1]::u32,
+        y2:           c.y.strides[2]::u32,
+        y3:           c.y.strides[3]::u32,
+        m:            c.more[0].offset::u32,
+        m0:           c.more[0].strides[0]::u32,
+        m1:           c.more[0].strides[1]::u32,
+        m2:           c.more[0].strides[2]::u32,
+        m3:           c.more[0].strides[3]::u32,
+        v:            c.more[1].offset::u32,
+        v0:           c.more[1].strides[0]::u32,
+        v1:           c.more[1].strides[1]::u32,
+        v2:           c.more[1].strides[2]::u32,
+        v3:           c.more[1].strides[3]::u32,
+        g:            c.a.offset::u32,
+        g0:           c.a.strides[0]::u32,
+        g1:           c.a.strides[1]::u32,
+        g2:           c.a.strides[2]::u32,
+        g3:           c.a.strides[3]::u32,
+        flag:         c.more[2].offset::u32,
+        grad:         storage(c.a.buffer.dtype),
+        check:        (c.more[2].buffer != nil)::u32,
+        limit:        limit,
+        scale:        p.scale::f32,
+        penalty:      p.penalty::f32,
+        keep:         p.keep::f32,
+        beta1:        p.beta1::f32,
+        one_minus_b1: (1.0 - p.beta1)::f32,
+        beta2:        p.beta2::f32,
+        one_minus_b2: (1.0 - p.beta2)::f32,
+        step:         p.step::f32,
+        epsilon:      p.epsilon::f32
+    };
 }
 
 # buffer of the bias of a command, nil without one
@@ -1577,12 +1690,97 @@ fun matrices(d: *Device, c: *B.Command, s: *L.Shape, size: *C.Size, way: u32, a:
     ret spread(d, SETTLED, ?outputs, a, b, y, ceil(B.count(c) / each, L.GROUP::usize));
 }
 
+# record a fused Adam/AdamW update or overflow check using the dedicated five-buffer layout
+fun dispatch_adam(d: *Device, c: *B.Command, count: usize) u1 {
+    if (d.adam_layout == nil || c.adam == nil || c.y.buffer == nil || c.a.buffer == nil ||
+        c.more[0].buffer == nil || c.more[1].buffer == nil) { ret 0; }
+    if (!sel c.y.buffer.dtype.single || !sel c.more[0].buffer.dtype.single || !sel c.more[1].buffer.dtype.single) { ret 0; }
+    if (!(sel c.a.buffer.dtype.single || sel c.a.buffer.dtype.half || sel c.a.buffer.dtype.bfloat))               { ret 0; }
+    if (c.more[2].buffer != nil && !sel c.more[2].buffer.dtype.int32)                                             { ret 0; }
+    if (count == 0)                                                                                               { ret 1; }
+
+    val groups: usize = ceil(count, L.GROUP::usize);
+    val limit:  usize = d.limits.maxComputeWorkGroupCount[0]::usize;
+    if (limit == 0) { ret 0; }
+    var x: usize = groups;
+    if (x > limit) { x = limit; }
+    val rows: usize = ceil(groups, x);
+    if (rows > d.limits.maxComputeWorkGroupCount[1]::usize) { ret 0; }
+
+    if (d.adam_pipeline == nil) {
+        var info: vk.ComputePipelineCreateInfo = vk.ComputePipelineCreateInfo{
+            sType: vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, layout: d.adam_layout,
+            stage: vk.PipelineShaderStageCreateInfo{sType: vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                stage: vk.SHADER_STAGE_COMPUTE_BIT::i32, module: d.modules[ADAM_MODULE], pName: "main"}
+        };
+        if (d.commands.vkCreateComputePipelines(d.device, nil, 1, ?info, nil, ?d.adam_pipeline) != vk.SUCCESS) { ret 0; }
+    }
+    if (!ready(d, 0)) { ret 0; }
+
+    val f:     *Frame                       = ?d.frames[d.current];
+    var set:   vk.DescriptorSet;
+    var alloc: vk.DescriptorSetAllocateInfo = vk.DescriptorSetAllocateInfo{
+        sType:              vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, descriptorPool: f.descriptors,
+        descriptorSetCount: 1, pSetLayouts: ?d.adam_set_layout
+    };
+    if (d.commands.vkAllocateDescriptorSets(d.device, ?alloc, ?set) != vk.SUCCESS) { ret 0; }
+
+    val g:    *Allocation = c.a.buffer.handle;
+    val y:    *Allocation = c.y.buffer.handle;
+    val m:    *Allocation = c.more[0].buffer.handle;
+    val v:    *Allocation = c.more[1].buffer.handle;
+    var flag: *Allocation = y;
+    if (c.more[2].buffer != nil) { flag = c.more[2].buffer.handle; }
+
+    val at:      usize                               = (d.current::usize * SUBMIT::usize + f.dispatches::usize) * d.stride;
+    var buffers: [ADAM_SLOTS]vk.DescriptorBufferInfo = [ADAM_SLOTS]vk.DescriptorBufferInfo{
+        info(g), info(y), info(m), info(v), info(flag),
+        vk.DescriptorBufferInfo{buffer: d.plans.buffer, range: $size_of(L.Adam)}
+    };
+    var writes: [ADAM_SLOTS]vk.WriteDescriptorSet;
+    var i:      u32 = 0;
+    for (i < ADAM_SLOTS) {
+        writes[i] = vk.WriteDescriptorSet{sType: vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, dstSet: set, dstBinding: i,
+            descriptorCount: 1, descriptorType: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, pBufferInfo: ?buffers[i]};
+        i = i + 1;
+    }
+    writes[ADAM_BINDINGS].descriptorType = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    d.commands.vkUpdateDescriptorSets(d.device, ADAM_SLOTS, ?writes[0], 0, nil);
+
+    var params: L.Adam = encode_adam(c);
+    val plans:  *u8    = d.plans.mapped;
+    memory.raw_copy(?plans[at], ?params, $size_of(L.Adam));
+
+    var reads: [4]vk.Buffer = [4]vk.Buffer{g.buffer, y.buffer, m.buffer, v.buffer};
+    if (c.more[2].buffer != nil) {
+        var writes_buf: [1]vk.Buffer = [1]vk.Buffer{flag.buffer};
+        order_many(d, f, ?reads[0], 4, ?writes_buf[0], 1);
+    }
+    or {
+        var writes_buf: [3]vk.Buffer = [3]vk.Buffer{y.buffer, m.buffer, v.buffer};
+        order_many(d, f, ?reads[0], 4, ?writes_buf[0], 3);
+    }
+
+    if (f.pipeline != ADAM_PIPELINE) {
+        d.commands.vkCmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.adam_pipeline);
+        f.pipeline = ADAM_PIPELINE;
+    }
+    val offset: u32 = at::u32;
+    d.commands.vkCmdBindDescriptorSets(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.adam_layout, 0, 1, ?set, 1, ?offset);
+    d.commands.vkCmdDispatch(f.cmd, x::u32, rows::u32, 1);
+    f.bound      = nil;
+    f.beside     = nil;
+    f.dispatches = f.dispatches + 1;
+    ret 1;
+}
+
 fun dispatch(context: ptr, command: *B.Command) u1 {
     val d:      *Device    = context;
     var turned: B.Command  = oriented(command);
     val c:      *B.Command = ?turned;
     val count:  usize      = B.count(c);
     if (count > INVALID::usize) { ret 0; }
+    if (sel c.op.adam)          { ret dispatch_adam(d, c, count); }
 
     # unused inputs bind the output so every binding names a live buffer
     var va: *B.View = ?c.y;
@@ -1733,4 +1931,142 @@ test variant__picks_the_kernel_of_one_input {
     if (variant(sweep, alone(types | ((L.HALF | L.ALIASED) << (L.B * L.TYPE_WIDTH))), 0) != half)                                  { ret 2; }
     if (variant(sweep, alone(types | (L.ALIASED << (L.A * L.TYPE_WIDTH))), 0) == half)                                             { ret 3; }
     if (variant(SWEEP + S.LARGE, types | (L.HALF << (L.B * L.TYPE_WIDTH)), 1) != (SWEEP + S.LARGE) * VARIANTS + STORAGES + L.HALF) { ret 4; }
+}
+
+#[testing]
+var barrier_count: u32 = 0;
+
+#[testing]
+#[convention("platform")]
+fun count_barrier(cmd: vk.CommandBuffer, src: u32, dst: u32, flags: u32, mc: u32, mb: *vk.MemoryBarrier, bc: u32, bb: *vk.BufferMemoryBarrier, ic: u32, ib: *vk.ImageMemoryBarrier) {
+    barrier_count = barrier_count + 1;
+}
+
+test adam_support_and_encoding {
+    var d: Device;
+    d.limits.maxPerStageDescriptorStorageBuffers = 4;
+    if (supports(?d, B.Operation.adam{}, B.DType.single{}))                                                        { ret 1; }
+    if (!supports(?d, B.Operation.fill{}, B.DType.single{}) || !supports(?d, B.Operation.add{}, B.DType.single{})) { ret 2; }
+
+    d.limits.maxPerStageDescriptorStorageBuffers = 5;
+    if (!supports(?d, B.Operation.adam{}, B.DType.single{})) { ret 3; }
+    if (supports(?d, B.Operation.adam{}, B.DType.half{}) || supports(?d, B.Operation.adam{}, B.DType.bfloat{}) ||
+        supports(?d, B.Operation.adam{}, B.DType.double{}) || supports(?d, B.Operation.adam{}, B.DType.int32{})) { ret 4; }
+    if ($size_of(L.Adam) > $size_of(L.Sweep)) { ret 5; }
+
+    var y_buf: B.Buffer = B.Buffer{dtype: B.DType.single{}};
+    var m_buf: B.Buffer = B.Buffer{dtype: B.DType.single{}};
+    var v_buf: B.Buffer = B.Buffer{dtype: B.DType.single{}};
+    var g_buf: B.Buffer = B.Buffer{dtype: B.DType.single{}};
+    var f_buf: B.Buffer = B.Buffer{dtype: B.DType.int32{}};
+    var p:     B.Adam   = B.Adam{
+        scale: 2.0, penalty: 0.1, keep: 0.99, beta1: 0.9, beta2: 0.999, step: 0.001, epsilon: 1e-8, round: B.DType.half{}
+    };
+    var c: B.Command = B.Command{
+        op:   B.Operation.adam{},
+        a:    B.View{buffer: ?g_buf, offset: 41, strides: [4]usize{120, 40, 10, 2}},
+        y:    B.View{buffer: ?y_buf, offset: 11, strides: [4]usize{60, 20, 5, 1}},
+        more: [B.MORE]B.View{
+            B.View{buffer: ?m_buf, offset: 21, strides: [4]usize{64, 21, 6, 1}},
+            B.View{buffer: ?v_buf, offset: 31, strides: [4]usize{68, 22, 7, 1}},
+            B.View{}
+        },
+        dims: [4]usize{2, 3, 4, 5},
+        adam: ?p
+    };
+
+    var e: L.Adam = encode_adam(?c);
+    if (e.d0 != 2 || e.d1 != 3 || e.d2 != 4 || e.d3 != 5)                                           { ret 6; }
+    if (e.y != 11 || e.y0 != 60 || e.y1 != 20 || e.y2 != 5 || e.y3 != 1)                            { ret 7; }
+    if (e.m != 21 || e.m0 != 64 || e.m1 != 21 || e.m2 != 6 || e.m3 != 1)                            { ret 8; }
+    if (e.v != 31 || e.v0 != 68 || e.v1 != 22 || e.v2 != 7 || e.v3 != 1)                            { ret 9; }
+    if (e.g != 41 || e.g0 != 120 || e.g1 != 40 || e.g2 != 10 || e.g3 != 2)                          { ret 10; }
+    if (e.one_minus_b1:~u32 != (1.0 - 0.9)::f32:~u32)                                               { ret 11; }
+    if (e.one_minus_b2:~u32 != (1.0 - 0.999)::f32:~u32)                                             { ret 12; }
+    if (e.scale != 2.0f32 || e.penalty != 0.1f32 || e.keep != 0.99f32)                              { ret 13; }
+    if (e.beta1 != 0.9f32 || e.beta2 != 0.999f32 || e.step != 0.001f32 || e.epsilon != (1e-8)::f32) { ret 14; }
+    if (e.check != 0 || e.grad != L.SINGLE || e.limit != 0x477ff000)                                { ret 15; }
+
+    c.more[2] = B.View{buffer: ?f_buf, offset: 7};
+    e         = encode_adam(?c);
+    if (e.check != 1 || e.flag != 7) { ret 16; }
+
+    p.round = B.DType.bfloat{};
+    if (encode_adam(?c).limit != 0x7f7f8000) { ret 17; }
+    p.round = B.DType.single{};
+    if (encode_adam(?c).limit != 0x7f800000) { ret 18; }
+    p.round = B.DType.double{};
+    if (encode_adam(?c).limit != 0x7f800000) { ret 19; }
+
+    g_buf.dtype = B.DType.half{};
+    if (encode_adam(?c).grad != L.HALF) { ret 20; }
+    g_buf.dtype = B.DType.bfloat{};
+    if (encode_adam(?c).grad != L.BFLOAT) { ret 21; }
+}
+
+test order_many_tracks_multi_output_hazards {
+    var d: Device;
+    d.commands.vkCmdPipelineBarrier = count_barrier;
+    val g:       vk.Buffer    = 1::usize:~ptr;
+    val y:       vk.Buffer    = 2::usize:~ptr;
+    val m:       vk.Buffer    = 3::usize:~ptr;
+    val v:       vk.Buffer    = 4::usize:~ptr;
+    val flag:    vk.Buffer    = 5::usize:~ptr;
+    val other1:  vk.Buffer    = 6::usize:~ptr;
+    val other2:  vk.Buffer    = 7::usize:~ptr;
+    val targets: [4]vk.Buffer = [4]vk.Buffer{y, m, v, flag};
+    var writes4: [4]vk.Buffer = [4]vk.Buffer{y, m, v, flag};
+    var read_g:  [1]vk.Buffer = [1]vk.Buffer{g};
+    var wr_o2:   [1]vk.Buffer = [1]vk.Buffer{other2};
+
+    var i: u32 = 0;
+    for (i < 4) {
+        val t:      vk.Buffer    = targets[i];
+        var pair_r: [2]vk.Buffer = [2]vk.Buffer{other1, t};
+        var pair_w: [2]vk.Buffer = [2]vk.Buffer{other2, t};
+
+        var f: Frame;
+        barrier_count = 0;
+        order_many(?d, ?f, ?read_g[0], 1, ?writes4[0], 4);
+        order_many(?d, ?f, ?pair_r[0], 2, ?wr_o2[0], 1);
+        if (barrier_count != 1) { ret (1 + i * 3)::i32; }
+
+        f             = Frame{};
+        barrier_count = 0;
+        order_many(?d, ?f, ?pair_r[0], 2, ?wr_o2[0], 1);
+        order_many(?d, ?f, ?read_g[0], 1, ?writes4[0], 4);
+        if (barrier_count != 1) { ret (2 + i * 3)::i32; }
+
+        f             = Frame{};
+        barrier_count = 0;
+        order_many(?d, ?f, ?read_g[0], 1, ?writes4[0], 4);
+        order_many(?d, ?f, ?pair_r[0], 1, ?pair_w[0], 2);
+        if (barrier_count != 1) { ret (3 + i * 3)::i32; }
+        i = i + 1;
+    }
+
+    var f: Frame;
+    barrier_count = 0;
+    var k: usize = 0;
+    for (k < 8) {
+        val base: usize        = 100 + k * 8;
+        var rs:   [4]vk.Buffer = [4]vk.Buffer{(base + 0):~ptr, (base + 1):~ptr, (base + 2):~ptr, (base + 3):~ptr};
+        var ws:   [3]vk.Buffer = [3]vk.Buffer{(base + 4):~ptr, (base + 5):~ptr, (base + 6):~ptr};
+        order_many(?d, ?f, ?rs[0], 4, ?ws[0], 3);
+        k = k + 1;
+    }
+    if (barrier_count != 0) { ret 13; }
+    var rs9: [4]vk.Buffer = [4]vk.Buffer{200::usize:~ptr, 201::usize:~ptr, 202::usize:~ptr, 203::usize:~ptr};
+    var ws9: [3]vk.Buffer = [3]vk.Buffer{204::usize:~ptr, 205::usize:~ptr, 206::usize:~ptr};
+    order_many(?d, ?f, ?rs9[0], 4, ?ws9[0], 3);
+    if (barrier_count != 1) { ret 14; }
+
+    f             = Frame{};
+    barrier_count = 0;
+    var chk1: [4]vk.Buffer = [4]vk.Buffer{300::usize:~ptr, 301::usize:~ptr, 302::usize:~ptr, 303::usize:~ptr};
+    var chk2: [4]vk.Buffer = [4]vk.Buffer{310::usize:~ptr, 311::usize:~ptr, 312::usize:~ptr, 313::usize:~ptr};
+    var fl:   [1]vk.Buffer = [1]vk.Buffer{flag};
+    order_many(?d, ?f, ?chk1[0], 4, ?fl[0], 1);
+    order_many(?d, ?f, ?chk2[0], 4, ?fl[0], 1);
+    if (barrier_count != 1) { ret 15; }
 }
