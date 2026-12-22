@@ -15,40 +15,24 @@ use shader.atomic;
 use shader.math;
 use shader.sync;
 use A: smll.backend.activation;
-use P: smll.backend.packing;
 use L: smll_be_vk.layout;
+use smll_be_vk.operand.Place;
+use smll_be_vk.operand.barrier;
+use smll_be_vk.operand.group;
+use smll_be_vk.operand.groups;
+use smll_be_vk.operand.lane;
+use smll_be_vk.operand.load;
+use smll_be_vk.operand.place;
+use smll_be_vk.operand.real;
+use smll_be_vk.operand.right;
+use smll_be_vk.operand.s;
+use smll_be_vk.operand.store;
+use smll_be_vk.operand.store_real;
+use smll_be_vk.operand.word;
 
-val WORKGROUP:              u32 = 2;
-val SHARED_ACQUIRE_RELEASE: u32 = 0x108;
-val NEG_INFINITY:           u32 = 0xff800000;
-val INT32_MIN:              u32 = 0x80000000;
-val INT32_MAX:              i32 = 0x7fffffff;
-
-val HALF_BITS:      u32 = 16;
-val HALF_MASK:      u32 = 0xffff;
-val HALF_SIGN:      u32 = 0x8000;
-val HALF_INFINITY:  u32 = 0x7c00;
-val HALF_QUIET:     u32 = 0x200;
-val HALF_EXPONENT:  u32 = 0x1f;
-val HALF_MANTISSA:  u32 = 0x3ff;
-val HALF_SHIFT:     u32 = 13;          # mantissa bits binary32 has beyond binary16
-val HALF_PRECISION: u32 = 10;          # binary16 mantissa bits
-val HALF_BIAS:      u32 = 112;         # binary32 exponent bias less binary16's
-val HALF_NORMAL:    u32 = 113;         # smallest binary32 exponent that is a normal binary16
-val HALF_OVERFLOW:  u32 = 143;         # smallest binary32 exponent beyond every binary16
-val HALF_SUBNORMAL: u32 = 126;         # less a binary32 exponent, the shift of its full mantissa into binary16 subnormal units
-val HALF_LOST:      u32 = 25;          # subnormal shifts at or beyond which the value rounds to zero
-val HALF_UNIT:      u32 = 0x33800000;  # 2^-24 as binary32, the least binary16 subnormal
-
-val FLOAT_SIGN:     u32 = 0x80000000;
-val FLOAT_EXPONENT: u32 = 0xff;
-val FLOAT_MANTISSA: u32 = 0x7fffff;
-val FLOAT_HIDDEN:   u32 = 0x800000;
-val FLOAT_SHIFT:    u32 = 23;
-val FLOAT_INFINITY: u32 = 0x7f800000;
-
-val BFLOAT_HALF:  u32 = 0x7fff;
-val BFLOAT_QUIET: u32 = 0x40;
+val NEG_INFINITY: u32 = 0xff800000;
+val INT32_MIN:    u32 = 0x80000000;
+val INT32_MAX:    i32 = 0x7fffffff;
 
 # floor(e^k) for k from zero until e^k leaves int32
 val EXP_FLOOR: [22]i32 = [22]i32{1, 2, 7, 20, 54, 148, 403, 1096, 2980, 8103, 22026, 59874, 162754, 442413,
@@ -60,197 +44,9 @@ val SIGMOID_ONE:   i32 = 37;
 val TANH_ONE:      i32 = 19;
 val TANH_NEGATIVE: i32 = -20;
 
-rec Words {
-    values: []u32;
-}
-
-#[gpu.storage(0, 0, "readonly")]
-var left:   Words;
-#[gpu.storage(0, 1, "readonly")]
-var right:  Words;
-#[gpu.storage(0, 2)]
-var output: Words;
-#[gpu.push]
-var s:      L.Shape;
-#[gpu.builtin("workgroup_id")]
-var group:  u32x3;
-#[gpu.builtin("num_workgroups")]
-var groups: u32x3;
-#[gpu.builtin("local_invocation_index")]
-var lane:   u32;
-
 # workgroup staging holds the bits of either arithmetic
 #[gpu.shared]
 var tile_a: [L.GROUP]u32;
-
-# blocking of this pipeline, sized by the largest so storage fits every specialization
-#[gpu.spec(0)]
-var block_m:  u32 = L.BLOCK_M;
-#[gpu.spec(1)]
-var block_n:  u32 = L.BLOCK_N;
-#[gpu.spec(2)]
-var block_k:  u32 = L.BLOCK_K;
-#[gpu.spec(3)]
-var thread_m: u32 = L.THREAD_M;
-#[gpu.spec(4)]
-var thread_n: u32 = L.THREAD_N;
-
-val LOADS: u32 = L.BLOCK_M * L.BLOCK_K / L.THREADS;
-
-# panel rows are padded so slab stores along the inner axis fall in distinct banks
-val PADDING: u32 = 4;
-val PANEL_A: u32 = L.BLOCK_M + PADDING;
-val PANEL_B: u32 = L.BLOCK_N + PADDING;
-
-#[gpu.shared]
-var panel_a: [L.BLOCK_K * PANEL_A]u32;
-#[gpu.shared]
-var panel_b: [L.BLOCK_K * PANEL_B]u32;
-
-#[intrinsic("spirv", "core", "OpControlBarrier")]
-fun barrier(execution: u32, memory: u32, semantics: u32);
-
-# physical positions of one output coordinate in every operand
-rec Place {
-    a: u32;
-    b: u32;
-    y: u32;
-}
-
-fun word(operand: u32, i: u32) u32 {
-    if (operand == L.A) { ret left.values[i]; }
-    if (operand == L.B) { ret right.values[i]; }
-    ret output.values[i];
-}
-
-fun bits(operand: u32) u32 {
-    ret (s.types >> (operand * L.TYPE_WIDTH)) & (L.TYPE_MASK | L.ALIASED);
-}
-
-fun storage(operand: u32) u32 {
-    ret bits(operand) & L.TYPE_MASK;
-}
-
-# the word holding a 16-bit element, read atomically where other invocations may be storing its other half
-fun shared(operand: u32, i: u32) u32 {
-    if (operand == L.Y)                   { ret atomic.atomic_load_u32(?output.values[i], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED); }
-    if ((bits(operand) & L.ALIASED) == 0) { ret word(operand, i); }
-    if (operand == L.A)                   { ret atomic.atomic_load_u32(?left.values[i], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED); }
-    ret atomic.atomic_load_u32(?right.values[i], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED);
-}
-
-fun narrow(operand: u32, i: u32) u32 {
-    ret (shared(operand, i >> 1) >> ((i & 1) * HALF_BITS)) & HALF_MASK;
-}
-
-# exact widening of binary16 bits
-fun widen(h: u32) f32 {
-    val sign:     u32 = (h & HALF_SIGN) << HALF_BITS;
-    val exponent: u32 = (h >> HALF_PRECISION) & HALF_EXPONENT;
-    val mantissa: u32 = h & HALF_MANTISSA;
-    if (exponent == HALF_EXPONENT) { ret (sign | FLOAT_INFINITY | (mantissa << HALF_SHIFT)):~f32; }
-    if (exponent == 0) {
-        val magnitude: f32 = mantissa::f32 * HALF_UNIT:~f32;
-        if (sign != 0) { ret -magnitude; }
-        ret magnitude;
-    }
-    ret (sign | ((exponent + HALF_BIAS) << FLOAT_SHIFT) | (mantissa << HALF_SHIFT)):~f32;
-}
-
-# shift right by n, rounding to nearest with ties to even
-fun round_shift(v: u32, n: u32) u32 {
-    val q:    u32 = v >> n;
-    val rest: u32 = v & ((1 << n) - 1);
-    val half: u32 = 1 << (n - 1);
-    if (rest > half || (rest == half && (q & 1) != 0)) { ret q + 1; }
-    ret q;
-}
-
-# binary16 bits nearest to x, ties to even, with quiet NaN
-fun half(x: f32) u32 {
-    val v:        u32 = x:~u32;
-    val sign:     u32 = (v >> HALF_BITS) & HALF_SIGN;
-    val exponent: u32 = (v >> FLOAT_SHIFT) & FLOAT_EXPONENT;
-    val mantissa: u32 = v & FLOAT_MANTISSA;
-    if (exponent == FLOAT_EXPONENT) {
-        if (mantissa != 0) { ret sign | HALF_INFINITY | HALF_QUIET | (mantissa >> HALF_SHIFT); }
-        ret sign | HALF_INFINITY;
-    }
-    if (exponent >= HALF_OVERFLOW) { ret sign | HALF_INFINITY; }
-    if (exponent >= HALF_NORMAL)   { ret sign | round_shift(((exponent - HALF_BIAS) << FLOAT_SHIFT) | mantissa, HALF_SHIFT); }
-
-    # the carry of a rounded subnormal becomes the least normal exponent
-    val n: u32 = HALF_SUBNORMAL - exponent;
-    if (exponent == 0 || n >= HALF_LOST) { ret sign; }
-    ret sign | round_shift(mantissa | FLOAT_HIDDEN, n);
-}
-
-# upper half of x rounded to nearest with ties to even, with quiet NaN, as the host stores bfloat
-fun bfloat(x: f32) u32 {
-    val v: u32 = x:~u32;
-    if ((v & FLOAT_INFINITY) == FLOAT_INFINITY && (v & FLOAT_MANTISSA) != 0) { ret (v >> HALF_BITS) | BFLOAT_QUIET; }
-    ret (v + BFLOAT_HALF + ((v >> HALF_BITS) & 1)) >> HALF_BITS;
-}
-
-fun real(operand: u32, i: u32) f32 {
-    val code: u32 = storage(operand);
-    if (code == L.INT32)  { ret (word(operand, i):~i32)::f32; }
-    if (code == L.SINGLE) { ret word(operand, i):~f32; }
-    if (code == L.HALF)   { ret widen(narrow(operand, i)); }
-    ret (narrow(operand, i) << HALF_BITS):~f32;
-}
-
-# replace one 16-bit element without disturbing the other half of its word, which another invocation may own
-fun put(i: u32, h: u32) {
-    val shift: u32 = (i & 1) * HALF_BITS;
-    atomic.atomic_and_u32(?output.values[i >> 1], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED, ~(HALF_MASK << shift));
-    atomic.atomic_or_u32(?output.values[i >> 1], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED, h << shift);
-}
-
-# element i of an operand in the arithmetic T, whose operands are all int32 when T is i32
-fun load[T](operand: u32, i: u32) T {
-    val x: T = 0i32::T;
-    $if ($type_of(x) == i32) { ret word(operand, i):~i32; }
-    $or                      { ret real(operand, i); }
-}
-
-fun store_real(i: u32, value: f32) {
-    var out: f32 = s.alpha:~f32 * value;
-    if (s.beta != 0) { out = out + s.beta:~f32 * real(L.Y, i); }
-
-    val code: u32 = storage(L.Y);
-    if (code == L.INT32)  { output.values[i] = out::i32:~u32; }
-    or (code == L.SINGLE) { output.values[i] = out:~u32; }
-    or (code == L.HALF)   { put(i, half(out)); }
-    or                    { put(i, bfloat(out)); }
-}
-
-fun store_whole(i: u32, value: i32) {
-    var out: i32 = s.alpha:~i32 * value;
-    if (s.beta != 0) { out = out + s.beta:~i32 * (output.values[i]:~i32); }
-    output.values[i] = out:~u32;
-}
-
-fun store[T](i: u32, value: T) {
-    $if ($type_of(value) == i32) { store_whole(i, value); }
-    $or                          { store_real(i, value); }
-}
-
-fun place(index: u32) Place {
-    var r:  u32 = index;
-    val i3: u32 = r % s.d3;
-    r = r / s.d3;
-    val i2: u32 = r % s.d2;
-    r = r / s.d2;
-    val i1: u32 = r % s.d1;
-    val i0: u32 = r / s.d1;
-
-    ret Place{
-        a: s.a + i0 * s.a0 + i1 * s.a1 + i2 * s.a2 + i3 * s.a3,
-        b: s.b + i0 * s.b0 + i1 * s.b1 + i2 * s.b2 + i3 * s.b3,
-        y: s.y + i0 * s.y0 + i1 * s.y1 + i2 * s.y2 + i3 * s.y3
-    };
-}
 
 fun larger[T](value: T, x: T) T {
     if (x > value || x != x) { ret x; }
@@ -267,80 +63,6 @@ fun fold[T](value: T, p: Place, first: u32, last: u32, stride: u32) T {
         or (s.op == L.SUM)     { out = out + x; }
         or                     { out = larger[T](out, x); }
         k = k + stride;
-    }
-    ret out;
-}
-
-fun packed() u1 {
-    ret s.op == L.Q4 || s.op == L.Q8;
-}
-
-# weight k of the packed row starting at word start
-fun weight(start: u32, k: u32) f32 {
-    val i: u32 = k % P.GROUP;
-    if (s.op == L.Q4) {
-        val block: u32 = start + k / P.GROUP * P.Q4_WORDS;
-        val byte:  u32 = i % P.HALF;
-        val shift: u32 = byte % P.PER_WORD * P.BYTE + i / P.HALF * P.NIBBLE;
-        val code:  u32 = (right.values[block + 1 + byte / P.PER_WORD] >> shift) & P.LOW;
-        ret right.values[block]:~f32 * (code:~i32 - P.Q4_ZERO)::f32;
-    }
-
-    val block: u32 = start + k / P.GROUP * P.Q8_WORDS;
-    val code:  u32 = (right.values[block + 1 + i / P.PER_WORD] >> (i % P.PER_WORD * P.BYTE)) & P.FULL;
-    ret right.values[block]:~f32 * (code:~i32 - P.Q8_ZERO)::f32;
-}
-
-# products of four activations from inner element k with the codes a word holds in the low bits of its bytes, unscaled.
-# plain ones are binary32 words inside the row, read without a branch so their loads overlap
-fun decoded($plain: u1, a: u32, k: u32, bits: u32, mask: u32, zero: i32) f32 {
-    var out: f32 = 0.0;
-    var i:   u32 = 0;
-    for (i < P.PER_WORD) {
-        val code: f32 = (((bits >> (i * P.BYTE)) & mask):~i32 - zero)::f32;
-        $if (plain) { out = out + left.values[a + k + i]:~f32 * code; }
-        $or {
-            if (k + i < s.inner) { out = out + real(L.A, a + k + i) * code; }
-        }
-        i = i + 1;
-    }
-    ret out;
-}
-
-# activations from inner element k through the packed block at word at
-fun block($plain: u1, a: u32, k: u32, at: u32) f32 {
-    var part: f32 = 0.0;
-    var w:    u32 = 0;
-    if (s.op == L.Q4) {
-        for (w < P.HALF / P.PER_WORD) {
-            val bits: u32 = right.values[at + 1 + w];
-            val low:  f32 = decoded(plain, a, k + w * P.PER_WORD, bits, P.LOW, P.Q4_ZERO);
-            part = part + low + decoded(plain, a, k + P.HALF + w * P.PER_WORD, bits >> P.NIBBLE, P.LOW, P.Q4_ZERO);
-            w    = w + 1;
-        }
-    }
-    or {
-        for (w < P.GROUP / P.PER_WORD) {
-            part = part + decoded(plain, a, k + w * P.PER_WORD, right.values[at + 1 + w], P.FULL, P.Q8_ZERO);
-            w    = w + 1;
-        }
-    }
-    ret right.values[at]:~f32 * part;
-}
-
-# activations at p.a through the packed row at p.b, summing the blocks from first with the given stride
-fun unpack(p: Place, first: u32, stride: u32) f32 {
-    val single: u1  = storage(L.A) == L.SINGLE;
-    var words:  u32 = P.Q8_WORDS;
-    if (s.op == L.Q4) { words = P.Q4_WORDS; }
-
-    var out: f32 = 0.0;
-    var g:   u32 = first;
-    for (g * P.GROUP < s.inner) {
-        val k: u32 = g * P.GROUP;
-        if (single && k + P.GROUP <= s.inner) { out = out + block(1, p.a, k, p.b + g * words); }
-        or                                    { out = out + block(0, p.a, k, p.b + g * words); }
-        g = g + stride;
     }
     ret out;
 }
@@ -496,148 +218,6 @@ fun element[T]() {
     or { store[T](p.y, pointwise[T](p)); }
 }
 
-# operand slabs one invocation moves from storage into workgroup memory
-rec Slabs {
-    a: [LOADS]u32;
-    b: [LOADS]u32;
-}
-
-# element k along the contraction of the right operand's column at b
-fun factor[T](b: u32, k: u32) T {
-    val x: T = 0i32::T;
-    $if ($type_of(x) == f32) {
-        if (packed()) { ret weight(b, k); }
-    }
-    ret load[T](L.B, b + k * s.bstep);
-}
-
-# read the slabs starting at inner element k into registers, zero beyond the operands.
-# contiguous operands load along their contiguous axis
-fun fetch[T](into: *Slabs, a: u32, b: u32, r0: u32, c0: u32, k: u32) {
-    var t: u32 = 0;
-    for (t < block_m * block_k / L.THREADS) {
-        val n:  u32 = lane + t * L.THREADS;
-        var r:  u32 = n / block_k;
-        var kk: u32 = n % block_k;
-        if (s.astep != 1) {
-            r  = n % block_m;
-            kk = n / block_m;
-        }
-        var v: T = 0i32::T;
-        if (r0 + r < s.d2 && k + kk < s.inner) { v = load[T](L.A, a + (r0 + r) * s.a2 + (k + kk) * s.astep); }
-        into.a[t] = v:~u32;
-        t         = t + 1;
-    }
-    t = 0;
-    for (t < block_k * block_n / L.THREADS) {
-        val n:  u32 = lane + t * L.THREADS;
-        var c:  u32 = n % block_n;
-        var kk: u32 = n / block_n;
-        if (s.b3 != 1) {
-            c  = n / block_k;
-            kk = n % block_k;
-        }
-        var v: T = 0i32::T;
-        if (c0 + c < s.d3 && k + kk < s.inner) { v = factor[T](b + (c0 + c) * s.b3, k + kk); }
-        into.b[t] = v:~u32;
-        t         = t + 1;
-    }
-}
-
-# write fetched slabs into the panels, in the same placement fetch read them
-fun stage(from: *Slabs) {
-    var t: u32 = 0;
-    for (t < block_m * block_k / L.THREADS) {
-        val n:  u32 = lane + t * L.THREADS;
-        var r:  u32 = n / block_k;
-        var kk: u32 = n % block_k;
-        if (s.astep != 1) {
-            r  = n % block_m;
-            kk = n / block_m;
-        }
-        panel_a[kk * PANEL_A + r] = from.a[t];
-        t                         = t + 1;
-    }
-    t = 0;
-    for (t < block_k * block_n / L.THREADS) {
-        val n:  u32 = lane + t * L.THREADS;
-        var c:  u32 = n % block_n;
-        var kk: u32 = n / block_n;
-        if (s.b3 != 1) {
-            c  = n / block_k;
-            kk = n % block_k;
-        }
-        panel_b[kk * PANEL_B + c] = from.b[t];
-        t                         = t + 1;
-    }
-}
-
-# one output block of one batch. both operands are staged a slab at a time through workgroup memory, the next
-# slab loading into registers while the current one is multiplied, and each invocation accumulates a block of
-# outputs spread across the tile so neighbours read and write neighbours
-fun blocked[T]() {
-    val tx: u32 = lane % (block_n / thread_n);
-    val ty: u32 = lane / (block_n / thread_n);
-    val r0: u32 = group[1] * block_m;
-    val c0: u32 = group[0] * block_n;
-    val i0: u32 = group[2] / s.d1;
-    val i1: u32 = group[2] % s.d1;
-    val a:  u32 = s.a + i0 * s.a0 + i1 * s.a1;
-    val b:  u32 = s.b + i0 * s.b0 + i1 * s.b1;
-
-    var acc:  [L.THREAD_M * L.THREAD_N]T;
-    var next: Slabs;
-    fetch[T](?next, a, b, r0, c0, 0);
-
-    var k: u32 = 0;
-    for (k < s.inner) {
-        stage(?next);
-        barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
-        if (k + block_k < s.inner) { fetch[T](?next, a, b, r0, c0, k + block_k); }
-
-        var kk: u32 = 0;
-        for (kk < block_k) {
-            var left:  [L.THREAD_M]T;
-            var right: [L.THREAD_N]T;
-            var i:     u32 = 0;
-            for (i < thread_m) {
-                left[i] = panel_a[kk * PANEL_A + ty + i * (block_m / thread_m)]:~T;
-                i       = i + 1;
-            }
-            var j: u32 = 0;
-            for (j < thread_n) {
-                right[j] = panel_b[kk * PANEL_B + tx + j * (block_n / thread_n)]:~T;
-                j        = j + 1;
-            }
-            i = 0;
-            for (i < thread_m) {
-                j = 0;
-                for (j < thread_n) {
-                    acc[i * thread_n + j] = acc[i * thread_n + j] + left[i] * right[j];
-                    j                     = j + 1;
-                }
-                i = i + 1;
-            }
-            kk = kk + 1;
-        }
-        barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
-        k = k + block_k;
-    }
-
-    val y: u32 = s.y + i0 * s.y0 + i1 * s.y1;
-    var i: u32 = 0;
-    for (i < thread_m) {
-        val row: u32 = r0 + ty + i * (block_m / thread_m);
-        var j:   u32 = 0;
-        for (j < thread_n) {
-            val col: u32 = c0 + tx + j * (block_n / thread_n);
-            if (row < s.d2 && col < s.d3) { store[T](y + row * s.y2 + col * s.y3, acc[i * thread_n + j]); }
-            j = j + 1;
-        }
-        i = i + 1;
-    }
-}
-
 # one inner chunk of one output, reduced across the workgroup by a shared tree
 fun grouped[T]() {
     val g: u32 = group[1] * groups[0] + group[0];
@@ -650,7 +230,7 @@ fun grouped[T]() {
     if (last > s.inner) { last = s.inner; }
 
     tile_a[lane] = fold[T](empty[T](), p, first + lane, last, L.GROUP):~u32;
-    barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+    barrier();
 
     var width: u32 = L.GROUP / 2;
     for (width > 0) {
@@ -660,39 +240,17 @@ fun grouped[T]() {
             if (s.op == L.MAXIMUM) { tile_a[lane] = larger[T](mine, other):~u32; }
             or                     { tile_a[lane] = (mine + other):~u32; }
         }
-        barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+        barrier();
         width = width / 2;
     }
 
     if (lane == 0) { store[T](p.y + chunk * s.ystep, tile_a[0]:~T); }
 }
 
-# outputs of a packed product, each summed by chunk invocations over blocks of their own and settled after one barrier
-fun divided() {
-    val each:  u32 = L.GROUP / s.chunk;
-    val base:  u32 = (group[1] * groups[0] + group[0]) * each;
-    val count: u32 = s.d0 * s.d1 * s.d2 * s.d3;
-    val index: u32 = base + lane / s.chunk;
-    var part:  f32 = 0.0;
-    if (index < count) { part = unpack(place(index), lane % s.chunk, s.chunk); }
-    tile_a[lane] = part:~u32;
-    barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
-
-    if (lane >= each || base + lane >= count) { ret; }
-    var sum: f32 = 0.0;
-    var i:   u32 = 0;
-    for (i < s.chunk) {
-        sum = sum + tile_a[lane * s.chunk + i]:~f32;
-        i   = i + 1;
-    }
-    val p: Place = place(base + lane);
-    store_real(p.y, sum);
-}
-
 # synchronize after the read as the next reduction reuses the same shared storage
 fun row_fold(x: f32, maximum: u1) f32 {
     tile_a[lane] = x:~u32;
-    barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+    barrier();
     var width: u32 = L.GROUP / 2;
     for (width > 0) {
         if (lane < width) {
@@ -701,12 +259,12 @@ fun row_fold(x: f32, maximum: u1) f32 {
             if (maximum) { tile_a[lane] = larger[f32](a, b):~u32; }
             or           { tile_a[lane] = (a + b):~u32; }
         }
-        barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+        barrier();
         width = width / 2;
     }
 
     val result: f32 = tile_a[0]:~f32;
-    barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+    barrier();
     ret result;
 }
 
@@ -775,17 +333,6 @@ fun main() {
         row();
         ret;
     }
-    if (s.mode == L.SPLIT) {
-        divided();
-        ret;
-    }
     if (s.number == L.INTEGER) { run[i32](); }
     or                         { run[f32](); }
-}
-
-#[gpu.stage("compute")]
-#[gpu.workgroup(L.THREADS, 1, 1)]
-fun product() {
-    if (s.number == L.INTEGER) { blocked[i32](); }
-    or                         { blocked[f32](); }
 }

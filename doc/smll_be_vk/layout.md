@@ -18,7 +18,7 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
 | `TILE` | `u32` | `8` | product tile width and height |
-| `GROUP` | `u32` | `TILE * TILE` | invocations per workgroup of the general kernel |
+| `GROUP` | `u32` | `TILE * TILE` | invocations per workgroup of every kernel but the tiled product |
 | `BLOCK_M` | `u32` | `128` | largest product output rows per workgroup |
 | `BLOCK_N` | `u32` | `128` | largest product output columns per workgroup |
 | `BLOCK_K` | `u32` | `8` | largest inner elements staged per step |
@@ -61,11 +61,10 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `ADAPTIVE` | `u32` | `31` | normalized optimizer direction |
 | `Q4` | `u32` | `32` | product with packed four-bit weights |
 | `Q8` | `u32` | `33` | product with packed eight-bit weights |
-| `ROW` | `u32` | `3` | one workgroup per dense row |
 | `ELEMENT` | `u32` | `0` | one invocation per output element |
-| `TILED` | `u32` | `1` | one product workgroup per output block, through the product entry point |
-| `GROUPED` | `u32` | `2` | one workgroup per output and inner chunk |
-| `SPLIT` | `u32` | `4` | chunk invocations per output of a packed product, one workgroup for as many outputs as fit |
+| `GROUPED` | `u32` | `1` | one workgroup per output and inner chunk |
+| `ROW` | `u32` | `2` | one workgroup per dense row |
+| `LOT` | `u32` | `8` | consecutive elements the vector kernels read together, whole vectors in every precision |
 | `SINGLE` | `u32` | `0` | binary32 storage |
 | `INT32` | `u32` | `1` | two's complement 32-bit storage |
 | `HALF` | `u32` | `2` | binary16 storage, two elements per word with the first in the low half |
@@ -147,7 +146,7 @@ push constants in physical elements, mirroring the backend command
 | Field | Type | |
 | :--- | :--- | :--- |
 | `op` | `u32` | operation code |
-| `mode` | `u32` | invocation layout |
+| `mode` | `u32` | invocation layout of the general kernel |
 | `types` | `u32` | storage code of each operand at its shift |
 | `number` | `u32` | arithmetic, real or integer |
 | `inner` | `u32` | contraction, reduction or plan length |
@@ -155,7 +154,7 @@ push constants in physical elements, mirroring the backend command
 | `d1` | `u32` | second extent |
 | `d2` | `u32` | third extent, product rows |
 | `d3` | `u32` | innermost extent, product columns |
-| `chunk` | `u32` | inner elements per workgroup in grouped mode, invocations per output in split mode, epsilon bits in row mode |
+| `chunk` | `u32` | inner elements per workgroup in grouped mode, epsilon bits in row mode, invocations per output in the vector kernels, or per lot of outputs in their columns entry |
 | `chunks` | `u32` | workgroups per output in grouped mode |
 | `alpha` | `u32` | bits of the result scale or fill value, binary32 for real and two's complement for integer arithmetic |
 | `beta` | `u32` | bits of the previous output scale, encoded like alpha |

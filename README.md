@@ -26,7 +26,7 @@ The backend requires Vulkan 1.1 and no optional device feature. It stores `singl
 
 Tensors live in device-local memory, or in mapped memory on devices that share it with the host. Commands, zero fills and uploads are recorded into a ring of frames, each with its own command buffer, descriptor pool, staging range and fence, so a training step queues without host round trips until something is read back. Each frame tracks the buffers it has read and written and places a barrier only where a command depends on an earlier one. Buffers are bound to regions of shared 64 MiB memory blocks, so allocating a tensor rarely reaches the driver, and emptied blocks are kept up to a fixed budget.
 
-Elementwise operations, gathers and scatters use one invocation per output. Normalization and sparse cross-entropy process one row per workgroup. Affine LayerNorm first broadcasts the bias into the result, then the row kernel accumulates the scaled normalized values. Products run in a register-blocked kernel that keeps each invocation's outputs in registers and streams operand slabs through shared memory. Reductions and long contractions use one workgroup per output with a shared-memory tree, and split very long inner axes into two passes through a device scratch buffer.
+Elementwise operations, gathers and scatters use one invocation per output. Normalization and sparse cross-entropy process one row per workgroup. Affine LayerNorm first broadcasts the bias into the result, then the row kernel accumulates the scaled normalized values. Products run in a register-blocked kernel that keeps each invocation's outputs in registers and streams operand slabs through shared memory. A product of one row or one column has no operand to share across a tile, so it runs in kernels that read a vector of elements at a time and split each output among a few invocations. They need both operands in real precisions, starts and strides in multiples of eight elements, and weights contiguous along the inner axis or along the outputs. Packed weights always run there. Other products of that shape, reductions and long contractions use one workgroup per output with a shared-memory tree, and split very long inner axes into two passes through a device scratch buffer.
 
 ## Work on it
 
@@ -36,7 +36,7 @@ mach build .
 mach test .
 ```
 
-- [Device implementation](src/device.mach) · [Shader](src/compute.mach) · [Reference](doc/smll_be_vk/README.md)
+- [Device implementation](src/device.mach) · Shaders: [general](src/compute.mach), [tiled products](src/tile.mach), [products of one row](src/vector.mach) · [Reference](doc/smll_be_vk/README.md)
 
 The unit tests need no GPU. SMLL's [Vulkan demo](https://github.com/briar-systems/smll/tree/main/demo/vulkan) checks every mode, every precision, hazard ordering, gradients, host callbacks and a full AdamW training run against the CPU. To run it against a change here, set its `[dep.smll_be_vk]` to `path` with your checkout and run `mach dep pull`.
 

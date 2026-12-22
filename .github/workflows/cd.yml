@@ -34,7 +34,7 @@ jobs:
       profile: release
       runners: '["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest", "windows-11-arm", "macos-15", "macos-15-intel"]'
 
-  # one archive per target, without the shader the library embeds, cross-compiled at the paths mach's build plan reports
+  # one archive per target, without the shaders the library embeds, cross-compiled at the paths mach's build plan reports
   package:
     needs: verify
     runs-on: ubuntu-latest
@@ -60,7 +60,7 @@ jobs:
           mach build . --all -p release --plan | awk '
             /^unit / { name = $3; for (i = 4; i < NF; i++) if ($i == "target") target = $(i + 1) }
             $1 == "tuple" { split($2, t, "-"); os = t[2] }
-            $1 == "out" && name != "compute" { print name, target, os, $2 }' |
+            $1 == "out" && os != "vulkan" { print name, target, os, $2 }' |
           while read -r name target os path; do
             archive="$PWD/dist/$name-$version-$target"
             case "$os" in

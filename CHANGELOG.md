@@ -11,6 +11,9 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ### Changed
 
+- Products of one row or one column with `single`, `half` and `bfloat` weights read whole vectors of elements, as packed weights already did in part. On an RTX 2080 SUPER one row through 8192 by 2048 `bfloat` weights takes a fifth of the time it did ([#9](https://github.com/briar-systems/smll-be-vulkan/issues/9)).
+- Products of packed weights read `half` and `bfloat` activations as whole vectors, which was only done for `single`.
+- The shaders of tiled products and of one-row products are modules of their own, so their workgroup memory no longer limits how many workgroups the other kernels run at once.
 - Mach 8.20.3 or newer in the 8 series is required, because earlier compilers can use wrong values in optimized x86-64 builds ([mirl#1456](https://github.com/briar-systems/mirl/issues/1456)).
 
 ## [0.1.0] - 2026-12-21
