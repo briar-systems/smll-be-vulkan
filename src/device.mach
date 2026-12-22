@@ -3,6 +3,7 @@
 use B: smll.backend;
 use P: smll.backend.packing;
 use T: smll.tensor;
+use C: smll_be_vk.cooperative;
 use L: smll_be_vk.layout;
 use R: smll_be_vk.region;
 use S: smll_be_vk.sweep;
@@ -19,6 +20,7 @@ val INVALID:     u32   = 0xffffffff;
 val INT32_LOW:   f64   = -2147483648.0;
 val INT32_HIGH:  f64   = 2147483647.0;
 val API_VERSION: u32   = (1u32 << 22) | (1u32 << 12);
+val NEWEST:      u32   = (1u32 << 22) | (3u32 << 12);  # version whose features a device that has it may be asked for
 val BINDINGS:    u32   = 3;
 val PIPELINES:   u32   = SWEEP + S.KERNELS;
 val BESIDE:      u32   = 2;  # bindings of the second set, a plan and scratch or a bias
@@ -77,6 +79,8 @@ val THIN_CODE:    [_]u8;
 val POOL_CODE:    [_]u8;
 #[embed("{artifact.softmax.out}")]
 val SOFTMAX_CODE: [_]u8;
+#[embed("{artifact.settle.out}")]
+val SETTLE_CODE:  [_]u8;
 
 # one SPIR-V module
 # ---
@@ -87,12 +91,12 @@ rec Shader {
     size: usize;
 }
 
-val SHADERS: u32             = 7;
+val SHADERS: u32             = 9;
 val MODULES: [SHADERS]Shader = [SHADERS]Shader{
     Shader{code: ?COMPUTE_CODE, size: $length_of(COMPUTE_CODE)}, Shader{code: ?TILE_CODE, size: $length_of(TILE_CODE)},
     Shader{code: ?VECTOR_CODE, size: $length_of(VECTOR_CODE)}, Shader{code: ?CONV_CODE, size: $length_of(CONV_CODE)},
     Shader{code: ?THIN_CODE, size: $length_of(THIN_CODE)}, Shader{code: ?SOFTMAX_CODE, size: $length_of(SOFTMAX_CODE)},
-    Shader{code: ?POOL_CODE, size: $length_of(POOL_CODE)}
+    Shader{code: ?POOL_CODE, size: $length_of(POOL_CODE)}, Shader{code: ?SETTLE_CODE, size: $length_of(SETTLE_CODE)}, Shader{}
 };
 val COMPUTE_MODULE: u32 = 0;
 val TILE_MODULE:    u32 = 1;
@@ -101,6 +105,8 @@ val CONV_MODULE:    u32 = 3;
 val THIN_MODULE:    u32 = 4;
 val SOFTMAX_MODULE: u32 = 5;
 val POOL_MODULE:    u32 = 6;
+val SETTLE_MODULE:  u32 = 7;
+val MATRIX_MODULE:  u32 = 8;  # of the size the device multiplies
 
 # products with at least this many large blocks use them, smaller ones spread small blocks over more workgroups
 val LARGE_BLOCKS: usize = 64;
@@ -140,6 +146,11 @@ val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
     Entry{shader: SOFTMAX_MODULE, blocking: ?L.GRADIENT_LONE, typed: 1},
     Entry{shader: SOFTMAX_MODULE, blocking: ?L.GRADIENT_MEASURE, typed: 1},
     Entry{shader: SOFTMAX_MODULE, blocking: ?L.GRADIENT_SETTLE, typed: 1, joins: 1},
+    Entry{shader: MATRIX_MODULE, name: "product", blocking: ?L.MATRIX_OUTER_OUTER},
+    Entry{shader: MATRIX_MODULE, name: "product", blocking: ?L.MATRIX_OUTER_INNER},
+    Entry{shader: MATRIX_MODULE, name: "product", blocking: ?L.MATRIX_INNER_OUTER},
+    Entry{shader: MATRIX_MODULE, name: "product", blocking: ?L.MATRIX_INNER_INNER},
+    Entry{shader: SETTLE_MODULE, name: "settle", joins: 1},
     Entry{shader: POOL_MODULE, blocking: ?L.WINDOW_JOINED, typed: 1, joins: 1},
     Entry{shader: CONV_MODULE, blocking: ?L.LARGE, typed: 1},
     Entry{shader: CONV_MODULE, blocking: ?L.BROAD, typed: 1},
@@ -166,7 +177,9 @@ val COLUMNS: u32 = 4;
 val PACKED:  u32 = 5;
 val AFFINE:  u32 = 6;
 val SOFTMAX: u32 = 7;                     # first kernel of the rows of a softmax, the ways of each kind being neighbours
-val JOIN:    u32 = SOFTMAX + 3 * L.WAYS;  # what the parts of a window left
+val MATRIX:  u32 = SOFTMAX + 3 * L.WAYS;  # first way of reading cooperative matrices
+val SETTLED: u32 = MATRIX + C.WAYS;       # outputs from the sums they left
+val JOIN:    u32 = SETTLED + 1;           # what the parts of a window left
 val SWEEP:   u32 = JOIN + 1;              # first kernel of a sweep, the others in the order of a plan
 
 # one allocation of driver memory, shared out to buffers of its memory type as regions
@@ -275,6 +288,7 @@ rec Device {
     queue:       vk.Queue;
     family:      u32;
     shared:      u1;
+    matrices:    C.Offer;
     limits:      vk.PhysicalDeviceLimits;
     memory:      vk.PhysicalDeviceMemoryProperties;
     set_layout:  vk.DescriptorSetLayout;
@@ -298,7 +312,7 @@ fun instance(d: *Device, loader: vk.GetInstanceProcAddr) u1 {
     var global: vk.Global;
     if (loader == nil || vk.load_global_into(?global, loader) <= 0 || global.vkCreateInstance == nil) { ret 0; }
 
-    var app:  vk.ApplicationInfo    = vk.ApplicationInfo{sType: vk.STRUCTURE_TYPE_APPLICATION_INFO, apiVersion: API_VERSION};
+    var app:  vk.ApplicationInfo    = vk.ApplicationInfo{sType: vk.STRUCTURE_TYPE_APPLICATION_INFO, apiVersion: NEWEST};
     var info: vk.InstanceCreateInfo = vk.InstanceCreateInfo{sType: vk.STRUCTURE_TYPE_INSTANCE_CREATE_INFO, pApplicationInfo: ?app};
     if (global.vkCreateInstance(?info, nil, ?d.instance) != vk.SUCCESS) { ret 0; }
 
@@ -365,6 +379,14 @@ fun open_device(d: *Device, loader: vk.GetInstanceProcAddr, index: usize) u1 {
     var device: vk.DeviceCreateInfo = vk.DeviceCreateInfo{
         sType: vk.STRUCTURE_TYPE_DEVICE_CREATE_INFO, queueCreateInfoCount: 1, pQueueCreateInfos: ?queue
     };
+    d.matrices = C.offer(?d.api, d.physical, properties.apiVersion, ?scratch);
+    var features: C.Features;
+    var name:     *u8 = vk.KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+    if (d.matrices.size != nil) {
+        device.pNext                   = C.request(?features);
+        device.enabledExtensionCount   = 1;
+        device.ppEnabledExtensionNames = ?name;
+    }
     if (d.api.vkCreateDevice(d.physical, ?device, nil, ?d.device) != vk.SUCCESS)         { ret 0; }
     if (vk.load_device_into(?d.commands, gdpa, d.device) <= 0 || !complete(?d.commands)) { ret 0; }
     d.commands.vkGetDeviceQueue(d.device, family, 0, ?d.queue);
@@ -399,8 +421,13 @@ fun setup(d: *Device) u1 {
 
     i = 0;
     for (i < SHADERS) {
+        var from: Shader = MODULES[i];
+        if (i == MATRIX_MODULE) {
+            if (d.matrices.size == nil) { brk; }
+            from = Shader{code: d.matrices.size.code, size: d.matrices.size.bytes};
+        }
         var shader: vk.ShaderModuleCreateInfo = vk.ShaderModuleCreateInfo{
-            sType: vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize: MODULES[i].size, pCode: MODULES[i].code
+            sType: vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize: from.size, pCode: from.code
         };
         if (d.commands.vkCreateShaderModule(d.device, ?shader, nil, ?d.modules[i]) != vk.SUCCESS) { ret 0; }
         i = i + 1;
@@ -435,8 +462,8 @@ fun pipeline(d: *Device, number: u32) vk.Pipeline {
     val e:    *Entry = ?ENTRIES[number / VARIANTS];
     val part: u32    = number % VARIANTS;
     var name: *u8    = e.name;
-    if (e.typed) { name = STORED[part % STORAGES]; }
-    if (e.joins) { name = JOINED[part % STORAGES]; }
+    if (e.typed)            { name = STORED[part % STORAGES]; }
+    if (e.typed && e.joins) { name = JOINED[part % STORAGES]; }
     var info: vk.ComputePipelineCreateInfo = vk.ComputePipelineCreateInfo{
         sType: vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, layout: d.layout,
         stage: vk.PipelineShaderStageCreateInfo{sType: vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -457,6 +484,16 @@ fun pipeline(d: *Device, number: u32) vk.Pipeline {
         blocking                       = @e.blocking;
         blocking.bias                  = part / STORAGES;
         info.stage.pSpecializationInfo = ?special;
+    }
+
+    # the invocations that share a matrix are a subgroup, which has to be the whole workgroup
+    var subgroup: vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo = vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo{
+        sType: vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, requiredSubgroupSize: d.matrices.lanes
+    };
+    if (e.shader == MATRIX_MODULE) {
+        blocking.k       = d.matrices.lanes;
+        info.stage.pNext = ?subgroup;
+        info.stage.flags = vk.PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     }
     if (d.commands.vkCreateComputePipelines(d.device, nil, 1, ?info, nil, ?d.pipelines[number]) != vk.SUCCESS) { ret nil; }
     ret d.pipelines[number];
@@ -676,6 +713,7 @@ fun claim(d: *Device, w: *Allocation, b: *Block, r: *vk.MemoryRequirements) u1 {
     # a mapped region starts where a mapping of its own would, so the host reads it aligned as one
     var alignment: usize = r.alignment;
     if (b.mapped != nil && d.limits.minMemoryMapAlignment > alignment) { alignment = d.limits.minMemoryMapAlignment; }
+    if (d.matrices.size != nil && alignment < C.ALIGNMENT)             { alignment = C.ALIGNMENT; }
 
     val at: opt[usize] = R.take(?b.space, r.size, alignment);
     if (sel at.none) { ret 0; }
@@ -1489,6 +1527,51 @@ fun tiled(d: *Device, c: *B.Command) u1 {
         c.dims[0] * c.dims[1] <= d.limits.maxComputeWorkGroupCount[2]::usize;
 }
 
+# run a product on cooperative matrices, which leave its sums in scratch, and settle its outputs from them
+fun matrices(d: *Device, c: *B.Command, s: *L.Shape, way: u32, a: *Allocation, b: *Allocation, y: *Allocation) u1 {
+    val size:    *C.Size = d.matrices.size;
+    val batches: usize   = c.dims[0] * c.dims[1];
+    val cols:    usize   = C.padded(c.dims[3], size.wide);
+    val rows:    usize   = C.padded(c.dims[2], size.high);
+    if (batches * rows * cols > C.SUMS) {
+        val block: usize = (L.BLOCK * size.high)::usize;
+        val most:  usize = C.SUMS / (batches * cols) / block * block;
+        var first: usize = 0;
+        for (first < c.dims[2]) {
+            var part: B.Command = @c;
+            part.dims[2] = c.dims[2] - first;
+            if (part.dims[2] > most) { part.dims[2] = most; }
+            part.a.offset = c.a.offset + first * c.a.strides[2];
+            part.y.offset = c.y.offset + first * c.y.strides[2];
+            if (!dispatch(d, ?part)) { ret 0; }
+            first = first + most;
+        }
+        ret 1;
+    }
+    if (!reserve(d, batches * rows * cols * WORD)) { ret 0; }
+
+    var sums: L.Shape = @s;
+    sums.types = retype(s.types, L.Y, L.SINGLE);
+    sums.chunk = s.inner / size.deep * size.deep;
+    sums.y     = 0;
+    sums.y2    = cols::u32;
+    sums.y1    = (rows * cols)::u32;
+    if (!record(d, MATRIX + way, ?sums, a, b, nil, ?d.scratch, cols::u32 / (L.BLOCK * size.wide), rows::u32 / (L.BLOCK * size.high), batches::u32, 0)) { ret 0; }
+
+    # an invocation settles both outputs of a word where no other has one of them
+    var outputs: L.Shape = @s;
+    var each:    usize   = 1;
+    outputs.mode  = L.ELEMENT;
+    outputs.chunk = sums.chunk;
+    outputs.ystep = size.high;
+    outputs.bias  = size.wide;
+    if (s.y3 == 1 && ((s.y | s.y0 | s.y1 | s.y2 | s.d3) & 1) == 0) {
+        outputs.mode = L.PAIR;
+        each         = 2;
+    }
+    ret spread(d, SETTLED, ?outputs, a, b, y, ceil(B.count(c) / each, L.GROUP::usize));
+}
+
 fun dispatch(context: ptr, command: *B.Command) u1 {
     val d:      *Device    = context;
     var turned: B.Command  = oriented(command);
@@ -1554,6 +1637,11 @@ fun dispatch(context: ptr, command: *B.Command) u1 {
     }
     if (packed && !tiles) { ret share(d, PACKED, c, ?s, a, b, y); }
     if (tiles) {
+        if (s.op == L.PRODUCT && c.bias.buffer == nil) {
+            val way: u32 = C.way(c, d.matrices.size);
+            if (way != C.NONE) { ret matrices(d, c, ?s, way, a, b, y); }
+        }
+
         val batches: usize = c.dims[0] * c.dims[1];
         var entry:   u32   = LARGE;
         if (blocks(c, ?L.LARGE) * batches < LARGE_BLOCKS) { entry = SMALL; }

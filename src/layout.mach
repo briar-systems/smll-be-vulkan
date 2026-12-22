@@ -9,6 +9,7 @@ pub val BLOCK_K:  u32 = 8;    # largest inner elements staged per step
 pub val THREAD_M: u32 = 8;    # largest product output rows per invocation
 pub val THREAD_N: u32 = 8;    # largest product output columns per invocation
 pub val THREADS:  u32 = 256;  # invocations per product workgroup in every blocking
+pub val BLOCK:    u32 = 4;    # cooperative matrices along each edge of the outputs of a workgroup
 
 # blocking of a tiled kernel, specialized per pipeline as constants numbered in field order.
 # rows divide m and cols divide n, with m / rows * n / cols equal to THREADS, and each field at most its maximum
@@ -86,6 +87,13 @@ pub val WINDOW_MEASURED: Blocking = Blocking{m: MEASURED};
 pub val WINDOW_JOINED:   Blocking = Blocking{m: JOINED};
 pub val WINDOW_GIVEN:    Blocking = Blocking{m: GIVEN};
 
+# specializations of the products by cooperative matrices, by whether elements of the first operand and of the second lie
+# side by side along the contraction. the device gives the invocations of a subgroup in k
+pub val MATRIX_OUTER_OUTER: Blocking = Blocking{m: 0, n: 0};
+pub val MATRIX_OUTER_INNER: Blocking = Blocking{m: 0, n: 1};
+pub val MATRIX_INNER_OUTER: Blocking = Blocking{m: 1, n: 0};
+pub val MATRIX_INNER_INNER: Blocking = Blocking{m: 1, n: 1};
+
 pub val RUN: u32 = 4;  # places an invocation of the untiled sweep settles
 
 pub val FILL:    u32 = 0;   # alpha everywhere
@@ -143,6 +151,7 @@ pub val TOTAL: u32 = 40;  # sum over the inner axis with a term of the second in
 pub val ELEMENT: u32 = 0;  # one invocation per output element
 pub val GROUPED: u32 = 1;  # one workgroup per output and inner chunk
 pub val ROW:     u32 = 2;  # one workgroup per dense row
+pub val PAIR:    u32 = 3;  # one invocation per two neighbouring outputs
 
 pub val LOT: u32 = 8;  # consecutive elements the vector kernels read together, whole vectors in every precision
 
@@ -177,7 +186,8 @@ pub val INTEGER: u32 = 1;  # exact two's complement arithmetic over int32 operan
 # d2:     third extent, product rows
 # d3:     innermost extent, product columns
 # chunk:  inner elements per workgroup in grouped mode, epsilon bits in row mode, invocations per output in the vector
-#         kernels, or per lot of outputs in their columns entry, bits of the scale of a softmax
+#         kernels, or per lot of outputs in their columns entry, bits of the scale of a softmax, inner elements that whole
+#         cooperative matrices cover
 # chunks: workgroups per output in grouped mode, elements the first row of each matrix sees in a softmax
 # alpha:  bits of the result scale or fill value, binary32 for real and two's complement for integer arithmetic
 # beta:   bits of the previous output scale, encoded like alpha
@@ -199,8 +209,8 @@ pub val INTEGER: u32 = 1;  # exact two's complement arithmetic over int32 operan
 # y2:     output stride along d2
 # y3:     output stride along d3
 # ystep:  output stride per inner chunk, or per row for scatter, or strips of a softmax row per workgroup that shares it,
-#         or distance of neighbouring terms of a bias
-# bias:   offset of the bias
+#         or distance of neighbouring terms of a bias, or rows of a cooperative matrix of sums
+# bias:   offset of the bias, or columns of a cooperative matrix of sums
 pub rec Shape {
     op:     u32;
     mode:   u32;

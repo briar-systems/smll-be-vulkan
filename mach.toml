@@ -1,7 +1,7 @@
 [project]
 id = "smll_be_vk"
 version = "0.2.0"
-mach = "^8.20.3"
+mach = "^8.21.0"
 src = "src"
 work = "out/{target.name}/{profile.name}"
 
@@ -45,6 +45,14 @@ sys = "vulkan"
 abi = "shader"
 env = "vulkan1.1"
 
+# only a device that multiplies cooperative matrices is given these modules
+[target.matrix]
+arch = "spirv"
+sys = "vulkan"
+abi = "shader"
+env = "vulkan1.3"
+ext = ["CooperativeMatrixKHR", "SPV_KHR_cooperative_matrix", "Float16", "StorageBuffer16BitAccess"]
+
 [artifact.compute]
 kind = "module"
 entry = "compute.mach"
@@ -87,9 +95,21 @@ entry = "softmax.mach"
 out = "{project.work}/shader/softmax{artifact.suffix}"
 targets = ["gpu"]
 
+[artifact.settle]
+kind = "module"
+entry = "settle.mach"
+out = "{project.work}/shader/settle{artifact.suffix}"
+targets = ["gpu"]
+
+[artifact.matrix_16x16x16]
+kind = "module"
+entry = "matrix/16x16x16.mach"
+out = "{project.work}/shader/matrix_16x16x16{artifact.suffix}"
+targets = ["matrix"]
+
 [artifact.smll_be_vk]
 default = true
-need = ["artifact.compute", "artifact.tile", "artifact.vector", "artifact.conv", "artifact.thin", "artifact.pool", "artifact.softmax"]
+need = ["artifact.compute", "artifact.tile", "artifact.vector", "artifact.conv", "artifact.thin", "artifact.pool", "artifact.softmax", "artifact.settle", "artifact.matrix_16x16x16"]
 kind = "static"
 export = true
 entry = "device.mach"
@@ -119,8 +139,8 @@ pin = "de1ea945e3cb05442321b698a9c4b97c2224c121"
 
 [dep.vk]
 git = "https://github.com/briar-systems/mach-vk"
-version = "^0.11.0"
-pin = "340dbdff7d9c245b16743b38f50aedb8d2792636"
+version = "^0.12.0"
+pin = "0e4763ea649cb8720073cc5d3c677480bd380a7f"
 
 [dep.math]
 pin = "627a9d3767f64865507ad1f289cdca91170c592a"

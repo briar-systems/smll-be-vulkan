@@ -11,18 +11,26 @@ Version 0.2.0.
 | `thin` | `module` | [`smll_be_vk.thin`](thin.md) |
 | `pool` | `module` | [`smll_be_vk.pool`](pool.md) |
 | `softmax` | `module` | [`smll_be_vk.softmax`](softmax.md) |
+| `settle` | `module` | [`smll_be_vk.settle`](settle.md) |
+| `matrix_16x16x16` | `module` | [`smll_be_vk.matrix.16x16x16`](matrix/16x16x16.md) |
 | `smll_be_vk` | `static` | [`smll_be_vk.device`](device.md) |
+
+| Directory | |
+| :--- | :--- |
+| [`matrix/`](matrix/README.md) |  |
 
 | Module | |
 | :--- | :--- |
 | [`bias`](bias.md) | the bias of a convolution, one term for each channel it writes, which joins a sum just before a kernel stores it |
 | [`compute`](compute.md) | strided device kernels over rank-four output spaces sharing one descriptor layout |
 | [`conv`](conv.md) | convolutions tiled like products, one workgroup per block of maps and places |
+| [`cooperative`](cooperative.md) | cooperative matrices of a device, which products of half operands run on where it has a size the shaders are built for |
 | [`device`](device.md) | independent Vulkan compute devices |
 | [`layout`](layout.md) | shared host and SPIR-V command encoding |
 | [`operand`](operand.md) | operands of a device command as every kernel sees them: their bindings, storage formats and positions |
 | [`pool`](pool.md) | maxima of windows and their gradient, one invocation for a few places |
 | [`region`](region.md) | free space of one memory block, kept as address-ordered runs that merge as regions return |
+| [`settle`](settle.md) | outputs of a product from the sums its cooperative matrices left in scratch, in single and padded to whole blocks |
 | [`softmax`](softmax.md) | rows of probabilities and their gradient |
 | [`sweep`](sweep.md) | lower convolution and pooling commands to sweeps of filters over a source |
 | [`thin`](thin.md) | convolutions with few filters for each source plane, one invocation for a map or four and a few places |

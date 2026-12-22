@@ -28,6 +28,7 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `THREAD_M` | `u32` | `8` | largest product output rows per invocation |
 | `THREAD_N` | `u32` | `8` | largest product output columns per invocation |
 | `THREADS` | `u32` | `256` | invocations per product workgroup in every blocking |
+| `BLOCK` | `u32` | `4` | cooperative matrices along each edge of the outputs of a workgroup |
 | `LARGE` | `Blocking` | `Blocking{...}` |  |
 | `SMALL` | `Blocking` | `Blocking{...}` |  |
 | `BROAD` | `Blocking` | `Blocking{...}` | blockings of a sweep, by maps and places |
@@ -67,6 +68,10 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `WINDOW_MEASURED` | `Blocking` | `Blocking{...}` |  |
 | `WINDOW_JOINED` | `Blocking` | `Blocking{...}` |  |
 | `WINDOW_GIVEN` | `Blocking` | `Blocking{...}` |  |
+| `MATRIX_OUTER_OUTER` | `Blocking` | `Blocking{...}` | specializations of the products by cooperative matrices, by whether elements of the first operand and of the second lie side by side along the contraction |
+| `MATRIX_OUTER_INNER` | `Blocking` | `Blocking{...}` |  |
+| `MATRIX_INNER_OUTER` | `Blocking` | `Blocking{...}` |  |
+| `MATRIX_INNER_INNER` | `Blocking` | `Blocking{...}` |  |
 | `RUN` | `u32` | `4` | places an invocation of the untiled sweep settles |
 | `FILL` | `u32` | `0` | alpha everywhere |
 | `COPY` | `u32` | `1` | identity |
@@ -112,6 +117,7 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `ELEMENT` | `u32` | `0` | one invocation per output element |
 | `GROUPED` | `u32` | `1` | one workgroup per output and inner chunk |
 | `ROW` | `u32` | `2` | one workgroup per dense row |
+| `PAIR` | `u32` | `3` | one invocation per two neighbouring outputs |
 | `LOT` | `u32` | `8` | consecutive elements the vector kernels read together, whole vectors in every precision |
 | `SINGLE` | `u32` | `0` | binary32 storage |
 | `INT32` | `u32` | `1` | two's complement 32-bit storage |
@@ -209,7 +215,7 @@ push constants in physical elements, mirroring the backend command
 | `d1` | `u32` | second extent |
 | `d2` | `u32` | third extent, product rows |
 | `d3` | `u32` | innermost extent, product columns |
-| `chunk` | `u32` | inner elements per workgroup in grouped mode, epsilon bits in row mode, invocations per output in the vector kernels, or per lot of outputs in their columns entry, bits of the scale of a softmax |
+| `chunk` | `u32` | inner elements per workgroup in grouped mode, epsilon bits in row mode, invocations per output in the vector kernels, or per lot of outputs in their columns entry, bits of the scale of a softmax, inner elements that whole cooperative matrices cover |
 | `chunks` | `u32` | workgroups per output in grouped mode, elements the first row of each matrix sees in a softmax |
 | `alpha` | `u32` | bits of the result scale or fill value, binary32 for real and two's complement for integer arithmetic |
 | `beta` | `u32` | bits of the previous output scale, encoded like alpha |
@@ -230,8 +236,8 @@ push constants in physical elements, mirroring the backend command
 | `y1` | `u32` | output stride along d1 |
 | `y2` | `u32` | output stride along d2 |
 | `y3` | `u32` | output stride along d3 |
-| `ystep` | `u32` | output stride per inner chunk, or per row for scatter, or strips of a softmax row per workgroup that shares it, or distance of neighbouring terms of a bias |
-| `bias` | `u32` | offset of the bias |
+| `ystep` | `u32` | output stride per inner chunk, or per row for scatter, or strips of a softmax row per workgroup that shares it, or distance of neighbouring terms of a bias, or rows of a cooperative matrix of sums |
+| `bias` | `u32` | offset of the bias, or columns of a cooperative matrix of sums |
 
 ### Axis
 
