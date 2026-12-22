@@ -12,6 +12,7 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | :--- | :--- | :--- |
 | [`Line`](#line) | `rec` | one axis in one phase |
 | [`Part`](#part) | `rec` | the part of a sweep one workgroup or invocation settles besides its maps and places |
+| [`Spots`](#spots) | `rec` | where an invocation that settles a few places is in its sweep |
 | [`Tap`](#tap) | `rec` | a contracted element as its channel and tap |
 | [`Seat`](#seat) | `rec` | where a place reads its first tap, not live when no plane has it |
 | [`Row`](#row) | `rec` | where a place reads the first tap of a row of taps, not live when that row is outside the source |
@@ -20,6 +21,7 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | Functions | |
 | :--- | :--- |
 | [`part`](#part-1) | the part numbered i, with a group past the last for a number past every part |
+| [`spots`](#spots-1) | neighbouring invocations take neighbouring places, or groups where the sweep is woven, so that together they read whole cache lines |
 | [`tap`](#tap-1) | |
 | [`after`](#after) | the element by contracted elements after t |
 | [`seat`](#seat-1) | place j of a part, counting over planes, rows and columns |
@@ -75,6 +77,26 @@ the part of a sweep one workgroup or invocation settles besides its maps and pla
 | `slot` | `u32` | chunk of the contraction in this dispatch |
 | `k` | `u32` | first contracted element |
 | `last` | `u32` | contracted element after the last one |
+
+### Spots
+
+```mach
+pub rec Spots {
+    b:    Part;
+    m:    u32;
+    j:    u32;
+    turn: u32;
+}
+```
+
+where an invocation that settles a few places is in its sweep
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `b` | `Part` | part it belongs to |
+| `m` | `u32` | which of the invocations that share the maps of its places |
+| `j` | `u32` | first of its places, the others a turn apart |
+| `turn` | `u32` | places between two of its own |
 
 ### Tap
 
@@ -134,6 +156,20 @@ pub fun part(p: smll_be_vk.layout.Sweep, i: u32) Part
 ```
 
 the part numbered i, with a group past the last for a number past every part
+
+### spots
+
+```mach
+#[relax("float-contract")]
+pub fun spots(p: smll_be_vk.layout.Sweep, tall: u32) Spots
+```
+
+neighbouring invocations take neighbouring places, or groups where the sweep is woven, so that together they read
+whole cache lines
+
+| Parameter | |
+| :--- | :--- |
+| `tall` | invocations that share the maps of a place |
 
 ### tap
 

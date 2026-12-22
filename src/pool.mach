@@ -114,34 +114,9 @@ fun given(p: L.Sweep, r: W.Row, along: i32, step: u32, x: f32) f32 {
     ret pairs.values[at + 1]:~f32;
 }
 
-# where an invocation is in its sweep
-# ---
-# b:    part it belongs to
-# j:    first of its places, the others a turn apart
-# turn: places between two of its own
-rec Spots {
-    b:    W.Part;
-    j:    u32;
-    turn: u32;
-}
-
-#[relax("float-contract")]
-fun spots(p: L.Sweep) Spots {
-    val turn: u32 = (p.planes * p.y.places * p.x.places + L.RUN - 1) / L.RUN;
-    val i:    u32 = (group[0] + p.first) * L.GROUP + lane;
-    if (p.woven != 0) {
-        val rest: u32 = i / p.groups;
-        val each: u32 = p.y.phases * p.x.phases * p.chunks;
-        val n:    u32 = rest / turn;
-        if (n >= each) { ret Spots{b: W.Part{group: p.groups}}; }
-        ret Spots{b: W.part(p, (i - rest * p.groups) * each + n), j: rest % turn, turn: turn};
-    }
-    ret Spots{b: W.part(p, i / turn), j: i % turn, turn: turn};
-}
-
 # store what a kernel found for place i of an invocation
 #[relax("float-contract")]
-fun save($code: u32, p: L.Sweep, at: Spots, i: u32, best: f32, ties: u32) {
+fun save($code: u32, p: L.Sweep, at: W.Spots, i: u32, best: f32, ties: u32) {
     val j:    u32    = at.j + i * at.turn;
     val spot: W.Spot = W.spot(p, at.b, j);
     if (spot.live == 0) { ret; }
@@ -160,7 +135,7 @@ fun save($code: u32, p: L.Sweep, at: Spots, i: u32, best: f32, ties: u32) {
 #[relax("float-contract")]
 fun reduce($code: u32) {
     val p:  L.Sweep = W.plan;
-    val at: Spots   = spots(p);
+    val at: W.Spots = W.spots(p, 1);
     val b:  W.Part  = at.b;
     if (b.group >= p.groups) { ret; }
 
@@ -217,7 +192,7 @@ fun join($code: u32) {
 
 # the pixel at place i of an invocation, zero where there is none
 #[relax("float-contract")]
-fun image($code: u32, p: L.Sweep, at: Spots, i: u32) f32 {
+fun image($code: u32, p: L.Sweep, at: W.Spots, i: u32) f32 {
     val j: u32 = at.j + i * at.turn;
     if (W.spot(p, at.b, j).live == 0) { ret 0.0; }
     ret element(code, L.A, beside(p, at.b, j));
@@ -227,7 +202,7 @@ fun image($code: u32, p: L.Sweep, at: Spots, i: u32) f32 {
 #[relax("float-contract")]
 fun gather($code: u32) {
     val p:  L.Sweep = W.plan;
-    val at: Spots   = spots(p);
+    val at: W.Spots = W.spots(p, 1);
     val b:  W.Part  = at.b;
     if (b.group >= p.groups) { ret; }
 

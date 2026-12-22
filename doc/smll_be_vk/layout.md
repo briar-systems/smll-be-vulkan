@@ -341,5 +341,5 @@ in each group, map m of the target at plane f and a place sums filter m times so
 | `chunks` | `u32` | workgroups that share the contraction of an output |
 | `part` | `u32` | target elements between the partial sums of neighbouring chunks |
 | `first` | `u32` | workgroup this dispatch starts from |
-| `woven` | `u32` | whether neighbouring invocations of a pooling kernel take neighbouring groups instead of places, for channels last |
+| `woven` | `u32` | whether neighbouring invocations of an untiled kernel take neighbouring groups instead of places, for channels last |
 
