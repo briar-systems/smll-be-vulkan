@@ -336,3 +336,14 @@ fun main() {
     if (s.number == L.INTEGER) { run[i32](); }
     or                         { run[f32](); }
 }
+
+# a scale and shift apart from the other elementwise work, whose tests of the operation would cost it time
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.TILE, L.TILE, 1)]
+fun affine() {
+    val index: u32 = (group[1] * groups[0] + group[0]) * L.GROUP + lane;
+    if (index >= s.d0 * s.d1 * s.d2 * s.d3) { ret; }
+
+    val p: Place = place(index);
+    store_real(p.y, real(L.A, p.a) * real(L.B, p.b) + real(L.B, p.b + s.bstep));
+}

@@ -108,6 +108,7 @@ val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
     Entry{shader: VECTOR_MODULE, name: "rows"},
     Entry{shader: VECTOR_MODULE, name: "columns"},
     Entry{shader: VECTOR_MODULE, name: "blocks"},
+    Entry{shader: COMPUTE_MODULE, name: "affine"},
     Entry{shader: CONV_MODULE, blocking: ?L.LARGE, typed: 1},
     Entry{shader: CONV_MODULE, blocking: ?L.BROAD, typed: 1},
     Entry{shader: CONV_MODULE, blocking: ?L.NARROW, typed: 1},
@@ -126,7 +127,8 @@ val SMALL:   u32 = 2;
 val ROWS:    u32 = 3;
 val COLUMNS: u32 = 4;
 val PACKED:  u32 = 5;
-val SWEEP:   u32 = 6;  # first kernel of a convolution, the others in the order of a plan
+val AFFINE:  u32 = 6;
+val SWEEP:   u32 = 7;  # first kernel of a convolution, the others in the order of a plan
 
 # one allocation of driver memory, shared out to buffers of its memory type as regions
 # ---
@@ -955,6 +957,7 @@ fun opcode(op: B.Operation) u32 {
     if (sel op.gather)        { ret L.GATHER; }
     if (sel op.scatter)       { ret L.SCATTER; }
     if (B.convolution(op))    { ret L.CONVOLVE; }
+    if (sel op.affine)        { ret L.AFFINE; }
     ret INVALID;
 }
 
@@ -1298,6 +1301,7 @@ fun dispatch(context: ptr, command: *B.Command) u1 {
     }
 
     if (B.convolution(c.op)) { ret convolve(d, c, ?s, a, b, y); }
+    if (sel c.op.affine)     { ret spread(d, AFFINE, ?s, a, b, y, ceil(count, L.GROUP::usize)); }
 
     # packed activations are contiguous along the contraction
     val packed: u1 = B.packed(c.op);

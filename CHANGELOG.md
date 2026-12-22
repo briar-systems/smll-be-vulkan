@@ -11,10 +11,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ### Added
 
-- Convolutions run in kernels of their own instead of through a matrix of patches, for the output, the image and the filters, in every real precision and in any mix of them ([#7](https://github.com/briar-systems/smll-be-vulkan/issues/7)). This needs SMLL at or after [44ba168](https://github.com/briar-systems/smll/commit/44ba1683a763a75fe3ec7679b54d1887f4ebdcf3).
+- Convolutions run in kernels of their own instead of through a matrix of patches, for the output, the image and the filters, in every real precision and in any mix of them ([#7](https://github.com/briar-systems/smll-be-vulkan/issues/7)).
+- A scale and shift of an image runs in one kernel instead of a multiplication and an addition with a buffer between them, in every real precision and in any mix of them ([#14](https://github.com/briar-systems/smll-be-vulkan/issues/14)). Batch normalization by running statistics uses it. On an RTX 2080 SUPER, ResNet-18 on 16 images takes 17.5 ms instead of 18.9 in `single`, 21.6 instead of 23.5 in `half` and 18.7 instead of 20.3 in `bfloat`.
 
 ### Changed
 
+- SMLL at or after [a9a4397](https://github.com/briar-systems/smll/commit/a9a439743cdd797406852610ab63d35ff9cdcad0) is required.
 - A pipeline is built when a command first needs it. Opening a device is quicker, and the first use of each kernel takes longer where the driver has no cached build of it.
 
 ## [0.1.1] - 2026-12-22
