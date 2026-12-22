@@ -9,6 +9,10 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
+Runs the commands SMLL 0.2.0 added for convolutions, scales and shifts, softmax and pooling in kernels of their own. On an RTX 2080 SUPER, SmolLM2-135M in `bfloat` writes 124 tokens a second instead of 60.
+
 ### Added
 
 - Convolutions run in kernels of their own instead of through a matrix of patches, for the output, the image and the filters, in every real precision and in any mix of them ([#7](https://github.com/briar-systems/smll-be-vulkan/issues/7)).
@@ -20,7 +24,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 ### Changed
 
 - Depthwise and grouped convolutions with few filters in each group read an image with channels last in the order it lies in memory, and so do averages over windows ([#22](https://github.com/briar-systems/smll-be-vulkan/issues/22)). On an RTX 2080 SUPER, 64 depthwise 3 by 3 filters with stride 2 over 16 such images of 112 by 112 take 0.24 ms instead of 5.6.
-- SMLL at or after [4aae1dd](https://github.com/briar-systems/smll/commit/4aae1ddf7a4d28f3e96a2949c8ebafc63c653bc7) is required.
+- SMLL 0.2.0 or newer in the 0.2 series is required.
 - The kernels of products, convolutions and the scale and shift state that a multiplication and an addition may round once. Drivers did this already, because the compiler did not forbid it. The statement keeps their speed with a compiler that does ([#16](https://github.com/briar-systems/smll-be-vulkan/issues/16)).
 - A pipeline is built when a command first needs it. Opening a device is quicker, and the first use of each kernel takes longer where the driver has no cached build of it.
 
