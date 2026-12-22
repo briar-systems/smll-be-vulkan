@@ -1,0 +1,335 @@
+# maxima of windows and their gradient, one invocation for a few places
+#
+# a sweep whose filter is a window and has no weights. what a filter would be read by walks the operand that lies like the
+# target instead, the gradient of the windows or the image. the gradient takes two passes. the first leaves the greatest
+# value of every window in scratch, and beside it the share of the gradient each tap that ties receives. the second adds
+# up for every pixel the shares of the windows it ties in. where a window is divided among invocations, each leaves the
+# greatest value of its part and the taps that tie with it, and a pass between the two joins them
+
+use L: smll_be_vk.layout;
+use smll_be_vk.operand.element;
+use smll_be_vk.operand.group;
+use smll_be_vk.operand.groups;
+use smll_be_vk.operand.lane;
+use smll_be_vk.operand.output;
+use smll_be_vk.operand.place;
+use smll_be_vk.operand.s;
+use smll_be_vk.operand.store_real;
+use W: smll_be_vk.walk;
+
+val MAGNITUDE:    u32 = 0x7fffffff;
+val INFINITY:     u32 = 0x7f800000;
+val NEG_INFINITY: u32 = 0xff800000;
+val LIVE:         u32 = 0xffffffff;
+
+# L.MAXIMA or L.MEASURED, or L.JOINED or L.GIVEN in the entry points that join
+#[gpu.spec(0)]
+var way: u32 = 0;
+
+# two words for every window or part of one
+rec Pairs {
+    values: []u32;
+}
+
+#[gpu.storage(1, 1, "readonly")]
+var pairs: Pairs;
+
+# greatest values of four windows and the taps that tie with each
+rec Peaks {
+    best: f32x4;
+    ties: u32x4;
+}
+
+#[relax("float-contract")]
+fun all(x: f32) f32x4 {
+    ret f32x4{x, x, x, x};
+}
+
+#[relax("float-contract")]
+fun every(x: u32) u32x4 {
+    ret u32x4{x, x, x, x};
+}
+
+# lanes that hold nan, by their bits because a device may take every value for a number
+#[relax("float-contract")]
+fun absent(x: f32x4) u32x4 {
+    ret (x:~u32x4 & every(MAGNITUDE)) > every(INFINITY);
+}
+
+# add to the peaks of some taps those of others, in the lanes that live has every bit set
+#[relax("float-contract")]
+fun meet(p: Peaks, best: f32x4, ties: u32x4, live: u32x4) Peaks {
+    val above: u32x4 = ((best > p.best) | absent(best)) & live;
+    val below: u32x4 = (p.best > best) | ~live;
+    ret Peaks{best: (above & best:~u32x4 | ~above & p.best:~u32x4):~f32x4, ties: (~above & p.ties) + (~below & ties)};
+}
+
+# leave the greatest value of a window, once all its taps have met, and the share each tap that ties has of its gradient g
+#
+# every tap ties with nan or negative infinity, those outside the image among them. negative infinity stands for both,
+# as no value is below it
+#[relax("float-contract")]
+fun leave(at: u32, best: f32, ties: u32, taps: u32, g: f32) {
+    val bits: u32 = best:~u32;
+    if (bits == NEG_INFINITY || (bits & MAGNITUDE) > INFINITY) {
+        output.values[at]     = NEG_INFINITY;
+        output.values[at + 1] = (g / taps::f32):~u32;
+        ret;
+    }
+    output.values[at]     = bits;
+    output.values[at + 1] = (g / ties::f32):~u32;
+}
+
+# element of the operand that lies like the target at place j
+#[relax("float-contract")]
+fun beside(p: L.Sweep, b: W.Part, j: u32) u32 {
+    val area:  u32 = p.y.places * p.x.places;
+    val plane: u32 = j / area;
+    val rest:  u32 = j - plane * area;
+    val row:   u32 = b.q_y + rest / p.x.places * p.y.phases - p.y.skip;
+    val col:   u32 = b.q_x + rest % p.x.places * p.x.phases - p.x.skip;
+    ret p.filter.offset + b.group * p.filter.group + plane * p.filter.free + row * p.y.filter + col * p.x.filter;
+}
+
+# every bit where a tap is inside the image, else none
+#[relax("float-contract")]
+fun inside(p: L.Sweep, r: W.Row, along: i32) u32 {
+    if (r.live == 0 || (r.x + along):~u32 >= p.x.extent) { ret 0; }
+    ret LIVE;
+}
+
+# the pixel of a tap that is inside
+#[relax("float-contract")]
+fun pixel($code: u32, r: W.Row, step: u32, live: u32) f32 {
+    if (live == 0) { ret 0.0; }
+    ret W.source(code, r.base + step);
+}
+
+# what a window gives the pixel x, nothing outside the windows
+#[relax("float-contract")]
+fun given(p: L.Sweep, r: W.Row, along: i32, step: u32, x: f32) f32 {
+    if (inside(p, r, along) == 0) { ret 0.0; }
+    val at: u32 = r.base + step;
+    if (pairs.values[at]:~f32 > x) { ret 0.0; }
+    ret pairs.values[at + 1]:~f32;
+}
+
+# where an invocation is in its sweep
+# ---
+# b:    part it belongs to
+# j:    first of its places, the others a turn apart
+# turn: places between two of its own
+rec Spots {
+    b:    W.Part;
+    j:    u32;
+    turn: u32;
+}
+
+#[relax("float-contract")]
+fun spots(p: L.Sweep) Spots {
+    val turn: u32 = (p.planes * p.y.places * p.x.places + L.RUN - 1) / L.RUN;
+    val i:    u32 = (group[0] + p.first) * L.GROUP + lane;
+    if (p.woven != 0) {
+        val rest: u32 = i / p.groups;
+        val each: u32 = p.y.phases * p.x.phases * p.chunks;
+        val n:    u32 = rest / turn;
+        if (n >= each) { ret Spots{b: W.Part{group: p.groups}}; }
+        ret Spots{b: W.part(p, (i - rest * p.groups) * each + n), j: rest % turn, turn: turn};
+    }
+    ret Spots{b: W.part(p, i / turn), j: i % turn, turn: turn};
+}
+
+# store what a kernel found for place i of an invocation
+#[relax("float-contract")]
+fun save($code: u32, p: L.Sweep, at: Spots, i: u32, best: f32, ties: u32) {
+    val j:    u32    = at.j + i * at.turn;
+    val spot: W.Spot = W.spot(p, at.b, j);
+    if (spot.live == 0) { ret; }
+    if (way == L.MAXIMA || way == L.GIVEN) {
+        store_real(spot.base, best);
+        ret;
+    }
+    if (p.chunks > 1) {
+        output.values[spot.base]     = best:~u32;
+        output.values[spot.base + 1] = ties;
+        ret;
+    }
+    leave(spot.base, best, ties, p.y.taps * p.x.taps, W.filter(code, beside(p, at.b, j)));
+}
+
+#[relax("float-contract")]
+fun reduce($code: u32) {
+    val p:  L.Sweep = W.plan;
+    val at: Spots   = spots(p);
+    val b:  W.Part  = at.b;
+    if (b.group >= p.groups) { ret; }
+
+    val onward: u32    = p.x.hop:~u32 * p.x.source;
+    val s0:     W.Seat = W.seat(p, b, at.j);
+    val s1:     W.Seat = W.seat(p, b, at.j + at.turn);
+    val s2:     W.Seat = W.seat(p, b, at.j + 2 * at.turn);
+    val s3:     W.Seat = W.seat(p, b, at.j + 3 * at.turn);
+    var m:      Peaks  = Peaks{best: all(NEG_INFINITY:~f32), ties: every(0)};
+    var t:      W.Tap  = W.tap(b, b.k);
+    var k:      u32    = b.k;
+    for (k < b.last) {
+        val down: i32   = t.v:~i32 * p.y.hop;
+        val r0:   W.Row = W.row(p, s0, 0, down);
+        val r1:   W.Row = W.row(p, s1, 0, down);
+        val r2:   W.Row = W.row(p, s2, 0, down);
+        val r3:   W.Row = W.row(p, s3, 0, down);
+        var x:    i32   = t.u:~i32 * p.x.hop;
+        var o:    u32   = x:~u32 * p.x.source;
+        for (t.u < b.x.count && k < b.last) {
+            val live: u32x4 = u32x4{inside(p, r0, x), inside(p, r1, x), inside(p, r2, x), inside(p, r3, x)};
+            val best: f32x4 = f32x4{pixel(code, r0, o, live[0]), pixel(code, r1, o, live[1]), pixel(code, r2, o, live[2]), pixel(code, r3, o, live[3])};
+            m   = meet(m, best, every(1), live);
+            x   = x + p.x.hop;
+            o   = o + onward;
+            t.u = t.u + 1;
+            k   = k + 1;
+        }
+        t.u = 0;
+        t.v = t.v + 1;
+    }
+
+    save(code, p, at, 0, m.best[0], m.ties[0]);
+    save(code, p, at, 1, m.best[1], m.ties[1]);
+    save(code, p, at, 2, m.best[2], m.ties[2]);
+    save(code, p, at, 3, m.best[3], m.ties[3]);
+}
+
+# join what the parts of a window left, one window for an invocation
+#[relax("float-contract")]
+fun join($code: u32) {
+    val index: u32 = (group[1] * groups[0] + group[0]) * L.GROUP + lane;
+    if (index >= s.d0 * s.d1 * s.d2 * s.d3) { ret; }
+
+    val from: u32   = 2 * index * s.chunks;
+    var m:    Peaks = Peaks{best: all(NEG_INFINITY:~f32), ties: every(0)};
+    var i:    u32   = 0;
+    for (i < s.chunks) {
+        m = meet(m, all(pairs.values[from + 2 * i]:~f32), every(pairs.values[from + 2 * i + 1]), every(LIVE));
+        i = i + 1;
+    }
+    leave(s.y + 2 * index, m.best[0], m.ties[0], s.inner, element(code, L.B, place(index).b));
+}
+
+# the pixel at place i of an invocation, zero where there is none
+#[relax("float-contract")]
+fun image($code: u32, p: L.Sweep, at: Spots, i: u32) f32 {
+    val j: u32 = at.j + i * at.turn;
+    if (W.spot(p, at.b, j).live == 0) { ret 0.0; }
+    ret element(code, L.A, beside(p, at.b, j));
+}
+
+# add up what the windows give the pixels of an invocation
+#[relax("float-contract")]
+fun gather($code: u32) {
+    val p:  L.Sweep = W.plan;
+    val at: Spots   = spots(p);
+    val b:  W.Part  = at.b;
+    if (b.group >= p.groups) { ret; }
+
+    val onward: u32    = p.x.hop:~u32 * p.x.source + p.x.every * p.x.across;
+    val s0:     W.Seat = W.seat(p, b, at.j);
+    val s1:     W.Seat = W.seat(p, b, at.j + at.turn);
+    val s2:     W.Seat = W.seat(p, b, at.j + 2 * at.turn);
+    val s3:     W.Seat = W.seat(p, b, at.j + 3 * at.turn);
+    val x0:     f32    = image(code, p, at, 0);
+    val x1:     f32    = image(code, p, at, 1);
+    val x2:     f32    = image(code, p, at, 2);
+    val x3:     f32    = image(code, p, at, 3);
+    var a0:     f32    = 0.0;
+    var a1:     f32    = 0.0;
+    var a2:     f32    = 0.0;
+    var a3:     f32    = 0.0;
+    var v:      u32    = 0;
+    for (v < b.y.count) {
+        val down: i32   = v:~i32 * p.y.hop;
+        val over: u32   = (b.y.first + v * p.y.every) * p.y.across + b.x.first * p.x.across;
+        val r0:   W.Row = W.row(p, s0, over, down);
+        val r1:   W.Row = W.row(p, s1, over, down);
+        val r2:   W.Row = W.row(p, s2, over, down);
+        val r3:   W.Row = W.row(p, s3, over, down);
+        var x:    i32   = 0;
+        var o:    u32   = 0;
+        var u:    u32   = 0;
+        for (u < b.x.count) {
+            a0 = a0 + given(p, r0, x, o, x0);
+            a1 = a1 + given(p, r1, x, o, x1);
+            a2 = a2 + given(p, r2, x, o, x2);
+            a3 = a3 + given(p, r3, x, o, x3);
+            x  = x + p.x.hop;
+            o  = o + onward;
+            u  = u + 1;
+        }
+        v = v + 1;
+    }
+    save(code, p, at, 0, a0, 0);
+    save(code, p, at, 1, a1, 0);
+    save(code, p, at, 2, a2, 0);
+    save(code, p, at, 3, a3, 0);
+}
+
+#[relax("float-contract")]
+fun joined($code: u32) {
+    if (way == L.JOINED) { join(code); }
+    or                   { gather(code); }
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun single() {
+    reduce(L.SINGLE);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun half() {
+    reduce(L.HALF);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun bfloat() {
+    reduce(L.BFLOAT);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun mixed() {
+    reduce(L.MIXED);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun joined_single() {
+    joined(L.SINGLE);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun joined_half() {
+    joined(L.HALF);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun joined_bfloat() {
+    joined(L.BFLOAT);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun joined_mixed() {
+    joined(L.MIXED);
+}

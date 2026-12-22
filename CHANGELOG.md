@@ -14,11 +14,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 - Convolutions run in kernels of their own instead of through a matrix of patches, for the output, the image and the filters, in every real precision and in any mix of them ([#7](https://github.com/briar-systems/smll-be-vulkan/issues/7)).
 - A scale and shift of an image runs in one kernel instead of a multiplication and an addition with a buffer between them, in every real precision and in any mix of them ([#14](https://github.com/briar-systems/smll-be-vulkan/issues/14)). Batch normalization by running statistics uses it. On an RTX 2080 SUPER, ResNet-18 on 16 images takes 17.5 ms instead of 18.9 in `single`, 21.6 instead of 23.5 in `half` and 18.7 instead of 20.3 in `bfloat`.
 - The probabilities of a softmax, with its scale, causal limit and added terms, and the gradient of its scores each run in one kernel, in every real precision and in any mix of them ([#18](https://github.com/briar-systems/smll-be-vulkan/issues/18)). On an RTX 2080 SUPER, SmolLM2-135M in `single` reads a prompt of 512 tokens in 59.7 ms instead of 80.8 and takes 7.1 ms instead of 15.8 for each token after it.
+- The greatest pixels of windows, and the gradient of the image from theirs, run in kernels instead of through a copy of every window, in every real precision and in any mix of them ([#20](https://github.com/briar-systems/smll-be-vulkan/issues/20)). On an RTX 2080 SUPER, ResNet-18 on 16 images takes 15.8 ms instead of 17.3 in `single`, and a training step of the convolutional network of `demo/mnist` 2.7 ms instead of 3.2.
 - Normalization and sparse cross-entropy accept rows over several matrices in one command.
 
 ### Changed
 
-- SMLL at or after [ead89a5](https://github.com/briar-systems/smll/commit/ead89a5f7ebad7de4cdd0b9c062a7145b9af7b68) is required.
+- SMLL at or after [4aae1dd](https://github.com/briar-systems/smll/commit/4aae1ddf7a4d28f3e96a2949c8ebafc63c653bc7) is required.
 - The kernels of products, convolutions and the scale and shift state that a multiplication and an addition may round once. Drivers did this already, because the compiler did not forbid it. The statement keeps their speed with a compiler that does ([#16](https://github.com/briar-systems/smll-be-vulkan/issues/16)).
 - A pipeline is built when a command first needs it. Opening a device is quicker, and the first use of each kernel takes longer where the driver has no cached build of it.
 

@@ -75,6 +75,12 @@ entry = "thin.mach"
 out = "{project.work}/shader/thin{artifact.suffix}"
 targets = ["gpu"]
 
+[artifact.pool]
+kind = "module"
+entry = "pool.mach"
+out = "{project.work}/shader/pool{artifact.suffix}"
+targets = ["gpu"]
+
 [artifact.softmax]
 kind = "module"
 entry = "softmax.mach"
@@ -83,7 +89,7 @@ targets = ["gpu"]
 
 [artifact.smll_be_vk]
 default = true
-need = ["artifact.compute", "artifact.tile", "artifact.vector", "artifact.conv", "artifact.thin", "artifact.softmax"]
+need = ["artifact.compute", "artifact.tile", "artifact.vector", "artifact.conv", "artifact.thin", "artifact.pool", "artifact.softmax"]
 kind = "static"
 export = true
 entry = "device.mach"
@@ -109,7 +115,7 @@ pin = "7b40f5541ede9fb1c36299a13800495fca2a8304"
 [dep.smll]
 git = "https://github.com/briar-systems/smll"
 version = "^0.1.0"
-pin = "ead89a5f7ebad7de4cdd0b9c062a7145b9af7b68"
+pin = "4aae1ddf7a4d28f3e96a2949c8ebafc63c653bc7"
 
 [dep.vk]
 git = "https://github.com/briar-systems/mach-vk"

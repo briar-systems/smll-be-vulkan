@@ -18,21 +18,8 @@ fun four(x: f32) f32x4 {
     ret f32x4{x, x, x, x};
 }
 
-# where a place reads the first tap of a row of taps, not live when that row is outside the source
-rec Row {
-    base: u32;
-    x:    i32;
-    live: u32;
-}
-
 #[relax("float-contract")]
-fun row(p: L.Sweep, at: W.Seat, deep: u32, down: i32) Row {
-    val y: u32 = (at.y + down):~u32;
-    ret Row{base: at.base + deep + y * p.y.source + at.x:~u32 * p.x.source, x: at.x, live: (at.live != 0 && y < p.y.extent)::u32};
-}
-
-#[relax("float-contract")]
-fun load($code: u32, p: L.Sweep, r: Row, along: i32, step: u32) f32 {
+fun load($code: u32, p: L.Sweep, r: W.Row, along: i32, step: u32) f32 {
     if (r.live == 0 || (r.x + along):~u32 >= p.x.extent) { ret 0.0; }
     ret W.source(code, r.base + step);
 }
@@ -90,16 +77,16 @@ fun thin($code: u32) {
         var t:  W.Tap  = W.tap(b, b.k);
         var k:  u32    = b.k;
         for (k < b.last) {
-            val deep: u32 = t.deep * p.source.deep;
-            val down: i32 = t.v:~i32 * p.y.hop;
-            val r0:   Row = row(p, s0, deep, down);
-            val r1:   Row = row(p, s1, deep, down);
-            val r2:   Row = row(p, s2, deep, down);
-            val r3:   Row = row(p, s3, deep, down);
-            var w:    u32 = filter + t.deep * p.filter.deep + t.v * p.y.every * p.y.filter + t.u * along;
-            var x:    i32 = t.u:~i32 * p.x.hop;
-            var o:    u32 = x:~u32 * p.x.source;
-            var u:    u32 = t.u;
+            val deep: u32   = t.deep * p.source.deep;
+            val down: i32   = t.v:~i32 * p.y.hop;
+            val r0:   W.Row = W.row(p, s0, deep, down);
+            val r1:   W.Row = W.row(p, s1, deep, down);
+            val r2:   W.Row = W.row(p, s2, deep, down);
+            val r3:   W.Row = W.row(p, s3, deep, down);
+            var w:    u32   = filter + t.deep * p.filter.deep + t.v * p.y.every * p.y.filter + t.u * along;
+            var x:    i32   = t.u:~i32 * p.x.hop;
+            var o:    u32   = x:~u32 * p.x.source;
+            var u:    u32   = t.u;
             for (u < b.x.count && k < b.last) {
                 val f: f32x4 = weights(code, p, w, p.maps - m);
                 a0 = a0 + f * four(load(code, p, r0, x, o));

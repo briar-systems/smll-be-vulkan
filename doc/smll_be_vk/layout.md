@@ -12,7 +12,7 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | [`Shape`](#shape) | `rec` | push constants in physical elements, mirroring the backend command |
 | [`Axis`](#axis) | `rec` | one spatial axis of a sweep, along which taps meet a source at regular distances |
 | [`Walk`](#walk) | `rec` | strides of one operand of a sweep besides those along its axes, in elements |
-| [`Sweep`](#sweep) | `rec` | a convolution command as filters swept over a source, whichever of its operands it writes |
+| [`Sweep`](#sweep) | `rec` | a convolution or pooling command as filters swept over a source, whichever of its operands it writes |
 
 ---
 
@@ -59,6 +59,14 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `GRADIENT_LONE` | `Blocking` | `Blocking{...}` |  |
 | `GRADIENT_MEASURE` | `Blocking` | `Blocking{...}` |  |
 | `GRADIENT_SETTLE` | `Blocking` | `Blocking{...}` |  |
+| `MAXIMA` | `u32` | `0` | what the kernels of windows leave |
+| `MEASURED` | `u32` | `1` | that and the share of the gradient a tap receives, or the taps that tie in a part of it |
+| `JOINED` | `u32` | `2` | the same from what every part left |
+| `GIVEN` | `u32` | `3` | the gradient of the pixels |
+| `WINDOW_MAXIMA` | `Blocking` | `Blocking{...}` | specializations of those kernels, which use no other field |
+| `WINDOW_MEASURED` | `Blocking` | `Blocking{...}` |  |
+| `WINDOW_JOINED` | `Blocking` | `Blocking{...}` |  |
+| `WINDOW_GIVEN` | `Blocking` | `Blocking{...}` |  |
 | `RUN` | `u32` | `4` | places an invocation of the untiled sweep settles |
 | `FILL` | `u32` | `0` | alpha everywhere |
 | `COPY` | `u32` | `1` | identity |
@@ -98,6 +106,8 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `AFFINE` | `u32` | `35` | scale and shift, both read from the second input |
 | `SOFTMAX` | `u32` | `36` | probabilities of a row of scores |
 | `SOFTMAX_GRAD` | `u32` | `37` | gradient of the scores from the probabilities and their gradient |
+| `POOL_MAX` | `u32` | `38` | greatest pixel of every window, a sweep without weights |
+| `POOL_MAX_GRAD` | `u32` | `39` | gradient of the image from that of its greatest pixels |
 | `ELEMENT` | `u32` | `0` | one invocation per output element |
 | `GROUPED` | `u32` | `1` | one workgroup per output and inner chunk |
 | `ROW` | `u32` | `2` | one workgroup per dense row |
@@ -235,8 +245,8 @@ pub rec Axis {
     source: u32;
     filter: u32;
     target: u32;
-    spare0: u32;
-    spare1: u32;
+    across: u32;
+    spare:  u32;
 }
 ```
 
@@ -246,6 +256,9 @@ target positions that are phases apart meet the same taps, so they form one phas
 target position q + p * phases - skip, when it is below reach. of the taps, phase q meets the first v below every with
 (q - v * pitch) divisible by phases and each one every further on. tap t of those reads source position
 lead + (q - v * pitch) / phases + p * step + t * hop, or zero outside the extent
+
+pixels may instead be read for by window, where there are fewer of those than taps. the two then change places, so that
+windows are what an axis calls taps and a position is one within the window, and the tap decides the source element
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -263,8 +276,8 @@ lead + (q - v * pitch) / phases + p * step + t * hop, or zero outside the extent
 | `source` | `u32` | source elements between neighbouring positions |
 | `filter` | `u32` | filter elements between neighbouring positions |
 | `target` | `u32` | target elements between neighbouring positions |
-| `spare0` | `u32` | unused, as a uniform block places records at multiples of 16 bytes |
-| `spare1` | `u32` | unused |
+| `across` | `u32` | source elements between neighbouring taps, for pixels read for by window, and source is zero then |
+| `spare` | `u32` | unused, as a uniform block places records at multiples of 16 bytes |
 
 ### Walk
 
@@ -304,10 +317,11 @@ pub rec Sweep {
     chunks: u32;
     part:   u32;
     first:  u32;
+    woven:  u32;
 }
 ```
 
-a convolution command as filters swept over a source, whichever of its operands it writes
+a convolution or pooling command as filters swept over a source, whichever of its operands it writes
 
 in each group, map m of the target at plane f and a place sums filter m times source plane f over depth and taps
 
@@ -316,7 +330,7 @@ in each group, map m of the target at plane f and a place sums filter m times so
 | `y` | `Axis` | rows |
 | `x` | `Axis` | columns |
 | `source` | `Walk` | first input |
-| `filter` | `Walk` | second input |
+| `filter` | `Walk` | second input. windows have no weights, so there it walks the operand that lies like the target, with its planes in free |
 | `target` | `Walk` | output |
 | `groups` | `u32` | separate groups |
 | `maps` | `u32` | filters in each group |
@@ -327,4 +341,5 @@ in each group, map m of the target at plane f and a place sums filter m times so
 | `chunks` | `u32` | workgroups that share the contraction of an output |
 | `part` | `u32` | target elements between the partial sums of neighbouring chunks |
 | `first` | `u32` | workgroup this dispatch starts from |
+| `woven` | `u32` | whether neighbouring invocations of a pooling kernel take neighbouring groups instead of places, for channels last |
 
