@@ -2,12 +2,12 @@
 
 # smll_be_vk.cooperative
 
-cooperative matrices of a device, which products of half operands run on where it has a size the shaders are built for
+cooperative matrices of a device, which products of 16-bit operands run on where it has a size the shaders are built for
 
-the matrix sizes a device multiplies differ between vendors, and a shader states its size in its types. so each size in
-use is one module in matrix/ and one row of SIZES. a device lists its sizes with the fastest first, and gets the first
-one that has a module. everything about a size is in its row, and the shader body, the pass after it and the choice of a
-product read it from there
+the matrix sizes a device multiplies differ between vendors and between formats, and a shader states both in its types.
+so each size in use in a format is one module in matrix/ and one row of SIZES. a device lists its sizes with the fastest
+first, and gets the first one that has a module in each format. everything about a size is in its row, and the shader
+body, the pass after it and the choice of a product read it from there
 
 Source: [`src/cooperative.mach`](../../src/cooperative.mach)
 
@@ -19,9 +19,12 @@ Source: [`src/cooperative.mach`](../../src/cooperative.mach)
 
 | Functions | |
 | :--- | :--- |
-| [`request`](#request) | ask for the features the matrices need, in a chain for the creation of a device |
+| [`offered`](#offered) | whether a device multiplies matrices in any format |
+| [`extensions`](#extensions) | extensions the matrices of a device need |
+| [`request`](#request) | ask for the features the matrices of a device need, in a chain for its creation |
 | [`offer`](#offer-1) | what a device offers, which is nothing without the extension, a feature its shaders need or a size with a module |
 | [`padded`](#padded) | places along an axis of outputs that whole blocks of matrices take |
+| [`shared`](#shared) | matrices of a device in the format both operands of a product share, or nil |
 | [`way`](#way) | the way cooperative matrices read a tiled product, or NONE where another kernel takes it |
 
 ---
@@ -30,10 +33,13 @@ Source: [`src/cooperative.mach`](../../src/cooperative.mach)
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
+| `FORMATS` | `u32` | `2` | formats of the matrices a product multiplies, whose sums are in single in each |
+| `HALF` | `u32` | `0` |  |
+| `BFLOAT` | `u32` | `1` |  |
 | `WAYS` | `u32` | `4` | how the matrices are read, by whether the elements of each operand lie side by side along the contraction or the outputs |
 | `NONE` | `u32` | `WAYS` |  |
 | `SUMS` | `usize` | `8388608` | sums scratch holds at most, a larger product running as ranges of its rows |
-| `ALIGNMENT` | `usize` | `16` | bytes a device may want rows and columns of matrices aligned to, and as many elements of half |
+| `ALIGNMENT` | `usize` | `16` | bytes a device may want rows and columns of matrices aligned to, and as many elements |
 
 ## Types
 
@@ -41,11 +47,12 @@ Source: [`src/cooperative.mach`](../../src/cooperative.mach)
 
 ```mach
 pub rec Size {
-    high:  u32;
-    deep:  u32;
-    wide:  u32;
-    code:  ptr;
-    bytes: usize;
+    format: u32;
+    high:   u32;
+    deep:   u32;
+    wide:   u32;
+    code:   ptr;
+    bytes:  usize;
 }
 ```
 
@@ -53,6 +60,7 @@ one size of matrices, as a product of rows by contracted elements with contracte
 
 | Field | Type | |
 | :--- | :--- | :--- |
+| `format` | `u32` | elements of the first and second matrix |
 | `high` | `u32` | rows of the first matrix and of the sums |
 | `deep` | `u32` | columns of the first matrix and rows of the second |
 | `wide` | `u32` | columns of the second matrix and of the sums |
@@ -63,7 +71,7 @@ one size of matrices, as a product of rows by contracted elements with contracte
 
 ```mach
 pub rec Offer {
-    size:  *Size;
+    sizes: [FORMATS]*Size;
     lanes: u32;
 }
 ```
@@ -72,13 +80,14 @@ what a device offers
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `size` | `*Size` | matrices it multiplies fastest among those with a module, nil when it has none |
+| `sizes` | `[FORMATS]*Size` | matrices it multiplies fastest in each format among those with a module, nil where it has none |
 | `lanes` | `u32` | invocations of a subgroup, which share each matrix |
 
 ### Features
 
 ```mach
 pub rec Features {
+    bfloat: vk.lib.vk.PhysicalDeviceShaderBfloat16FeaturesKHR;
     matrix: vk.lib.vk.PhysicalDeviceCooperativeMatrixFeaturesKHR;
     newest: vk.lib.vk.PhysicalDeviceVulkan13Features;
     newer:  vk.lib.vk.PhysicalDeviceVulkan12Features;
@@ -90,13 +99,34 @@ features of a device, chained in a query of what it has or in a request for what
 
 ## Functions
 
+### offered
+
+```mach
+pub fun offered(o: *Offer) u1
+```
+
+whether a device multiplies matrices in any format
+
+### extensions
+
+```mach
+pub fun extensions(o: *Offer, names: **u8) u32
+```
+
+extensions the matrices of a device need
+
+| Parameter | |
+| :--- | :--- |
+| `names` | receives up to FORMATS names |
+| **returns** | how many |
+
 ### request
 
 ```mach
-pub fun request(f: *Features) ptr
+pub fun request(o: *Offer, f: *Features) ptr
 ```
 
-ask for the features the matrices need, in a chain for the creation of a device
+ask for the features the matrices of a device need, in a chain for its creation
 
 ### offer
 
@@ -119,6 +149,14 @@ pub fun padded(n: usize, side: u32) usize
 
 places along an axis of outputs that whole blocks of matrices take
 
+### shared
+
+```mach
+pub fun shared(o: *Offer, c: *smll.backend.Command) *Size
+```
+
+matrices of a device in the format both operands of a product share, or nil
+
 ### way
 
 ```mach
@@ -130,5 +168,5 @@ the way cooperative matrices read a tiled product, or NONE where another kernel 
 | Parameter | |
 | :--- | :--- |
 | `c` | product without a bias, its operands shared across the outputs of a tile |
-| `size` | matrices of the device, or nil |
+| `size` | matrices of the device in the format of its operands, or nil |
 

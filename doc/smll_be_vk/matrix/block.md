@@ -2,7 +2,7 @@
 
 # smll_be_vk.matrix.block
 
-products of half operands by cooperative matrices of any size, one workgroup per block of outputs
+products of 16-bit operands by cooperative matrices of any size, one workgroup per block of outputs
 
 the subgroup that is the workgroup multiplies matrices of high rows, wide columns and deep contracted elements. a block
 is BLOCK of them each way, and its sums go to scratch in single, where settle.mach finds them. scratch pads both axes of

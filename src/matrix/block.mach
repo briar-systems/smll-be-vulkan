@@ -1,4 +1,4 @@
-# products of half operands by cooperative matrices of any size, one workgroup per block of outputs
+# products of 16-bit operands by cooperative matrices of any size, one workgroup per block of outputs
 #
 # the subgroup that is the workgroup multiplies matrices of high rows, wide columns and deep contracted elements. a block
 # is BLOCK of them each way, and its sums go to scratch in single, where settle.mach finds them. scratch pads both axes of
@@ -10,8 +10,9 @@ use L: smll_be_vk.layout;
 val ROWS:    u32 = 0;
 val COLUMNS: u32 = 1;
 
-rec Halves {
-    data: []f16;
+# elements of 16 bits, whose format only the matrices name
+rec Elements {
+    data: []u16;
 }
 
 rec Sums {
@@ -19,9 +20,9 @@ rec Sums {
 }
 
 #[gpu.storage(0, 0, "readonly")]
-var left:  Halves;
+var left:  Elements;
 #[gpu.storage(0, 1, "readonly")]
-var right: Halves;
+var right: Elements;
 #[gpu.storage(0, 2)]
 var sums:  Sums;
 #[gpu.push]
@@ -39,7 +40,7 @@ var b_along: u32 = 1;
 pub var lanes: u32 = 32;
 
 #[intrinsic("spirv", "core", "OpCooperativeMatrixLoadKHR")]
-fun load[M](from: *f16, layout: u32, stride: u32) M;
+fun load[M](from: *u16, layout: u32, stride: u32) M;
 
 #[intrinsic("spirv", "core", "OpCooperativeMatrixMulAddKHR")]
 fun multiply_add[Left, Right, Sum](a: Left, b: Right, sum: Sum) Sum;

@@ -1,7 +1,7 @@
 [project]
 id = "smll_be_vk"
 version = "0.2.0"
-mach = "^8.22.0"
+mach = "^8.23.0"
 src = "src"
 work = "out/{target.name}/{profile.name}"
 
@@ -45,13 +45,20 @@ sys = "vulkan"
 abi = "shader"
 env = "vulkan1.1"
 
-# only a device that multiplies cooperative matrices is given these modules
-[target.matrix]
+# only a device that multiplies cooperative matrices of a format is given its modules
+[target.matrix_half]
 arch = "spirv"
 sys = "vulkan"
 abi = "shader"
 env = "vulkan1.3"
 ext = ["CooperativeMatrixKHR", "SPV_KHR_cooperative_matrix", "Float16", "StorageBuffer16BitAccess"]
+
+[target.matrix_bfloat]
+arch = "spirv"
+sys = "vulkan"
+abi = "shader"
+env = "vulkan1.3"
+ext = ["CooperativeMatrixKHR", "SPV_KHR_cooperative_matrix", "BFloat16CooperativeMatrixKHR", "SPV_KHR_bfloat16", "StorageBuffer16BitAccess"]
 
 [artifact.compute]
 kind = "module"
@@ -101,15 +108,21 @@ entry = "settle.mach"
 out = "{project.work}/shader/settle{artifact.suffix}"
 targets = ["gpu"]
 
-[artifact.matrix_16x16x16]
+[artifact.matrix_half_16x16x16]
 kind = "module"
-entry = "matrix/16x16x16.mach"
-out = "{project.work}/shader/matrix_16x16x16{artifact.suffix}"
-targets = ["matrix"]
+entry = "matrix/half_16x16x16.mach"
+out = "{project.work}/shader/matrix_half_16x16x16{artifact.suffix}"
+targets = ["matrix_half"]
+
+[artifact.matrix_bfloat_16x16x16]
+kind = "module"
+entry = "matrix/bfloat_16x16x16.mach"
+out = "{project.work}/shader/matrix_bfloat_16x16x16{artifact.suffix}"
+targets = ["matrix_bfloat"]
 
 [artifact.smll_be_vk]
 default = true
-need = ["artifact.compute", "artifact.tile", "artifact.vector", "artifact.conv", "artifact.thin", "artifact.pool", "artifact.softmax", "artifact.settle", "artifact.matrix_16x16x16"]
+need = ["artifact.compute", "artifact.tile", "artifact.vector", "artifact.conv", "artifact.thin", "artifact.pool", "artifact.softmax", "artifact.settle", "artifact.matrix_half_16x16x16", "artifact.matrix_bfloat_16x16x16"]
 kind = "static"
 export = true
 entry = "device.mach"
@@ -139,8 +152,8 @@ pin = "de1ea945e3cb05442321b698a9c4b97c2224c121"
 
 [dep.vk]
 git = "https://github.com/briar-systems/mach-vk"
-version = "^0.12.0"
-pin = "0e4763ea649cb8720073cc5d3c677480bd380a7f"
+version = "^0.13.0"
+pin = "7f5bf906d04991a9d3701a68beff6247550c4cee"
 
 [dep.math]
 pin = "627a9d3767f64865507ad1f289cdca91170c592a"
