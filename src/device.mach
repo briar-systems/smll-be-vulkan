@@ -1219,6 +1219,7 @@ fun convolve(d: *Device, c: *B.Command, s: *L.Shape, a: *Allocation, b: *Allocat
     ret fold(d, s, y, count, chunks);
 }
 
+# whether the row a product reads from view v for any output starts at a whole lot
 fun aligned(v: *B.View) u1 {
     val start: usize = v.offset | v.strides[0] | v.strides[1] | v.strides[2];
     ret start % L.LOT::usize == 0;
