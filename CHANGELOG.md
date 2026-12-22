@@ -9,6 +9,10 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+### Changed
+
+- Mach 8.20.3 or newer in the 8 series is required, because earlier compilers can use wrong values in optimized x86-64 builds ([mirl#1456](https://github.com/briar-systems/mirl/issues/1456)).
+
 ## [0.1.0] - 2026-12-21
 
 The first release, for [SMLL 0.1.0](https://github.com/briar-systems/smll/releases/tag/v0.1.0). It needs Mach 8.20.2 or newer in the 8 series, as SMLL does.
