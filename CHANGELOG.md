@@ -9,6 +9,10 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-22
+
+Makes text generation with dense weights faster. It works with SMLL 0.1.0.
+
 ### Changed
 
 - Products of one row or one column with `single`, `half` and `bfloat` weights read whole vectors of elements, as packed weights already did in part. On an RTX 2080 SUPER one row through 8192 by 2048 `bfloat` weights takes a fifth of the time it did ([#9](https://github.com/briar-systems/smll-be-vulkan/issues/9)).
