@@ -51,9 +51,21 @@ entry = "compute.mach"
 out = "{project.work}/shader/compute{artifact.suffix}"
 targets = ["gpu"]
 
+[artifact.tile]
+kind = "module"
+entry = "tile.mach"
+out = "{project.work}/shader/tile{artifact.suffix}"
+targets = ["gpu"]
+
+[artifact.vector]
+kind = "module"
+entry = "vector.mach"
+out = "{project.work}/shader/vector{artifact.suffix}"
+targets = ["gpu"]
+
 [artifact.smll_be_vk]
 default = true
-need = ["artifact.compute"]
+need = ["artifact.compute", "artifact.tile", "artifact.vector"]
 kind = "static"
 export = true
 entry = "device.mach"

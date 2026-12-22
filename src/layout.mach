@@ -1,7 +1,7 @@
 # shared host and SPIR-V command encoding
 
 pub val TILE:  u32 = 8;            # product tile width and height
-pub val GROUP: u32 = TILE * TILE;  # invocations per workgroup of the general kernel
+pub val GROUP: u32 = TILE * TILE;  # invocations per workgroup of every kernel but the tiled product
 
 pub val BLOCK_M:  u32 = 128;  # largest product output rows per workgroup
 pub val BLOCK_N:  u32 = 128;  # largest product output columns per workgroup
@@ -69,11 +69,11 @@ pub val ADAPTIVE: u32 = 31;  # normalized optimizer direction
 pub val Q4: u32 = 32;  # product with packed four-bit weights
 pub val Q8: u32 = 33;  # product with packed eight-bit weights
 
-pub val ROW:     u32 = 3;  # one workgroup per dense row
 pub val ELEMENT: u32 = 0;  # one invocation per output element
-pub val TILED:   u32 = 1;  # one product workgroup per output block, through the product entry point
-pub val GROUPED: u32 = 2;  # one workgroup per output and inner chunk
-pub val SPLIT:   u32 = 4;  # chunk invocations per output of a packed product, one workgroup for as many outputs as fit
+pub val GROUPED: u32 = 1;  # one workgroup per output and inner chunk
+pub val ROW:     u32 = 2;  # one workgroup per dense row
+
+pub val LOT: u32 = 8;  # consecutive elements the vector kernels read together, whole vectors in every precision
 
 pub val SINGLE: u32 = 0;  # binary32 storage
 pub val INT32:  u32 = 1;  # two's complement 32-bit storage
@@ -94,7 +94,7 @@ pub val INTEGER: u32 = 1;  # exact two's complement arithmetic over int32 operan
 # push constants in physical elements, mirroring the backend command
 # ---
 # op:     operation code
-# mode:   invocation layout
+# mode:   invocation layout of the general kernel
 # types:  storage code of each operand at its shift
 # number: arithmetic, real or integer
 # inner:  contraction, reduction or plan length
@@ -102,7 +102,8 @@ pub val INTEGER: u32 = 1;  # exact two's complement arithmetic over int32 operan
 # d1:     second extent
 # d2:     third extent, product rows
 # d3:     innermost extent, product columns
-# chunk:  inner elements per workgroup in grouped mode, invocations per output in split mode, epsilon bits in row mode
+# chunk:  inner elements per workgroup in grouped mode, epsilon bits in row mode, invocations per output in the vector
+#         kernels, or per lot of outputs in their columns entry
 # chunks: workgroups per output in grouped mode
 # alpha:  bits of the result scale or fill value, binary32 for real and two's complement for integer arithmetic
 # beta:   bits of the previous output scale, encoded like alpha

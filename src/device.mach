@@ -19,7 +19,7 @@ val INT32_LOW:   f64   = -2147483648.0;
 val INT32_HIGH:  f64   = 2147483647.0;
 val API_VERSION: u32   = (1u32 << 22) | (1u32 << 12);
 val BINDINGS:    u32   = 3;
-val PIPELINES:   u32   = 3;
+val PIPELINES:   u32   = 6;
 val SPECIALIZED: u32   = 5;  # fields of a product blocking
 val FRAMES:      u32   = 3;
 val SETS:        u32   = 256;
@@ -37,32 +37,71 @@ val USAGE:       u32   = vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_TR
 
 # reductions and products at least this long reduce across a workgroup
 val GROUP_INNER: usize = 64;
-# invocations that share each output of a packed product without tiles, where its row has a block for each. fewer leave
-# the device idle through long rows and more spend their time waiting on each other
-val SHARING: u32 = 4;
+# invocations that share each output of a product without tiles, where its row is long enough. fewer leave the device
+# idle through long rows and more spend their time waiting on each other
+val SHARING: usize = 4;
+# invocations such a product spreads over at least, sharing its outputs among more where it has few
+val SPREAD: usize = 4096;
 # products with fewer outputs than this and long contractions reduce across workgroups
 val FEW_OUTPUTS: usize = 1024;
 # inner elements one workgroup folds before the work splits into chunks
 val CHUNK: usize = 4096;
+# inner elements one workgroup folds a vector at a time, where a product has too few outputs to fill the device
+val VECTOR_CHUNK: usize = 262144;
 
 #[embed("{artifact.compute.out}")]
-val SHADER: [_]u8;
+val COMPUTE_CODE: [_]u8;
+#[embed("{artifact.tile.out}")]
+val TILE_CODE:    [_]u8;
+#[embed("{artifact.vector.out}")]
+val VECTOR_CODE:  [_]u8;
+
+# one SPIR-V module
+# ---
+# code: words of the module
+# size: bytes of the module
+rec Shader {
+    code: ptr;
+    size: usize;
+}
+
+val SHADERS: u32             = 3;
+val MODULES: [SHADERS]Shader = [SHADERS]Shader{
+    Shader{code: ?COMPUTE_CODE, size: $length_of(COMPUTE_CODE)}, Shader{code: ?TILE_CODE, size: $length_of(TILE_CODE)},
+    Shader{code: ?VECTOR_CODE, size: $length_of(VECTOR_CODE)}
+};
+val COMPUTE_MODULE: u32 = 0;
+val TILE_MODULE:    u32 = 1;
+val VECTOR_MODULE:  u32 = 2;
 
 # products with at least this many large blocks use them, smaller ones spread small blocks over more workgroups
 val LARGE_BLOCKS: usize = 64;
 
-# one pipeline: an entry point and, for products, its blocking
+# one pipeline
+# ---
+# shader:   module holding its entry point
+# name:     entry point
+# blocking: constants a tiled product is specialized to, nil for the others
 rec Entry {
+    shader:   u32;
     name:     *u8;
     blocking: *L.Blocking;
 }
 
 val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
-    Entry{name: "main"}, Entry{name: "product", blocking: ?L.LARGE}, Entry{name: "product", blocking: ?L.SMALL}
+    Entry{shader: COMPUTE_MODULE, name: "main"},
+    Entry{shader: TILE_MODULE, name: "product", blocking: ?L.LARGE},
+    Entry{shader: TILE_MODULE, name: "product", blocking: ?L.SMALL},
+    Entry{shader: VECTOR_MODULE, name: "rows"},
+    Entry{shader: VECTOR_MODULE, name: "columns"},
+    Entry{shader: VECTOR_MODULE, name: "blocks"}
 };
 val GENERAL: u32 = 0;
 val LARGE:   u32 = 1;
 val SMALL:   u32 = 2;
+val ROWS:    u32 = 3;
+val COLUMNS: u32 = 4;
+val PACKED:  u32 = 5;
 
 # one allocation of driver memory, shared out to buffers of its memory type as regions
 # ---
@@ -277,12 +316,22 @@ fun setup(d: *Device) u1 {
     };
     if (d.commands.vkCreatePipelineLayout(d.device, ?layout, nil, ?d.layout) != vk.SUCCESS) { ret 0; }
 
-    var module: vk.ShaderModule;
-    var shader: vk.ShaderModuleCreateInfo = vk.ShaderModuleCreateInfo{
-        sType: vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize: $length_of(SHADER), pCode: (?SHADER)::*u32
-    };
-    if (d.commands.vkCreateShaderModule(d.device, ?shader, nil, ?module) != vk.SUCCESS) { ret 0; }
-    fin { d.commands.vkDestroyShaderModule(d.device, module, nil); }
+    # pipelines keep what they need of the modules, so the ones made are destroyed however far this gets
+    var modules: [SHADERS]vk.ShaderModule;
+    var made:    u32 = 0;
+    fin {
+        for (made > 0) {
+            made = made - 1;
+            d.commands.vkDestroyShaderModule(d.device, modules[made], nil);
+        }
+    }
+    for (made < SHADERS) {
+        var shader: vk.ShaderModuleCreateInfo = vk.ShaderModuleCreateInfo{
+            sType: vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize: MODULES[made].size, pCode: MODULES[made].code
+        };
+        if (d.commands.vkCreateShaderModule(d.device, ?shader, nil, ?modules[made]) != vk.SUCCESS) { ret 0; }
+        made = made + 1;
+    }
 
     # blocking fields are consecutive u32 constants
     var constants: [SPECIALIZED]vk.SpecializationMapEntry;
@@ -300,7 +349,7 @@ fun setup(d: *Device) u1 {
         pipelines[i] = vk.ComputePipelineCreateInfo{
             sType: vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, layout: d.layout,
             stage: vk.PipelineShaderStageCreateInfo{sType: vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                stage: vk.SHADER_STAGE_COMPUTE_BIT::i32, module: module, pName: e.name}
+                stage: vk.SHADER_STAGE_COMPUTE_BIT::i32, module: modules[e.shader], pName: e.name}
         };
         if (e.blocking != nil) {
             special[i] = vk.SpecializationInfo{mapEntryCount: SPECIALIZED, pMapEntries: ?constants[0],
@@ -953,11 +1002,11 @@ fun describe(d: *Device, a: *Allocation, b: *Allocation, y: *Allocation) vk.Desc
 }
 
 # record a flat run of workgroups folded into two grid dimensions
-fun spread(d: *Device, s: *L.Shape, a: *Allocation, b: *Allocation, y: *Allocation, total: usize) u1 {
+fun spread(d: *Device, entry: u32, s: *L.Shape, a: *Allocation, b: *Allocation, y: *Allocation, total: usize) u1 {
     val limit: usize = d.limits.maxComputeWorkGroupCount[0]::usize;
     var x:     usize = total;
     if (x > limit) { x = limit; }
-    ret record(d, GENERAL, s, a, b, y, x::u32, ((total + x - 1) / x)::u32, 1);
+    ret record(d, entry, s, a, b, y, x::u32, ((total + x - 1) / x)::u32, 1);
 }
 
 fun ceil(n: usize, d: usize) usize {
@@ -1006,7 +1055,7 @@ fun split(d: *Device, c: *B.Command, s: *L.Shape, a: *Allocation, b: *Allocation
     first.y1     = first.y2 * s.d2;
     first.y0     = first.y1 * s.d1;
     first.ystep  = 1;
-    if (!spread(d, ?first, a, b, ?d.scratch, count * chunks)) { ret 0; }
+    if (!spread(d, GENERAL, ?first, a, b, ?d.scratch, count * chunks)) { ret 0; }
 
     var second: L.Shape = @s;
     if (s.op == L.PRODUCT) { second.op = L.SUM; }
@@ -1020,16 +1069,71 @@ fun split(d: *Device, c: *B.Command, s: *L.Shape, a: *Allocation, b: *Allocation
     second.astep = 1;
     if (chunks < GROUP_INNER) {
         second.mode = L.ELEMENT;
-        ret spread(d, ?second, ?d.scratch, ?d.scratch, y, ceil(count, L.GROUP::usize));
+        ret spread(d, GENERAL, ?second, ?d.scratch, ?d.scratch, y, ceil(count, L.GROUP::usize));
     }
     second.mode  = L.GROUPED;
     second.chunk = chunks::u32;
-    ret spread(d, ?second, ?d.scratch, ?d.scratch, y, count);
+    ret spread(d, GENERAL, ?second, ?d.scratch, ?d.scratch, y, count);
 }
 
-fun dispatch(context: ptr, c: *B.Command) u1 {
-    val d:     *Device = context;
-    val count: usize   = B.count(c);
+# whether the row a product reads from view v for any output starts at a whole lot
+fun aligned(v: *B.View) u1 {
+    val start: usize = v.offset | v.strides[0] | v.strides[1] | v.strides[2];
+    ret start % L.LOT::usize == 0;
+}
+
+# the pipeline that reads the dense product c a vector at a time, or GENERAL where its layout or precisions allow none
+fun vectored(c: *B.Command) u32 {
+    val a:    u32 = storage(c.a.buffer.dtype);
+    val b:    u32 = storage(c.b.buffer.dtype);
+    val real: u1  = a != L.INT32 && b != L.INT32;
+
+    # words shared with the output are read atomically, one at a time
+    val apart: u1 = c.a.buffer != c.y.buffer && c.b.buffer != c.y.buffer;
+    if (!real || !apart || !aligned(?c.b)) { ret GENERAL; }
+
+    val lot: usize = L.LOT::usize;
+    if (c.a.strides[3] == 0 && c.b.strides[3] == 1 && (c.b.step | c.dims[3]) % lot == 0) { ret COLUMNS; }
+
+    val rows: u1 = c.a.step == 1 && c.b.step == 1 && (c.inner | c.a.strides[3] | c.b.strides[3]) % lot == 0;
+    if (rows && a == b && aligned(?c.a)) { ret ROWS; }
+    ret GENERAL;
+}
+
+# record a product through a vector pipeline, choosing how many invocations share each output
+fun share(d: *Device, entry: u32, c: *B.Command, s: *L.Shape, a: *Allocation, b: *Allocation, y: *Allocation) u1 {
+    # outputs settled together, and the inner elements an invocation takes at once
+    var units: usize = B.count(c);
+    var slice: usize = P.GROUP::usize;
+    if (entry == COLUMNS) {
+        units = units / L.LOT::usize;
+        slice = L.LOT::usize;
+    }
+
+    val most: usize = ceil(c.inner, slice);
+    var n:    usize = 1;
+    for (2 * n <= L.GROUP::usize && 2 * n <= most && (n < SHARING || units * n < SPREAD)) {
+        n = 2 * n;
+    }
+    s.chunk = n::u32;
+    ret spread(d, entry, s, a, b, y, ceil(units * n, L.GROUP::usize));
+}
+
+# a product with the matrix first is the same product with it second, so the operand an axis of outputs shares comes first
+fun oriented(command: *B.Command) B.Command {
+    var c: B.Command = @command;
+    if (sel c.op.product && c.a.strides[3] != 0 && c.b.strides[3] == 0) {
+        c.a = command.b;
+        c.b = command.a;
+    }
+    ret c;
+}
+
+fun dispatch(context: ptr, command: *B.Command) u1 {
+    val d:      *Device    = context;
+    var turned: B.Command  = oriented(command);
+    val c:      *B.Command = ?turned;
+    val count:  usize      = B.count(c);
     if (count > INVALID::usize) { ret 0; }
 
     # unused inputs bind the output so every binding names a live buffer
@@ -1047,7 +1151,7 @@ fun dispatch(context: ptr, c: *B.Command) u1 {
     if (B.rowwise(c.op)) {
         s.mode  = L.ROW;
         s.chunk = c.epsilon::f32:~u32;
-        ret spread(d, ?s, a, b, y, count);
+        ret spread(d, GENERAL, ?s, a, b, y, count);
     }
 
     # packed activations are contiguous along the contraction
@@ -1062,22 +1166,18 @@ fun dispatch(context: ptr, c: *B.Command) u1 {
 
     # long folds with few outputs, or reductions too long for one invocation, spread across workgroups
     if (folds && inner >= GROUP_INNER && (s.op != L.PRODUCT || !tiles || count < FEW_OUTPUTS)) {
+        if (s.op == L.PRODUCT && (inner <= VECTOR_CHUNK || count * L.GROUP::usize >= SPREAD)) {
+            val entry: u32 = vectored(c);
+            if (entry != GENERAL) { ret share(d, entry, c, ?s, a, b, y); }
+        }
         if (inner > CHUNK && count < FEW_OUTPUTS) { ret split(d, c, ?s, a, b, y, count); }
 
         s.mode  = L.GROUPED;
         s.chunk = s.inner;
-        ret spread(d, ?s, a, b, y, count);
+        ret spread(d, GENERAL, ?s, a, b, y, count);
     }
-    if (packed && !tiles) {
-        s.mode  = L.SPLIT;
-        s.chunk = SHARING;
-        for (s.chunk::usize > ceil(inner, P.GROUP::usize)) {
-            s.chunk = s.chunk / 2;
-        }
-        ret spread(d, ?s, a, b, y, ceil(count * s.chunk::usize, L.GROUP::usize));
-    }
+    if (packed && !tiles) { ret share(d, PACKED, c, ?s, a, b, y); }
     if (tiles) {
-        s.mode = L.TILED;
         val batches: usize = c.dims[0] * c.dims[1];
         var entry:   u32   = LARGE;
         if (blocks(c, ?L.LARGE) * batches < LARGE_BLOCKS) { entry = SMALL; }
@@ -1086,7 +1186,7 @@ fun dispatch(context: ptr, c: *B.Command) u1 {
     }
 
     s.mode = L.ELEMENT;
-    ret spread(d, ?s, a, b, y, ceil(count, L.GROUP::usize));
+    ret spread(d, GENERAL, ?s, a, b, y, ceil(count, L.GROUP::usize));
 }
 
 fun complete(c: *vk.DeviceDispatch) u1 {
