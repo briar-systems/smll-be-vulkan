@@ -7,6 +7,9 @@ operands of a device command as every kernel sees them: their bindings, storage 
 kernels that share workgroup memory live in modules of their own, because a driver may set aside the workgroup memory
 of a whole module for each kernel in it, and what one does not use then limits how many of its workgroups run at once
 
+the modules of products and convolutions let a multiplication and an addition round once. every function in them says so,
+because the compiler expands no function into one that permits more, and the kernels are slower with calls left in them
+
 Source: [`src/operand.mach`](../../src/operand.mach)
 
 Uses types from [`smll_be_vk.layout`](layout.md).

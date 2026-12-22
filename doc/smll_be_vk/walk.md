@@ -110,6 +110,7 @@ the target element of map 0 at a place, not live when outside the target
 ### part
 
 ```mach
+#[relax("float-contract")]
 pub fun part(p: smll_be_vk.layout.Sweep, i: u32) Part
 ```
 
@@ -118,12 +119,14 @@ the part numbered i, with a group past the last for a number past every part
 ### tap
 
 ```mach
+#[relax("float-contract")]
 pub fun tap(b: Part, k: u32) Tap
 ```
 
 ### after
 
 ```mach
+#[relax("float-contract")]
 pub fun after(b: Part, t: Tap, by: Tap) Tap
 ```
 
@@ -132,6 +135,7 @@ the element by contracted elements after t
 ### seat
 
 ```mach
+#[relax("float-contract")]
 pub fun seat(p: smll_be_vk.layout.Sweep, b: Part, j: u32) Seat
 ```
 
@@ -140,18 +144,21 @@ place j of a part, counting over planes, rows and columns
 ### spot
 
 ```mach
+#[relax("float-contract")]
 pub fun spot(p: smll_be_vk.layout.Sweep, b: Part, j: u32) Spot
 ```
 
 ### source
 
 ```mach
+#[relax("float-contract")]
 pub fun source($code: u32, i: u32) f32
 ```
 
 ### filter
 
 ```mach
+#[relax("float-contract")]
 pub fun filter($code: u32, i: u32) f32
 ```
 

@@ -36,6 +36,7 @@ var right_quads: Quads;
 #[gpu.shared]
 var parts: [L.GROUP * L.LOT]f32;
 
+#[relax("float-contract")]
 fun splat(x: f32) f32x4 {
     ret f32x4{x, x, x, x};
 }
@@ -52,6 +53,7 @@ rec Stored {
     second: u32x4;
 }
 
+#[relax("float-contract")]
 fun quad($operand: u32, i: u32) u32x4 {
     $if (operand == L.A) { ret left_quads.values[i]; }
     $or                  { ret right_quads.values[i]; }
@@ -59,11 +61,13 @@ fun quad($operand: u32, i: u32) u32x4 {
 
 # load the lot at position at, a multiple of its length. a kernel loads several before it widens any, so that the loads
 # overlap and few registers wait on them
+#[relax("float-contract")]
 fun load_lot($operand: u32, $code: u32, at: u32) Stored {
     $if (code == L.SINGLE) { ret Stored{first: quad(operand, at / 4), second: quad(operand, at / 4 + 1)}; }
     $or                    { ret Stored{first: quad(operand, at / L.LOT)}; }
 }
 
+#[relax("float-contract")]
 fun widen_lot($code: u32, w: Stored) Lot {
     $if (code == L.SINGLE) { ret Lot{low: w.first:~f32x4, high: w.second:~f32x4}; }
     $or {
@@ -75,12 +79,14 @@ fun widen_lot($code: u32, w: Stored) Lot {
 }
 
 # activation k of the row at start, zero past its end
+#[relax("float-contract")]
 fun activation(start: u32, k: u32) f32 {
     if (k >= s.inner) { ret 0.0; }
     ret real(L.A, start + k * s.astep);
 }
 
 # the lot of activations from activation k of the row at start, read one at a time
+#[relax("float-contract")]
 fun gather_lot(start: u32, k: u32) Lot {
     ret Lot{
         low:  f32x4{activation(start, k), activation(start, k + 1), activation(start, k + 2), activation(start, k + 3)},
@@ -88,11 +94,13 @@ fun gather_lot(start: u32, k: u32) Lot {
     };
 }
 
+#[relax("float-contract")]
 fun total(x: f32x4) f32 {
     ret x[0] + x[1] + x[2] + x[3];
 }
 
 # four partial sums of the products of two lots
+#[relax("float-contract")]
 fun multiply_lots($code: u32, a: Stored, b: Stored) f32x4 {
     val x: Lot = widen_lot(code, a);
     val w: Lot = widen_lot(code, b);
@@ -100,12 +108,14 @@ fun multiply_lots($code: u32, a: Stored, b: Stored) f32x4 {
 }
 
 # lots a dense row loads at once
+#[relax("float-contract")]
 fun batch($code: u32) u32 {
     $if (code == L.SINGLE) { ret 2; }
     $or                    { ret 4; }
 }
 
 # contraction of dense rows at p, both of whole lots, over the batches from first with the given stride
+#[relax("float-contract")]
 fun contract_row($code: u32, p: Place, first: u32, stride: u32) f32 {
     val run: u32   = batch(code) * L.LOT;
     var sum: f32x4 = splat(0.0);
@@ -141,23 +151,27 @@ fun contract_row($code: u32, p: Place, first: u32, stride: u32) f32 {
 }
 
 # the codes a word holds in the low bits of its bytes, less their zero
+#[relax("float-contract")]
 fun decoded(word: u32, mask: u32, zero: i32) f32x4 {
     val spread: u32x4 = u32x4{word, word >> P.BYTE, word >> (2 * P.BYTE), word >> (3 * P.BYTE)} & four(mask);
     ret (spread - four(zero:~u32)):~i32x4::f32x4;
 }
 
 # products of a lot with the codes in the low bits of two words, unscaled
+#[relax("float-contract")]
 fun multiply_codes(x: Lot, v: u32, w: u32, mask: u32, zero: i32) f32x4 {
     ret x.low * decoded(v, mask, zero) + x.high * decoded(w, mask, zero);
 }
 
 # four words of a packed block
+#[relax("float-contract")]
 fun codes(at: u32) u32x4 {
     ret u32x4{right.values[at], right.values[at + 1], right.values[at + 2], right.values[at + 3]};
 }
 
 # activations from position at, a multiple of a lot's length, through the packed block at word block, unscaled. four-bit
 # weights hold the block's first half in the low bits of each byte and its last half in the high bits
+#[relax("float-contract")]
 fun multiply_block($code: u32, at: u32, block: u32) f32x4 {
     val a0: Stored = load_lot(L.A, code, at);
     val a1: Stored = load_lot(L.A, code, at + L.LOT);
@@ -180,6 +194,7 @@ fun multiply_block($code: u32, at: u32, block: u32) f32x4 {
 }
 
 # the same for a block that ends early or whose activations do not start a lot, from activation k of the row at start
+#[relax("float-contract")]
 fun gather_block(start: u32, k: u32, block: u32) f32x4 {
     var sum: f32x4 = splat(0.0);
     var i:   u32   = 0;
@@ -200,6 +215,7 @@ fun gather_block(start: u32, k: u32, block: u32) f32x4 {
 }
 
 # contraction of the packed row at p over the blocks from first with the given stride
+#[relax("float-contract")]
 fun contract_blocks(p: Place, first: u32, stride: u32) f32 {
     # activations sharing the output's words are read atomically, one at a time
     val code:  u32 = storage(L.A);
@@ -224,6 +240,7 @@ fun contract_blocks(p: Place, first: u32, stride: u32) f32 {
 }
 
 # add a lot of weights scaled by one activation
+#[relax("float-contract")]
 fun add_scaled($code: u32, sum: *Lot, w: Stored, x: f32) {
     val lot: Lot = widen_lot(code, w);
     sum.low  = sum.low + lot.low * splat(x);
@@ -231,6 +248,7 @@ fun add_scaled($code: u32, sum: *Lot, w: Stored, x: f32) {
 }
 
 # add the lots of weights of four activations, the first at position at
+#[relax("float-contract")]
 fun add_columns($code: u32, sum: *Lot, at: u32, x: f32x4) {
     val b0: Stored = load_lot(L.B, code, at);
     val b1: Stored = load_lot(L.B, code, at + s.bstep);
@@ -244,6 +262,7 @@ fun add_columns($code: u32, sum: *Lot, at: u32, x: f32x4) {
 
 # contraction of the lot of outputs at p, whose weights are neighbours in storage, over the lots of activations from
 # first with the given stride
+#[relax("float-contract")]
 fun contract_columns($code: u32, p: Place, first: u32, stride: u32) Lot {
     val whole: u1  = s.astep == 1 && p.a % L.LOT == 0 && bits(L.A) == code;
     var sum:   Lot = Lot{};
@@ -269,6 +288,7 @@ fun contract_columns($code: u32, p: Place, first: u32, stride: u32) Lot {
 # after one barrier
 # ---
 # packs: whether the weights are packed
+#[relax("float-contract")]
 fun shared_rows($packs: u1) {
     val each:  u32 = L.GROUP / s.chunk;
     val base:  u32 = (group[1] * groups[0] + group[0]) * each;
@@ -298,12 +318,14 @@ fun shared_rows($packs: u1) {
     store_real(p.y, sum);
 }
 
+#[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.GROUP, 1, 1)]
 fun rows() {
     shared_rows(0);
 }
 
+#[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.GROUP, 1, 1)]
 fun blocks() {
@@ -312,6 +334,7 @@ fun blocks() {
 
 # lots of outputs whose weights are neighbours in storage, each lot shared by chunk invocations. invocations of
 # neighbouring lots are neighbours, so the words a workgroup reads together lie together
+#[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.GROUP, 1, 1)]
 fun columns() {

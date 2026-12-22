@@ -20,6 +20,7 @@ pub rec Line {
     count: u32;
 }
 
+#[relax("float-contract")]
 fun line(a: L.Axis, q: u32) Line {
     if (a.phases == 1) { ret Line{start: a.lead, count: a.taps}; }
 
@@ -50,6 +51,7 @@ pub rec Part {
 }
 
 # the part numbered i, with a group past the last for a number past every part
+#[relax("float-contract")]
 pub fun part(p: L.Sweep, i: u32) Part {
     var b:    Part;
     var rest: u32 = i / p.chunks;
@@ -75,6 +77,7 @@ pub rec Tap {
     u:    u32;
 }
 
+#[relax("float-contract")]
 pub fun tap(b: Part, k: u32) Tap {
     val row:  u32 = k / b.x.count;
     val deep: u32 = row / b.y.count;
@@ -82,6 +85,7 @@ pub fun tap(b: Part, k: u32) Tap {
 }
 
 # the element by contracted elements after t
+#[relax("float-contract")]
 pub fun after(b: Part, t: Tap, by: Tap) Tap {
     var u:    u32 = t.u + by.u;
     var v:    u32 = t.v + by.v;
@@ -106,6 +110,7 @@ pub rec Seat {
 }
 
 # place j of a part, counting over planes, rows and columns
+#[relax("float-contract")]
 pub fun seat(p: L.Sweep, b: Part, j: u32) Seat {
     val area:  u32 = p.y.places * p.x.places;
     val plane: u32 = j / area;
@@ -122,6 +127,7 @@ pub rec Spot {
     live: u32;
 }
 
+#[relax("float-contract")]
 pub fun spot(p: L.Sweep, b: Part, j: u32) Spot {
     val area:  u32 = p.y.places * p.x.places;
     val plane: u32 = j / area;
@@ -134,6 +140,7 @@ pub fun spot(p: L.Sweep, b: Part, j: u32) Spot {
 
 # element i of an input. inputs that share a storage code are read as it says. L.MIXED instead tests on every load the code
 # and whether the output shares the buffer, which a driver compiles into slower code for the rest of the kernel too
+#[relax("float-contract")]
 fun element($code: u32, operand: u32, i: u32) f32 {
     $if (code == L.MIXED) { ret real(operand, i); }
     $or (code == L.SINGLE) {
@@ -147,10 +154,12 @@ fun element($code: u32, operand: u32, i: u32) f32 {
     }
 }
 
+#[relax("float-contract")]
 pub fun source($code: u32, i: u32) f32 {
     ret element(code, L.A, i);
 }
 
+#[relax("float-contract")]
 pub fun filter($code: u32, i: u32) f32 {
     ret element(code, L.B, i);
 }
