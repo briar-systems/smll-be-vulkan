@@ -13,6 +13,7 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | [`Axis`](#axis) | `rec` | one spatial axis of a sweep, along which taps meet a source at regular distances |
 | [`Walk`](#walk) | `rec` | strides of one operand of a sweep besides those along its axes, in elements |
 | [`Sweep`](#sweep) | `rec` | a convolution or pooling command as filters swept over a source, whichever of its operands it writes |
+| [`Adam`](#adam) | `rec` | push constants for a fused Adam/AdamW update or overflow check |
 
 ---
 
@@ -354,4 +355,90 @@ in each group, map m of the target at plane f and a place sums filter m times so
 | `part` | `u32` | target elements between the partial sums of neighbouring chunks |
 | `first` | `u32` | workgroup this dispatch starts from |
 | `woven` | `u32` | whether neighbouring invocations of an untiled kernel take neighbouring groups instead of places, for channels last |
+
+### Adam
+
+```mach
+pub rec Adam {
+    d0:           u32;
+    d1:           u32;
+    d2:           u32;
+    d3:           u32;
+    y:            u32;
+    y0:           u32;
+    y1:           u32;
+    y2:           u32;
+    y3:           u32;
+    m:            u32;
+    m0:           u32;
+    m1:           u32;
+    m2:           u32;
+    m3:           u32;
+    v:            u32;
+    v0:           u32;
+    v1:           u32;
+    v2:           u32;
+    v3:           u32;
+    g:            u32;
+    g0:           u32;
+    g1:           u32;
+    g2:           u32;
+    g3:           u32;
+    flag:         u32;
+    grad:         u32;
+    check:        u32;
+    limit:        u32;
+    scale:        f32;
+    penalty:      f32;
+    keep:         f32;
+    beta1:        f32;
+    one_minus_b1: f32;
+    beta2:        f32;
+    one_minus_b2: f32;
+    step:         f32;
+    epsilon:      f32;
+}
+```
+
+push constants for a fused Adam/AdamW update or overflow check
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `d0` | `u32` | outermost extent |
+| `d1` | `u32` | second extent |
+| `d2` | `u32` | third extent |
+| `d3` | `u32` | innermost extent |
+| `y` | `u32` | parameter offset |
+| `y0` | `u32` | parameter stride along d0 |
+| `y1` | `u32` | parameter stride along d1 |
+| `y2` | `u32` | parameter stride along d2 |
+| `y3` | `u32` | parameter stride along d3 |
+| `m` | `u32` | first moment offset |
+| `m0` | `u32` | first moment stride along d0 |
+| `m1` | `u32` | first moment stride along d1 |
+| `m2` | `u32` | first moment stride along d2 |
+| `m3` | `u32` | first moment stride along d3 |
+| `v` | `u32` | second moment offset |
+| `v0` | `u32` | second moment stride along d0 |
+| `v1` | `u32` | second moment stride along d1 |
+| `v2` | `u32` | second moment stride along d2 |
+| `v3` | `u32` | second moment stride along d3 |
+| `g` | `u32` | gradient offset |
+| `g0` | `u32` | gradient stride along d0 |
+| `g1` | `u32` | gradient stride along d1 |
+| `g2` | `u32` | gradient stride along d2 |
+| `g3` | `u32` | gradient stride along d3 |
+| `flag` | `u32` | sticky overflow flag offset |
+| `grad` | `u32` | gradient storage code |
+| `check` | `u32` | nonzero when checking overflow into flag instead of updating state |
+| `limit` | `u32` | exclusive IEEE-754 ties-to-even overflow ceiling for the checked precision, as binary32 bits |
+| `scale` | `f32` | factor applied to the incoming gradient |
+| `penalty` | `f32` | L2 weight decay added into the effective gradient |
+| `keep` | `f32` | multiplicative shrinkage kept on the parameter before the update |
+| `beta1` | `f32` | first moment decay |
+| `one_minus_b1` | `f32` | one minus beta1, computed in f64 before narrowing |
+| `beta2` | `f32` | second moment decay |
+| `one_minus_b2` | `f32` | one minus beta2, computed in f64 before narrowing |
+| `step` | `f32` | bias-corrected step size subtracted from the parameter |
+| `epsilon` | `f32` | bias-corrected stabilizer added to the root of the second moment |
 

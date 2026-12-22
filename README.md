@@ -34,6 +34,8 @@ A convolution, its image gradient and its filter gradient are all one sweep of f
 
 The maxima of windows and their gradient are sweeps too, whose filters are windows without weights. The gradient takes two passes. The first leaves the greatest value of every window and the share each of its ties receives in the scratch buffer. The second adds up, for every pixel, the shares of the windows it ties in, reading them by tap or by window, whichever are fewer. Long windows are divided among invocations like long contractions, and a gradient whose windows do not fit the scratch buffer runs as ranges of them, one after the other.
 
+On devices that allow at least five storage buffers per stage (`maxPerStageDescriptorStorageBuffers >= 5`), Adam and AdamW updates and overflow checks run in a single fused kernel over `single` parameters and moments with `single`, `half` or `bfloat` gradients. Devices with only four storage buffers fall back to the separate operations.
+
 A driver compiles the kernels once for each storage format, and again for a bias, when a command first needs them.
 
 Tiled products, products read a vector at a time, convolutions and the scale and shift compute in `f32` and permit a multiplication and the addition that follows to round once, as a fused operation. Their results can therefore differ from the CPU's in the last place, besides what a different order of the sum changes. They are equal where every product and partial sum is exact in `f32`. No other kernel permits it. How cooperative matrices round their sums is up to the device.
@@ -46,7 +48,7 @@ mach build .
 mach test .
 ```
 
-- [Device implementation](src/device.mach) · [Cooperative matrices](src/cooperative.mach) · Shaders: [general](src/compute.mach), [tiled products](src/tile.mach), [products of one row](src/vector.mach), [products by cooperative matrices](src/matrix/block.mach) and [their second pass](src/settle.mach), [tiled convolutions](src/conv.mach), [convolutions with few filters](src/thin.mach), [bias](src/bias.mach), [maxima of windows](src/pool.mach), [rows of probabilities](src/softmax.mach) · [Reference](doc/smll_be_vk/README.md)
+- [Device implementation](src/device.mach) · [Cooperative matrices](src/cooperative.mach) · Shaders: [general](src/compute.mach), [tiled products](src/tile.mach), [products of one row](src/vector.mach), [products by cooperative matrices](src/matrix/block.mach) and [their second pass](src/settle.mach), [tiled convolutions](src/conv.mach), [convolutions with few filters](src/thin.mach), [bias](src/bias.mach), [maxima of windows](src/pool.mach), [rows of probabilities](src/softmax.mach), [Adam](src/adam.mach) · [Reference](doc/smll_be_vk/README.md)
 
 The unit tests need no GPU. SMLL's [Vulkan demo](https://github.com/briar-systems/smll/tree/main/demo/vulkan) checks every mode, every precision, hazard ordering, gradients, host callbacks and a full AdamW training run against the CPU. To run it against a change here, set its `[dep.smll_be_vk]` to `path` with your checkout and run `mach dep pull`.
 
