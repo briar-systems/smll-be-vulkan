@@ -28,6 +28,8 @@ Tensors live in device-local memory, or in mapped memory on devices that share i
 
 Elementwise operations, gathers and scatters use one invocation per output. Normalization and sparse cross-entropy process one row per workgroup. Affine LayerNorm first broadcasts the bias into the result, then the row kernel accumulates the scaled normalized values. Products run in a register-blocked kernel that keeps each invocation's outputs in registers and streams operand slabs through shared memory. A product of one row or one column has no operand to share across a tile, so it runs in kernels that read a vector of elements at a time and split each output among a few invocations. They need both operands in real precisions, starts and strides in multiples of eight elements, and weights contiguous along the inner axis or along the outputs. Packed weights always run there. Other products of that shape, reductions and long contractions use one workgroup per output with a shared-memory tree, and split very long inner axes into two passes through a device scratch buffer.
 
+A convolution, its image gradient and its filter gradient are all one sweep of filters over a source, which [the planner](src/sweep.mach) derives from the command. With many filters a workgroup tiles filters and positions like a product and stages the image elements each tap meets, so no matrix of patches is stored. With few filters, as in depthwise layers, each invocation reads its elements directly. Long contractions over few outputs are divided among workgroups through the scratch buffer, a frame is submitted after a bounded number of multiplications, and unit filters over large images run as products. A driver compiles the kernels once for each storage format, when a command first needs them.
+
 ## Work on it
 
 ```sh
@@ -36,7 +38,7 @@ mach build .
 mach test .
 ```
 
-- [Device implementation](src/device.mach) · Shaders: [general](src/compute.mach), [tiled products](src/tile.mach), [products of one row](src/vector.mach) · [Reference](doc/smll_be_vk/README.md)
+- [Device implementation](src/device.mach) · Shaders: [general](src/compute.mach), [tiled products](src/tile.mach), [products of one row](src/vector.mach), [tiled convolutions](src/conv.mach), [convolutions with few filters](src/thin.mach) · [Reference](doc/smll_be_vk/README.md)
 
 The unit tests need no GPU. SMLL's [Vulkan demo](https://github.com/briar-systems/smll/tree/main/demo/vulkan) checks every mode, every precision, hazard ordering, gradients, host callbacks and a full AdamW training run against the CPU. To run it against a change here, set its `[dep.smll_be_vk]` to `path` with your checkout and run `mach dep pull`.
 

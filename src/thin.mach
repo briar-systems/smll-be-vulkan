@@ -1,0 +1,145 @@
+# convolutions with few filters for each source plane, one invocation for a map or four and a few places
+#
+# nothing is staged, as few filters would share what is read. neighbouring invocations settle neighbouring places,
+# so together they read whole cache lines, and the places of one invocation are a turn apart
+
+use L: smll_be_vk.layout;
+use smll_be_vk.operand.group;
+use smll_be_vk.operand.lane;
+use smll_be_vk.operand.store_real;
+use W: smll_be_vk.walk;
+
+# maps an invocation settles, one or four
+#[gpu.spec(0)]
+var block_m: u32 = 4;
+
+fun four(x: f32) f32x4 {
+    ret f32x4{x, x, x, x};
+}
+
+# where a place reads the first tap of a row of taps, not live when that row is outside the source
+rec Row {
+    base: u32;
+    x:    i32;
+    live: u32;
+}
+
+fun row(p: L.Sweep, at: W.Seat, deep: u32, down: i32) Row {
+    val y: u32 = (at.y + down):~u32;
+    ret Row{base: at.base + deep + y * p.y.source + at.x:~u32 * p.x.source, x: at.x, live: (at.live != 0 && y < p.y.extent)::u32};
+}
+
+fun load($code: u32, p: L.Sweep, r: Row, along: i32, step: u32) f32 {
+    if (r.live == 0 || (r.x + along):~u32 >= p.x.extent) { ret 0.0; }
+    ret W.source(code, r.base + step);
+}
+
+fun save(p: L.Sweep, b: W.Part, m: u32, j: u32, value: f32x4) {
+    val spot: W.Spot = W.spot(p, b, j);
+    if (spot.live == 0) { ret; }
+
+    val at: u32 = spot.base + m * p.target.free;
+    store_real(at, value[0]);
+    if (block_m == 1)   { ret; }
+    if (m + 1 < p.maps) { store_real(at + p.target.free, value[1]); }
+    if (m + 2 < p.maps) { store_real(at + 2 * p.target.free, value[2]); }
+    if (m + 3 < p.maps) { store_real(at + 3 * p.target.free, value[3]); }
+}
+
+# weights of one tap for the maps of an invocation
+fun weights($code: u32, p: L.Sweep, i: u32, maps: u32) f32x4 {
+    if (block_m == 1) { ret four(W.filter(code, i)); }
+    var w: f32x4 = four(0.0);
+    w[0] = W.filter(code, i);
+    if (maps > 1) { w[1] = W.filter(code, i + p.filter.free); }
+    if (maps > 2) { w[2] = W.filter(code, i + 2 * p.filter.free); }
+    if (maps > 3) { w[3] = W.filter(code, i + 3 * p.filter.free); }
+    ret w;
+}
+
+fun thin($code: u32) {
+    val p:    L.Sweep = W.plan;
+    val turn: u32     = (p.planes * p.y.places * p.x.places + L.RUN - 1) / L.RUN;
+    val i:    u32     = (group[0] + p.first) * L.GROUP + lane;
+    val j:    u32     = i % turn;
+    val rest: u32     = i / turn;
+    val tall: u32     = (p.maps + block_m - 1) / block_m;
+    val m:    u32     = rest % tall * block_m;
+    val b:    W.Part  = W.part(p, rest / tall);
+    if (b.group >= p.groups) { ret; }
+
+    val filter: u32 = p.filter.offset + b.group * p.filter.group + m * p.filter.free + b.y.first * p.y.filter + b.x.first * p.x.filter;
+    val along:  u32 = p.x.every * p.x.filter;
+    val onward: u32 = p.x.hop:~u32 * p.x.source;
+
+    var a0: f32x4 = four(0.0);
+    var a1: f32x4 = a0;
+    var a2: f32x4 = a0;
+    var a3: f32x4 = a0;
+    if (b.k < b.last) {
+        val s0: W.Seat = W.seat(p, b, j);
+        val s1: W.Seat = W.seat(p, b, j + turn);
+        val s2: W.Seat = W.seat(p, b, j + 2 * turn);
+        val s3: W.Seat = W.seat(p, b, j + 3 * turn);
+        var t:  W.Tap  = W.tap(b, b.k);
+        var k:  u32    = b.k;
+        for (k < b.last) {
+            val deep: u32 = t.deep * p.source.deep;
+            val down: i32 = t.v:~i32 * p.y.hop;
+            val r0:   Row = row(p, s0, deep, down);
+            val r1:   Row = row(p, s1, deep, down);
+            val r2:   Row = row(p, s2, deep, down);
+            val r3:   Row = row(p, s3, deep, down);
+            var w:    u32 = filter + t.deep * p.filter.deep + t.v * p.y.every * p.y.filter + t.u * along;
+            var x:    i32 = t.u:~i32 * p.x.hop;
+            var o:    u32 = x:~u32 * p.x.source;
+            var u:    u32 = t.u;
+            for (u < b.x.count && k < b.last) {
+                val f: f32x4 = weights(code, p, w, p.maps - m);
+                a0 = a0 + f * four(load(code, p, r0, x, o));
+                a1 = a1 + f * four(load(code, p, r1, x, o));
+                a2 = a2 + f * four(load(code, p, r2, x, o));
+                a3 = a3 + f * four(load(code, p, r3, x, o));
+                w  = w + along;
+                x  = x + p.x.hop;
+                o  = o + onward;
+                u  = u + 1;
+                k  = k + 1;
+            }
+            t.u = 0;
+            t.v = t.v + 1;
+            if (t.v == b.y.count) {
+                t.v    = 0;
+                t.deep = t.deep + 1;
+            }
+        }
+    }
+    save(p, b, m, j, a0);
+    save(p, b, m, j + turn, a1);
+    save(p, b, m, j + 2 * turn, a2);
+    save(p, b, m, j + 3 * turn, a3);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun single() {
+    thin(L.SINGLE);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun half() {
+    thin(L.HALF);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun bfloat() {
+    thin(L.BFLOAT);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun mixed() {
+    thin(L.MIXED);
+}

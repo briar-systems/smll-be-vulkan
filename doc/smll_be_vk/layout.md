@@ -8,8 +8,11 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 
 | Type | | |
 | :--- | :--- | :--- |
-| [`Blocking`](#blocking) | `rec` | product blocking, specialized per pipeline as constants numbered in field order |
+| [`Blocking`](#blocking) | `rec` | blocking of a tiled kernel, specialized per pipeline as constants numbered in field order |
 | [`Shape`](#shape) | `rec` | push constants in physical elements, mirroring the backend command |
+| [`Axis`](#axis) | `rec` | one spatial axis of a sweep, along which taps meet a source at regular distances |
+| [`Walk`](#walk) | `rec` | strides of one operand of a sweep besides those along its axes, in elements |
+| [`Sweep`](#sweep) | `rec` | a convolution command as filters swept over a source, whichever of its operands it writes |
 
 ---
 
@@ -27,6 +30,14 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `THREADS` | `u32` | `256` | invocations per product workgroup in every blocking |
 | `LARGE` | `Blocking` | `Blocking{...}` |  |
 | `SMALL` | `Blocking` | `Blocking{...}` |  |
+| `BROAD` | `Blocking` | `Blocking{...}` | blockings of a sweep, by maps and places |
+| `NARROW` | `Blocking` | `Blocking{...}` |  |
+| `LARGE_DEEP` | `Blocking` | `Blocking{...}` |  |
+| `BROAD_DEEP` | `Blocking` | `Blocking{...}` |  |
+| `NARROW_DEEP` | `Blocking` | `Blocking{...}` |  |
+| `SINGLY` | `Blocking` | `Blocking{...}` | maps of an untiled sweep's invocation, which uses no other field |
+| `FEWER` | `Blocking` | `Blocking{...}` |  |
+| `RUN` | `u32` | `4` | places an invocation of the untiled sweep settles |
 | `FILL` | `u32` | `0` | alpha everywhere |
 | `COPY` | `u32` | `1` | identity |
 | `ADD` | `u32` | `2` | addition |
@@ -61,6 +72,7 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `ADAPTIVE` | `u32` | `31` | normalized optimizer direction |
 | `Q4` | `u32` | `32` | product with packed four-bit weights |
 | `Q8` | `u32` | `33` | product with packed eight-bit weights |
+| `CONVOLVE` | `u32` | `34` | sweep of filters over a source, see Sweep |
 | `ELEMENT` | `u32` | `0` | one invocation per output element |
 | `GROUPED` | `u32` | `1` | one workgroup per output and inner chunk |
 | `ROW` | `u32` | `2` | one workgroup per dense row |
@@ -69,6 +81,7 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `INT32` | `u32` | `1` | two's complement 32-bit storage |
 | `HALF` | `u32` | `2` | binary16 storage, two elements per word with the first in the low half |
 | `BFLOAT` | `u32` | `3` | upper half of a binary32, packed like half |
+| `MIXED` | `u32` | `4` | inputs of a kernel that differ in storage, or share 16-bit words with the output |
 | `A` | `u32` | `0` | first input binding |
 | `B` | `u32` | `1` | second input binding |
 | `Y` | `u32` | `2` | output binding |
@@ -89,10 +102,11 @@ pub rec Blocking {
     k:    u32;
     rows: u32;
     cols: u32;
+    deep: u32;
 }
 ```
 
-product blocking, specialized per pipeline as constants numbered in field order.
+blocking of a tiled kernel, specialized per pipeline as constants numbered in field order.
 rows divide m and cols divide n, with m / rows * n / cols equal to THREADS, and each field at most its maximum
 
 | Field | Type | |
@@ -102,6 +116,7 @@ rows divide m and cols divide n, with m / rows * n / cols equal to THREADS, and 
 | `k` | `u32` | inner elements staged per step |
 | `rows` | `u32` | output rows per invocation |
 | `cols` | `u32` | output columns per invocation |
+| `deep` | `u32` | whether neighbouring invocations of a sweep stage neighbouring contracted elements of the source, and not places |
 
 ### Shape
 
@@ -176,4 +191,115 @@ push constants in physical elements, mirroring the backend command
 | `y2` | `u32` | output stride along d2 |
 | `y3` | `u32` | output stride along d3 |
 | `ystep` | `u32` | output stride per inner chunk, or per row for scatter |
+
+### Axis
+
+```mach
+pub rec Axis {
+    places: u32;
+    taps:   u32;
+    extent: u32;
+    lead:   i32;
+    step:   i32;
+    hop:    i32;
+    phases: u32;
+    pitch:  u32;
+    every:  u32;
+    skip:   u32;
+    reach:  u32;
+    source: u32;
+    filter: u32;
+    target: u32;
+    spare0: u32;
+    spare1: u32;
+}
+```
+
+one spatial axis of a sweep, along which taps meet a source at regular distances
+
+target positions that are phases apart meet the same taps, so they form one phase of places. place p of phase q writes
+target position q + p * phases - skip, when it is below reach. of the taps, phase q meets the first v below every with
+(q - v * pitch) divisible by phases and each one every further on. tap t of those reads source position
+lead + (q - v * pitch) / phases + p * step + t * hop, or zero outside the extent
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `places` | `u32` | target positions in each phase, some outside the target |
+| `taps` | `u32` | filter positions |
+| `extent` | `u32` | source positions |
+| `lead` | `i32` | source position of the first place and tap |
+| `step` | `i32` | source positions between neighbouring places |
+| `hop` | `i32` | source positions between neighbouring taps a phase meets |
+| `phases` | `u32` | target positions between neighbouring places |
+| `pitch` | `u32` | distance of neighbouring taps, in units of a phase |
+| `every` | `u32` | filter positions between neighbouring taps a phase meets |
+| `skip` | `u32` | target positions before the first one |
+| `reach` | `u32` | target positions |
+| `source` | `u32` | source elements between neighbouring positions |
+| `filter` | `u32` | filter elements between neighbouring positions |
+| `target` | `u32` | target elements between neighbouring positions |
+| `spare0` | `u32` | unused, as a uniform block places records at multiples of 16 bytes |
+| `spare1` | `u32` | unused |
+
+### Walk
+
+```mach
+pub rec Walk {
+    offset: u32;
+    group:  u32;
+    free:   u32;
+    deep:   u32;
+}
+```
+
+strides of one operand of a sweep besides those along its axes, in elements
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `offset` | `u32` | first element |
+| `group` | `u32` | between groups |
+| `free` | `u32` | between maps of the filters and target, or planes of the source |
+| `deep` | `u32` | between contracted channels, or planes of the target |
+
+### Sweep
+
+```mach
+pub rec Sweep {
+    y:      Axis;
+    x:      Axis;
+    source: Walk;
+    filter: Walk;
+    target: Walk;
+    groups: u32;
+    maps:   u32;
+    planes: u32;
+    depth:  u32;
+    origin: u32;
+    chunk:  u32;
+    chunks: u32;
+    part:   u32;
+    first:  u32;
+}
+```
+
+a convolution command as filters swept over a source, whichever of its operands it writes
+
+in each group, map m of the target at plane f and a place sums filter m times source plane f over depth and taps
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `y` | `Axis` | rows |
+| `x` | `Axis` | columns |
+| `source` | `Walk` | first input |
+| `filter` | `Walk` | second input |
+| `target` | `Walk` | output |
+| `groups` | `u32` | separate groups |
+| `maps` | `u32` | filters in each group |
+| `planes` | `u32` | source planes that every filter visits |
+| `depth` | `u32` | channels contracted besides the taps |
+| `origin` | `u32` | contracted elements before the first chunk |
+| `chunk` | `u32` | contracted elements per workgroup |
+| `chunks` | `u32` | workgroups that share the contraction of an output |
+| `part` | `u32` | target elements between the partial sums of neighbouring chunks |
+| `first` | `u32` | workgroup this dispatch starts from |
 

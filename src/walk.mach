@@ -1,0 +1,156 @@
+# how the kernels of a convolution walk the sweep they are given, see Sweep in the layout
+
+use L: smll_be_vk.layout;
+use smll_be_vk.operand.HALF_BITS;
+use smll_be_vk.operand.HALF_MASK;
+use smll_be_vk.operand.four;
+use smll_be_vk.operand.left;
+use smll_be_vk.operand.raise;
+use smll_be_vk.operand.real;
+use smll_be_vk.operand.right;
+use smll_be_vk.operand.word;
+
+#[gpu.uniform(1, 0)]
+pub var plan: L.Sweep;
+
+# one axis in one phase
+pub rec Line {
+    start: i32;
+    first: u32;
+    count: u32;
+}
+
+fun line(a: L.Axis, q: u32) Line {
+    if (a.phases == 1) { ret Line{start: a.lead, count: a.taps}; }
+
+    var v: u32 = 0;
+    for (v < a.every && v < a.taps) {
+        val rest: i32 = q:~i32 - (v * a.pitch):~i32;
+        val part: i32 = rest / a.phases:~i32;
+        if (part * a.phases:~i32 == rest) { ret Line{start: a.lead + part, first: v, count: (a.taps - v + a.every - 1) / a.every}; }
+        v = v + 1;
+    }
+    ret Line{};
+}
+
+# the part of a sweep one workgroup or invocation settles besides its maps and places
+# ---
+# slot: chunk of the contraction in this dispatch
+# k:    first contracted element
+# last: contracted element after the last one
+pub rec Part {
+    group: u32;
+    q_y:   u32;
+    q_x:   u32;
+    slot:  u32;
+    k:     u32;
+    last:  u32;
+    y:     Line;
+    x:     Line;
+}
+
+# the part numbered i, with a group past the last for a number past every part
+pub fun part(p: L.Sweep, i: u32) Part {
+    var b:    Part;
+    var rest: u32 = i / p.chunks;
+    b.slot  = i - rest * p.chunks;
+    b.q_x   = rest % p.x.phases;
+    rest    = rest / p.x.phases;
+    b.q_y   = rest % p.y.phases;
+    b.group = rest / p.y.phases;
+    b.y     = line(p.y, b.q_y);
+    b.x     = line(p.x, b.q_x);
+
+    b.k    = p.origin + b.slot * p.chunk;
+    b.last = b.k + p.chunk;
+    val whole: u32 = p.depth * b.y.count * b.x.count;
+    if (b.last > whole) { b.last = whole; }
+    ret b;
+}
+
+# a contracted element as its channel and tap
+pub rec Tap {
+    deep: u32;
+    v:    u32;
+    u:    u32;
+}
+
+pub fun tap(b: Part, k: u32) Tap {
+    val row:  u32 = k / b.x.count;
+    val deep: u32 = row / b.y.count;
+    ret Tap{deep: deep, v: row - deep * b.y.count, u: k - row * b.x.count};
+}
+
+# the element by contracted elements after t
+pub fun after(b: Part, t: Tap, by: Tap) Tap {
+    var u:    u32 = t.u + by.u;
+    var v:    u32 = t.v + by.v;
+    var deep: u32 = t.deep + by.deep;
+    if (u >= b.x.count) {
+        u = u - b.x.count;
+        v = v + 1;
+    }
+    if (v >= b.y.count) {
+        v    = v - b.y.count;
+        deep = deep + 1;
+    }
+    ret Tap{deep: deep, v: v, u: u};
+}
+
+# where a place reads its first tap, not live when no plane has it
+pub rec Seat {
+    base: u32;
+    y:    i32;
+    x:    i32;
+    live: u32;
+}
+
+# place j of a part, counting over planes, rows and columns
+pub fun seat(p: L.Sweep, b: Part, j: u32) Seat {
+    val area:  u32 = p.y.places * p.x.places;
+    val plane: u32 = j / area;
+    val rest:  u32 = j - plane * area;
+    val row:   u32 = rest / p.x.places;
+    val col:   u32 = rest - row * p.x.places;
+    ret Seat{base: p.source.offset + b.group * p.source.group + plane * p.source.free,
+        y: b.y.start + row:~i32 * p.y.step, x: b.x.start + col:~i32 * p.x.step, live: (plane < p.planes)::u32};
+}
+
+# the target element of map 0 at a place, not live when outside the target
+pub rec Spot {
+    base: u32;
+    live: u32;
+}
+
+pub fun spot(p: L.Sweep, b: Part, j: u32) Spot {
+    val area:  u32 = p.y.places * p.x.places;
+    val plane: u32 = j / area;
+    val rest:  u32 = j - plane * area;
+    val row:   u32 = b.q_y + rest / p.x.places * p.y.phases - p.y.skip;
+    val col:   u32 = b.q_x + rest % p.x.places * p.x.phases - p.x.skip;
+    ret Spot{base: p.target.offset + b.group * p.target.group + b.slot * p.part + plane * p.target.deep + row * p.y.target + col * p.x.target,
+        live: (plane < p.planes && row < p.y.reach && col < p.x.reach)::u32};
+}
+
+# element i of an input. inputs that share a storage code are read as it says. L.MIXED instead tests on every load the code
+# and whether the output shares the buffer, which a driver compiles into slower code for the rest of the kernel too
+fun element($code: u32, operand: u32, i: u32) f32 {
+    $if (code == L.MIXED) { ret real(operand, i); }
+    $or (code == L.SINGLE) {
+        if (operand == L.A) { ret left.values[i]:~f32; }
+        ret right.values[i]:~f32;
+    }
+    $or {
+        val high: u32 = (word(operand, i >> 1) << ((~i & 1) * HALF_BITS)) & ~HALF_MASK;
+        $if (code == L.BFLOAT) { ret high:~f32; }
+        $or                    { ret raise(four(high))[0]; }
+    }
+}
+
+pub fun source($code: u32, i: u32) f32 {
+    ret element(code, L.A, i);
+}
+
+pub fun filter($code: u32, i: u32) f32 {
+    ret element(code, L.B, i);
+}

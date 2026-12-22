@@ -1,0 +1,530 @@
+# lower convolution commands to sweeps of filters over a source
+
+use B: smll.backend;
+use L: smll_be_vk.layout;
+use std.types.size.usize;
+
+# kernels of a sweep, in the order of their pipelines
+pub val LARGE:       u32 = 0;  # tiled, most maps
+pub val BROAD:       u32 = 1;  # tiled, many maps
+pub val NARROW:      u32 = 2;  # tiled, some maps
+pub val LARGE_DEEP:  u32 = 3;  # the tiled ones again, staging the source along the contraction
+pub val BROAD_DEEP:  u32 = 4;
+pub val NARROW_DEEP: u32 = 5;
+pub val FEWER:       u32 = 6;  # untiled, few maps
+pub val SINGLY:      u32 = 7;  # untiled, one map
+pub val KERNELS:     u32 = 8;
+
+# most maps, or places, that are not worth a tile
+val FEW: usize = 8;
+
+# workgroups that keep a device busy, below which a contraction is divided among more
+val BUSY: usize = 256;
+
+# least contracted elements worth a chunk of their own, for a workgroup of tiles and for an invocation without
+val LEAST_TILED: usize = 1024;
+val LEAST:       usize = 64;
+
+# most contracted elements of one workgroup, so none runs long
+val MOST: usize = 16384;
+
+# least pixels of an image for a product of its own
+val PIXELS: usize = 512;
+
+# partial sums held at once at most, 128 MiB of them
+val HELD: usize = 33554432;
+
+val INT32:  usize = 0x7fffffff;
+val UINT32: usize = 0xffffffff;
+
+# how a sweep is divided among workgroups
+#
+# a contraction in one part goes to the target itself. several parts leave partial sums, sweep.chunks of them for every
+# target element, and each of the rounds adds a chunk to every partial sum
+# ---
+# sweep:  the sweep, with the first round's origin
+# kernel: kernel to run
+# total:  workgroups of a round
+# rounds: passes over the partial sums
+# cost:   multiplications of one workgroup at most
+pub rec Plan {
+    sweep:  L.Sweep;
+    kernel: u32;
+    total:  usize;
+    rounds: usize;
+    cost:   usize;
+}
+
+# largest common divisor of positive integers
+fun divisor(a: usize, b: usize) usize {
+    var x: usize = a;
+    var y: usize = b;
+    for (y != 0) {
+        val rest: usize = x % y;
+        x = y;
+        y = rest;
+    }
+    ret x;
+}
+
+# an axis whose places read the image, one phase with every tap
+fun reading(places: usize, step: usize, taps: usize, hop: usize, before: usize, extent: usize) L.Axis {
+    ret L.Axis{places: places::u32, taps: taps::u32, extent: extent::u32, lead: 0 - before::i32, step: step::i32, hop: hop::i32,
+        phases: 1, pitch: 0, every: 1, reach: places::u32};
+}
+
+# an axis whose places are the image, read by the output
+fun written(extent: usize, stride: usize, taps: usize, pitch: usize, before: usize, outputs: usize) L.Axis {
+    val common: usize = divisor(stride, pitch);
+    val skip:   usize = before % stride;
+    ret L.Axis{places: ((extent - 1 + skip) / stride + 1)::u32, taps: taps::u32, extent: outputs::u32, lead: (before / stride)::i32,
+        step: 1, hop: 0 - (pitch / common)::i32, phases: stride::u32, pitch: pitch::u32, every: (stride / common)::u32,
+        skip: skip::u32, reach: extent::u32};
+}
+
+fun walk(v: *B.View, group: usize, free: usize, deep: usize) L.Walk {
+    ret L.Walk{offset: v.offset::u32, group: group::u32, free: free::u32, deep: deep::u32};
+}
+
+# point a sweep at the operand its command writes
+fun aim(s: *L.Sweep, c: *B.Command, y: *B.View) {
+    s.target   = target(c.op, c.shape, y);
+    s.y.target = y.strides[2]::u32;
+    s.x.target = y.strides[3]::u32;
+}
+
+# walk of the operand a command writes
+fun target(op: B.Operation, k: *B.Convolution, y: *B.View) L.Walk {
+    val s: *usize = ?y.strides[0];
+    if (sel op.conv_output) { ret walk(y, s[1] * k.outputs, s[1], s[0]); }
+    if (sel op.conv_image)  { ret walk(y, s[1] * k.inputs, s[1], s[0]); }
+    ret walk(y, s[0] * k.outputs, s[0], s[1]);
+}
+
+# the sweep a convolution command describes, not yet divided among workgroups
+fun lower(c: *B.Command) L.Sweep {
+    val k: *B.Convolution = c.shape;
+    val a: *usize         = ?c.a.strides[0];
+    val b: *usize         = ?c.b.strides[0];
+    var s: L.Sweep        = L.Sweep{groups: k.groups::u32, chunks: 1};
+    if (sel c.op.conv_output) {
+        s.maps   = k.outputs::u32;
+        s.planes = k.batch::u32;
+        s.depth  = k.inputs::u32;
+        s.y      = reading(k.rows, k.stride_y, k.taps_y, k.pitch_y, k.top, k.height);
+        s.x      = reading(k.cols, k.stride_x, k.taps_x, k.pitch_x, k.left, k.width);
+        s.source = walk(?c.a, a[1] * k.inputs, a[0], a[1]);
+        s.filter = walk(?c.b, b[0] * k.outputs, b[0], b[1]);
+    }
+    or (sel c.op.conv_image) {
+        s.maps   = k.inputs::u32;
+        s.planes = k.batch::u32;
+        s.depth  = k.outputs::u32;
+        s.y      = written(k.height, k.stride_y, k.taps_y, k.pitch_y, k.top, k.rows);
+        s.x      = written(k.width, k.stride_x, k.taps_x, k.pitch_x, k.left, k.cols);
+        s.source = walk(?c.a, a[1] * k.outputs, a[0], a[1]);
+        s.filter = walk(?c.b, b[0] * k.outputs, b[1], b[0]);
+    }
+    or {
+        s.maps   = k.outputs::u32;
+        s.planes = k.inputs::u32;
+        s.depth  = k.batch::u32;
+        s.y      = reading(k.taps_y, k.pitch_y, k.rows, k.stride_y, k.top, k.height);
+        s.x      = reading(k.taps_x, k.pitch_x, k.cols, k.stride_x, k.left, k.width);
+        s.source = walk(?c.a, a[1] * k.inputs, a[1], a[0]);
+        s.filter = walk(?c.b, b[1] * k.outputs, b[1], b[0]);
+    }
+    s.y.source = c.a.strides[2]::u32;
+    s.x.source = c.a.strides[3]::u32;
+    s.y.filter = c.b.strides[2]::u32;
+    s.x.filter = c.b.strides[3]::u32;
+    aim(?s, c, ?c.y);
+    ret s;
+}
+
+fun ceil(n: usize, d: usize) usize {
+    ret (n + d - 1) / d;
+}
+
+fun least(a: usize, b: usize) usize {
+    if (a < b) { ret a; }
+    ret b;
+}
+
+# whether every position on an axis is a signed word, as the kernels compute them
+fun fits(places: usize, step: usize, taps: usize, hop: usize, before: usize, extent: usize) u1 {
+    if (extent > INT32 || before > INT32)                              { ret 0; }
+    if (places > 1 && step > INT32 / (places - 1))                     { ret 0; }
+    if (taps > 1 && hop > INT32 / (taps - 1))                          { ret 0; }
+    if (step > INT32 || hop > INT32 || places > INT32 || taps > INT32) { ret 0; }
+    ret (places - 1) * step + (taps - 1) * hop <= INT32;
+}
+
+# divide a convolution command among workgroups
+# ---
+# c:   validated convolution command
+# p:   receives the plan on success
+# ret: 1, or 0 when positions or workgroups cannot be counted in a word
+pub fun plan(c: *B.Command, p: *Plan) u1 {
+    val k: *B.Convolution = c.shape;
+    if (!fits(k.rows, k.stride_y, k.taps_y, k.pitch_y, k.top, k.height) || !fits(k.cols, k.stride_x, k.taps_x, k.pitch_x, k.left, k.width)) {
+        ret 0;
+    }
+
+    p.sweep  = lower(c);
+    p.rounds = 1;
+    val s: *L.Sweep = ?p.sweep;
+
+    # units each sweep so many maps over so many places, and a workgroup holds some of them
+    val area:   usize = s.planes::usize * s.y.places::usize * s.x.places::usize;
+    val apart:  usize = s.groups::usize * s.y.phases::usize * s.x.phases::usize;
+    var maps:   usize = 1;
+    var places: usize = L.RUN::usize;
+    var held:   usize = L.GROUP::usize;
+    var worth:  usize = LEAST;
+    p.kernel = SINGLY;
+    if (s.maps::usize > FEW && area > FEW) {
+        var tile: *L.Blocking = ?L.NARROW;
+        p.kernel = NARROW;
+        if (s.maps >= L.LARGE.m) {
+            tile     = ?L.LARGE;
+            p.kernel = LARGE;
+        }
+        or (s.maps > L.NARROW.m) {
+            tile     = ?L.BROAD;
+            p.kernel = BROAD;
+        }
+
+        # the places of a filter are its few taps, so the source lies along the contraction
+        if (sel c.op.conv_filter) { p.kernel = p.kernel + LARGE_DEEP; }
+        maps   = tile.m::usize;
+        places = tile.n::usize;
+        held   = 1;
+        worth  = LEAST_TILED;
+    }
+    or (s.maps > 1) {
+        p.kernel = FEWER;
+        maps     = L.FEWER.m::usize;
+    }
+    val units: usize = apart * ceil(s.maps::usize, maps) * ceil(area, places);
+
+    # phases meet different numbers of taps, the first of them the most
+    val inner: usize = s.depth::usize * ceil(s.y.taps::usize, s.y.every::usize) * ceil(s.x.taps::usize, s.x.every::usize);
+    var parts: usize = ceil(inner, MOST);
+    if (units < BUSY * held) {
+        val wanted: usize = least(ceil(BUSY * held, units), ceil(inner, worth));
+        if (wanted > parts) { parts = wanted; }
+    }
+
+    # whole slabs, but for the last
+    val slab:  usize = L.BLOCK_K::usize;
+    val chunk: usize = ceil(ceil(inner, parts), slab) * slab;
+    parts = ceil(inner, chunk);
+    var chunks: usize = parts;
+    if (parts > 1) {
+        chunks = least(parts, HELD / B.count(c));
+        if (chunks == 0) { chunks = 1; }
+        p.rounds = ceil(parts, chunks);
+
+        # partial sums of one element are neighbours, for the pass that adds them
+        var sums: B.View;
+        sums.strides[3] = chunks;
+        sums.strides[2] = sums.strides[3] * c.dims[3];
+        sums.strides[1] = sums.strides[2] * c.dims[2];
+        sums.strides[0] = sums.strides[1] * c.dims[1];
+        aim(s, c, ?sums);
+        s.part = 1;
+    }
+    if (units > UINT32 / chunks) { ret 0; }
+    s.chunk  = chunk::u32;
+    s.chunks = chunks::u32;
+    p.total  = ceil(units * chunks, held);
+    p.cost   = held * maps * places * least(chunk, inner);
+    ret 1;
+}
+
+# rewrite a convolution of single taps in place as the product it is, one for every group and batch
+#
+# a product reads its operands more directly, but each covers the pixels of one image, so small images stay a sweep
+# ---
+# c:   validated convolution command
+# p:   receives the product
+# ret: whether it was rewritten
+pub fun product(c: *B.Command, p: *B.Command) u1 {
+    val k: *B.Convolution = c.shape;
+    if (sel c.op.conv_filter)                                                                     { ret 0; }
+    if (k.taps_y != 1 || k.taps_x != 1 || k.stride_y != 1 || k.stride_x != 1)                     { ret 0; }
+    if (k.top != 0 || k.left != 0 || k.rows != k.height || k.cols != k.width)                     { ret 0; }
+    if (c.a.strides[2] != c.a.strides[3] * k.width || c.y.strides[2] != c.y.strides[3] * k.width) { ret 0; }
+
+    val f:     *usize = ?c.b.strides[0];
+    var maps:  usize  = k.outputs;
+    var depth: usize  = k.inputs;
+    var free:  usize  = f[0];
+    var step:  usize  = f[1];
+    if (sel c.op.conv_image) {
+        maps  = k.inputs;
+        depth = k.outputs;
+        free  = f[1];
+        step  = f[0];
+    }
+    val pixels: usize = k.height * k.width;
+    if (maps <= L.NARROW.m::usize || pixels < PIXELS) { ret 0; }
+
+    @p          = @c;
+    p.op        = B.Operation.product{};
+    p.shape     = nil;
+    p.dims      = [B.RANK]usize{k.groups, k.batch, maps, pixels};
+    p.inner     = depth;
+    p.a         = B.View{buffer: c.b.buffer, offset: c.b.offset, strides: [B.RANK]usize{f[0] * k.outputs, 0, free, 0}, step: step};
+    p.b         = B.View{buffer: c.a.buffer, offset: c.a.offset, strides: [B.RANK]usize{c.a.strides[1] * depth, c.a.strides[0], 0, c.a.strides[3]}, step: c.a.strides[1]};
+    p.y.strides = [B.RANK]usize{c.y.strides[1] * maps, c.y.strides[0], c.y.strides[1], c.y.strides[3]};
+    ret 1;
+}
+
+# weights that tell the elements of an operand apart
+#[testing]
+fun weigh(i: usize, period: usize) i64 {
+    ret ((i * i + 3 * i) % period)::i64 - 5;
+}
+
+# element of a dense operand of a command
+#[testing]
+fun element(dims: [B.RANK]usize, i: usize, j: usize, y: usize, x: usize) usize {
+    ret ((i * dims[1] + j) * dims[2] + y) * dims[3] + x;
+}
+
+#[testing]
+fun dense(dims: [B.RANK]usize) B.View {
+    ret B.View{strides: [B.RANK]usize{dims[1] * dims[2] * dims[3], dims[2] * dims[3], dims[3], 1}};
+}
+
+# taps that phase q of an axis meets, as the kernels find them
+#[testing]
+rec Met {
+    start: i64;
+    first: usize;
+    count: usize;
+}
+
+#[testing]
+fun meet(a: *L.Axis, q: usize) Met {
+    var v: usize = 0;
+    for (v < a.every::usize && v < a.taps::usize) {
+        val rest: i64 = q::i64 - (v * a.pitch::usize)::i64;
+        if (rest % a.phases::i64 == 0) {
+            ret Met{start: a.lead::i64 + rest / a.phases::i64, first: v, count: ceil(a.taps::usize - v, a.every::usize)};
+        }
+        v = v + 1;
+    }
+    ret Met{};
+}
+
+# add to out what every place of one phase and map of a sweep sums, and count each write
+#[testing]
+fun sweep(s: *L.Sweep, g: usize, qy: usize, qx: usize, m: usize, out: *i64, writes: *usize) {
+    val my: Met   = meet(?s.y, qy);
+    val mx: Met   = meet(?s.x, qx);
+    var j:  usize = 0;
+    for (j < s.planes::usize * s.y.places::usize * s.x.places::usize) {
+        val px:    usize = j % s.x.places::usize;
+        val py:    usize = j / s.x.places::usize % s.y.places::usize;
+        val plane: usize = j / s.x.places::usize / s.y.places::usize;
+        val row:   usize = qy + py * s.y.phases::usize - s.y.skip::usize;
+        val col:   usize = qx + px * s.x.phases::usize - s.x.skip::usize;
+        if (row < s.y.reach::usize && col < s.x.reach::usize) {
+            val to: usize = g * s.target.group::usize + m * s.target.free::usize + plane * s.target.deep::usize + row * s.y.target::usize + col * s.x.target::usize;
+            writes[to] = writes[to] + 1;
+            var k: usize = 0;
+            for (k < s.depth::usize * my.count * mx.count) {
+                val u: usize = k % mx.count;
+                val v: usize = k / mx.count % my.count;
+                val d: usize = k / mx.count / my.count;
+                val y: i64   = my.start + (py * s.y.step::usize)::i64 + v::i64 * s.y.hop::i64;
+                val x: i64   = mx.start + (px * s.x.step::usize)::i64 + u::i64 * s.x.hop::i64;
+                if (y >= 0 && y < s.y.extent::i64 && x >= 0 && x < s.x.extent::i64) {
+                    val from: usize = g * s.source.group::usize + plane * s.source.free::usize + d * s.source.deep::usize + y::usize * s.y.source::usize + x::usize * s.x.source::usize;
+                    val by:   usize = g * s.filter.group::usize + m * s.filter.free::usize + d * s.filter.deep::usize +
+                        (my.first + v * s.y.every::usize) * s.y.filter::usize + (mx.first + u * s.x.every::usize) * s.x.filter::usize;
+                    out[to] = out[to] + weigh(from, 13) * weigh(by, 11);
+                }
+                k = k + 1;
+            }
+        }
+        j = j + 1;
+    }
+}
+
+# add to out what the definition of a convolution gives a command
+#[testing]
+fun define(op: B.Operation, k: *B.Convolution, out: *i64) {
+    val is: [B.RANK]usize = B.image_dims(k);
+    val fs: [B.RANK]usize = B.filter_dims(k);
+    val os: [B.RANK]usize = B.output_dims(k);
+    var i:  usize         = 0;
+    for (i < os[0] * os[1] * os[2] * os[3] * k.inputs * k.taps_y * k.taps_x) {
+        var n: usize = i;
+        val u: usize = n % k.taps_x;
+        n = n / k.taps_x;
+        val v: usize = n % k.taps_y;
+        n = n / k.taps_y;
+        val d: usize = n % k.inputs;
+        n = n / k.inputs;
+        val c: usize = n % k.cols;
+        n = n / k.cols;
+        val r: usize = n % k.rows;
+        n = n / k.rows;
+        val m: usize = n % (k.groups * k.outputs);
+        val b: usize = n / (k.groups * k.outputs);
+
+        val y: usize = r * k.stride_y + v * k.pitch_y - k.top;
+        val x: usize = c * k.stride_x + u * k.pitch_x - k.left;
+        if (y < k.height && x < k.width) {
+            val image:  usize = element(is, b, m / k.outputs * k.inputs + d, y, x);
+            val filter: usize = element(fs, m, d, v, u);
+            val output: usize = element(os, b, m, r, c);
+            if (sel op.conv_output) { out[output] = out[output] + weigh(image, 13) * weigh(filter, 11); }
+            or (sel op.conv_image)  { out[image] = out[image] + weigh(output, 13) * weigh(filter, 11); }
+            or                      { out[filter] = out[filter] + weigh(image, 13) * weigh(output, 11); }
+        }
+        i = i + 1;
+    }
+}
+
+#[testing]
+fun described(op: B.Operation, k: *B.Convolution) B.Command {
+    var c: B.Command = B.Command{op: op, shape: k, alpha: 1.0, a: dense(B.image_dims(k)), b: dense(B.filter_dims(k)), y: dense(B.output_dims(k)), dims: B.output_dims(k)};
+    if (sel op.conv_image) {
+        c.y    = c.a;
+        c.a    = dense(B.output_dims(k));
+        c.dims = B.image_dims(k);
+    }
+    or (sel op.conv_filter) {
+        c.y    = c.b;
+        c.b    = dense(B.output_dims(k));
+        c.dims = B.filter_dims(k);
+    }
+    ret c;
+}
+
+#[testing]
+val ROOM: usize = 4096;
+
+# whether the sweep of a command writes every element once, and to what the definition gives
+#[testing]
+fun agrees(op: B.Operation, k: *B.Convolution) u1 {
+    var c:      B.Command = described(op, k);
+    var s:      L.Sweep   = lower(?c);
+    var swept:  [ROOM]i64;
+    var given:  [ROOM]i64;
+    var writes: [ROOM]usize;
+    if (B.count(?c) > ROOM) { ret 0; }
+
+    val parts: usize = s.groups::usize * s.y.phases::usize * s.x.phases::usize * s.maps::usize;
+    var i:     usize = 0;
+    for (i < parts) {
+        val rest: usize = i / s.maps::usize;
+        val part: usize = rest / s.x.phases::usize;
+        sweep(?s, part / s.y.phases::usize, part % s.y.phases::usize, rest % s.x.phases::usize, i % s.maps::usize, ?swept[0], ?writes[0]);
+        i = i + 1;
+    }
+    define(op, k, ?given[0]);
+
+    i = 0;
+    for (i < B.count(?c)) {
+        if (writes[i] != 1 || swept[i] != given[i]) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+val SHAPES: [_]B.Convolution = [_]B.Convolution{
+    B.Convolution{batch: 2, groups: 1, inputs: 3, outputs: 4, height: 6, width: 5, taps_y: 3, taps_x: 3, rows: 6, cols: 5,
+        stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 1, left: 1},
+    B.Convolution{batch: 2, groups: 3, inputs: 2, outputs: 1, height: 9, width: 11, taps_y: 2, taps_x: 3, rows: 4, cols: 3,
+        stride_y: 2, stride_x: 3, pitch_y: 3, pitch_x: 2, top: 1, left: 2},
+    B.Convolution{batch: 1, groups: 2, inputs: 1, outputs: 2, height: 17, width: 19, taps_y: 4, taps_x: 3, rows: 4, cols: 5,
+        stride_y: 4, stride_x: 6, pitch_y: 6, pitch_x: 4, top: 5, left: 13},
+    B.Convolution{batch: 1, groups: 1, inputs: 2, outputs: 2, height: 1, width: 24, taps_y: 1, taps_x: 1, rows: 1, cols: 5,
+        stride_y: 1, stride_x: 5, pitch_y: 1, pitch_x: 1, left: 2},
+    B.Convolution{batch: 1, groups: 1, inputs: 2, outputs: 2, height: 3, width: 4, taps_y: 5, taps_x: 2, rows: 9, cols: 12,
+        stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 6, left: 7}
+};
+
+test lower__sweeps_what_a_convolution_defines {
+    var i: usize = 0;
+    for (i < $length_of(SHAPES)) {
+        var k: B.Convolution = SHAPES[i];
+        if (!agrees(B.Operation.conv_output{}, ?k)) { ret 1; }
+        if (!agrees(B.Operation.conv_image{}, ?k))  { ret 2; }
+        if (!agrees(B.Operation.conv_filter{}, ?k)) { ret 3; }
+        i = i + 1;
+    }
+}
+
+# whether the rounds of a plan cover a contraction once, within the bounds on chunks and partial sums
+#[testing]
+fun covers(op: B.Operation, k: *B.Convolution, inner: usize, kernel: u32) u1 {
+    var c: B.Command = described(op, k);
+    var p: Plan;
+    if (!plan(?c, ?p) || p.kernel != kernel) { ret 0; }
+
+    val round: usize = p.sweep.chunk::usize * p.sweep.chunks::usize;
+    if (p.sweep.chunk::usize > MOST || p.rounds * round < inner)             { ret 0; }
+    if (inner > p.sweep.chunk::usize && (p.rounds * round - inner >= round)) { ret 0; }
+    if (p.sweep.chunks > 1 && B.count(?c) * p.sweep.chunks::usize > HELD)    { ret 0; }
+    ret (p.sweep.part == 1) == (p.rounds * p.sweep.chunks::usize > 1);
+}
+
+test plan__divides_long_contractions {
+    var k: B.Convolution = B.Convolution{batch: 16, groups: 1, inputs: 512, outputs: 512, height: 7, width: 7, taps_y: 3, taps_x: 3,
+        rows: 7, cols: 7, stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 1, left: 1};
+    if (!covers(B.Operation.conv_output{}, ?k, 512 * 9, LARGE))      { ret 1; }
+    if (!covers(B.Operation.conv_image{}, ?k, 512 * 9, LARGE))       { ret 2; }
+    if (!covers(B.Operation.conv_filter{}, ?k, 16 * 49, LARGE_DEEP)) { ret 3; }
+
+    # so many partial sums of these filters would not fit at once
+    k.height = 1024;
+    k.width  = 1024;
+    k.rows   = 1024;
+    k.cols   = 1024;
+    if (!covers(B.Operation.conv_filter{}, ?k, 16 * 1024 * 1024, LARGE_DEEP)) { ret 4; }
+
+    # depthwise filters share nothing
+    k.groups  = 512;
+    k.inputs  = 1;
+    k.outputs = 1;
+    if (!covers(B.Operation.conv_output{}, ?k, 9, SINGLY))                { ret 5; }
+    if (!covers(B.Operation.conv_filter{}, ?k, 16 * 1024 * 1024, SINGLY)) { ret 6; }
+}
+
+test plan__refuses_positions_beyond_a_word {
+    var k: B.Convolution = B.Convolution{batch: 1, groups: 1, inputs: 1, outputs: 1, height: 8, width: 8, taps_y: 2, taps_x: 1,
+        rows: 2, cols: 8, stride_y: 1, stride_x: 1, pitch_y: INT32, pitch_x: 1};
+    var c: B.Command = described(B.Operation.conv_output{}, ?k);
+    var p: Plan;
+    if (plan(?c, ?p)) { ret 1; }
+    k.pitch_y = INT32 - 1;
+    if (!plan(?c, ?p)) { ret 2; }
+}
+
+test product__takes_dense_images_of_enough_pixels {
+    var k: B.Convolution = B.Convolution{batch: 3, groups: 2, inputs: 40, outputs: 50, height: 32, width: 16, taps_y: 1, taps_x: 1,
+        rows: 32, cols: 16, stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1};
+    var p: B.Command;
+    var c: B.Command = described(B.Operation.conv_output{}, ?k);
+    if (!product(?c, ?p) || p.inner != 40 || p.dims[2] != 50 || p.dims[3] != 512) { ret 1; }
+    c = described(B.Operation.conv_image{}, ?k);
+    if (!product(?c, ?p) || p.inner != 50 || p.dims[2] != 40) { ret 2; }
+    c = described(B.Operation.conv_filter{}, ?k);
+    if (product(?c, ?p)) { ret 3; }
+
+    # rows apart in storage are no single axis
+    c              = described(B.Operation.conv_output{}, ?k);
+    c.a.strides[2] = 20;
+    if (product(?c, ?p)) { ret 4; }
+    k.top = 1;
+    c     = described(B.Operation.conv_output{}, ?k);
+    if (product(?c, ?p)) { ret 5; }
+}
