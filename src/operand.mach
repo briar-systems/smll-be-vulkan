@@ -3,8 +3,9 @@
 # kernels that share workgroup memory live in modules of their own, because a driver may set aside the workgroup memory
 # of a whole module for each kernel in it, and what one does not use then limits how many of its workgroups run at once
 #
-# the modules of products and convolutions let a multiplication and an addition round once. every function in them says so,
-# because the compiler expands no function into one that permits more, and the kernels are slower with calls left in them
+# the modules of products and convolutions let a multiplication and an addition round once. every function in them says
+# so, and element here, because the compiler expands no function into one that permits more, and the kernels are slower
+# with calls left in them
 
 use shader.atomic;
 use shader.sync;
@@ -183,6 +184,22 @@ pub fun real(operand: u32, i: u32) f32 {
     ret (narrow(operand, i) << HALF_BITS):~f32;
 }
 
+# element i of an input. inputs that share a storage code are read as it says. L.MIXED instead tests on every load the code
+# and whether the output shares the buffer, which a driver compiles into slower code for the rest of the kernel too
+#[relax("float-contract")]
+pub fun element($code: u32, operand: u32, i: u32) f32 {
+    $if (code == L.MIXED) { ret real(operand, i); }
+    $or (code == L.SINGLE) {
+        if (operand == L.A) { ret left.values[i]:~f32; }
+        ret right.values[i]:~f32;
+    }
+    $or {
+        val high: u32 = (word(operand, i >> 1) << ((~i & 1) * HALF_BITS)) & ~HALF_MASK;
+        $if (code == L.BFLOAT) { ret high:~f32; }
+        $or                    { ret raise(four(high))[0]; }
+    }
+}
+
 # replace one 16-bit element without disturbing the other half of its word, which another invocation may own
 fun put(i: u32, h: u32) {
     val shift: u32 = (i & 1) * HALF_BITS;
@@ -206,6 +223,24 @@ pub fun store_real(i: u32, value: f32) {
     or (code == L.SINGLE) { output.values[i] = out:~u32; }
     or (code == L.HALF)   { put(i, half(out)); }
     or                    { put(i, bfloat(out)); }
+}
+
+fun blend(i: u32, value: f32) f32 {
+    if (s.beta == 0) { ret s.alpha:~f32 * value; }
+    ret s.alpha:~f32 * value + s.beta:~f32 * real(L.Y, i);
+}
+
+# store two neighbouring elements, the first at an even position in 16-bit storage, whose word this invocation owns
+pub fun store_pair(i: u32, first: f32, second: f32) {
+    val x:    f32 = blend(i, first);
+    val y:    f32 = blend(i + 1, second);
+    val code: u32 = storage(L.Y);
+    if (code == L.SINGLE) {
+        output.values[i]     = x:~u32;
+        output.values[i + 1] = y:~u32;
+    }
+    or (code == L.HALF) { output.values[i >> 1] = half(x) | (half(y) << HALF_BITS); }
+    or                  { output.values[i >> 1] = bfloat(x) | (bfloat(y) << HALF_BITS); }
 }
 
 fun store_whole(i: u32, value: i32) {

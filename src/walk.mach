@@ -1,14 +1,7 @@
 # how the kernels of a convolution walk the sweep they are given, see Sweep in the layout
 
 use L: smll_be_vk.layout;
-use smll_be_vk.operand.HALF_BITS;
-use smll_be_vk.operand.HALF_MASK;
-use smll_be_vk.operand.four;
-use smll_be_vk.operand.left;
-use smll_be_vk.operand.raise;
-use smll_be_vk.operand.real;
-use smll_be_vk.operand.right;
-use smll_be_vk.operand.word;
+use smll_be_vk.operand.element;
 
 #[gpu.uniform(1, 0)]
 pub var plan: L.Sweep;
@@ -136,22 +129,6 @@ pub fun spot(p: L.Sweep, b: Part, j: u32) Spot {
     val col:   u32 = b.q_x + rest % p.x.places * p.x.phases - p.x.skip;
     ret Spot{base: p.target.offset + b.group * p.target.group + b.slot * p.part + plane * p.target.deep + row * p.y.target + col * p.x.target,
         live: (plane < p.planes && row < p.y.reach && col < p.x.reach)::u32};
-}
-
-# element i of an input. inputs that share a storage code are read as it says. L.MIXED instead tests on every load the code
-# and whether the output shares the buffer, which a driver compiles into slower code for the rest of the kernel too
-#[relax("float-contract")]
-fun element($code: u32, operand: u32, i: u32) f32 {
-    $if (code == L.MIXED) { ret real(operand, i); }
-    $or (code == L.SINGLE) {
-        if (operand == L.A) { ret left.values[i]:~f32; }
-        ret right.values[i]:~f32;
-    }
-    $or {
-        val high: u32 = (word(operand, i >> 1) << ((~i & 1) * HALF_BITS)) & ~HALF_MASK;
-        $if (code == L.BFLOAT) { ret high:~f32; }
-        $or                    { ret raise(four(high))[0]; }
-    }
 }
 
 #[relax("float-contract")]

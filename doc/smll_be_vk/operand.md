@@ -7,8 +7,9 @@ operands of a device command as every kernel sees them: their bindings, storage 
 kernels that share workgroup memory live in modules of their own, because a driver may set aside the workgroup memory
 of a whole module for each kernel in it, and what one does not use then limits how many of its workgroups run at once
 
-the modules of products and convolutions let a multiplication and an addition round once. every function in them says so,
-because the compiler expands no function into one that permits more, and the kernels are slower with calls left in them
+the modules of products and convolutions let a multiplication and an addition round once. every function in them says
+so, and element here, because the compiler expands no function into one that permits more, and the kernels are slower
+with calls left in them
 
 Source: [`src/operand.mach`](../../src/operand.mach)
 
@@ -27,8 +28,11 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | [`four`](#four) | |
 | [`raise`](#raise) | exact widening of the binary16 values in the upper halves of four words, without a branch |
 | [`real`](#real) | |
+| [`element`](#element) | element i of an input |
 | [`load`](#load) | element i of an operand in the arithmetic T, whose operands are all int32 when T is i32 |
-| [`store_real`](#store_real), [`store`](#store), [`place`](#place-1) | |
+| [`store_real`](#store_real) | |
+| [`store_pair`](#store_pair) | store two neighbouring elements, the first at an even position in 16-bit storage, whose word this invocation owns |
+| [`store`](#store), [`place`](#place-1) | |
 
 ---
 
@@ -117,6 +121,16 @@ exact widening of the binary16 values in the upper halves of four words, without
 pub fun real(operand: u32, i: u32) f32
 ```
 
+### element
+
+```mach
+#[relax("float-contract")]
+pub fun element($code: u32, operand: u32, i: u32) f32
+```
+
+element i of an input. inputs that share a storage code are read as it says. L.MIXED instead tests on every load the code
+and whether the output shares the buffer, which a driver compiles into slower code for the rest of the kernel too
+
 ### load
 
 ```mach
@@ -130,6 +144,14 @@ element i of an operand in the arithmetic T, whose operands are all int32 when T
 ```mach
 pub fun store_real(i: u32, value: f32)
 ```
+
+### store_pair
+
+```mach
+pub fun store_pair(i: u32, first: f32, second: f32)
+```
+
+store two neighbouring elements, the first at an even position in 16-bit storage, whose word this invocation owns
 
 ### store
 
