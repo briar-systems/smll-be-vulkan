@@ -1,6 +1,7 @@
 # independent Vulkan compute devices. serialize calls to each device and keep its loader alive
 
 use B: smll.backend;
+use P: smll.backend.packing;
 use T: smll.tensor;
 use L: smll_be_vk.layout;
 use R: smll_be_vk.region;
@@ -36,6 +37,9 @@ val USAGE:       u32   = vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_TR
 
 # reductions and products at least this long reduce across a workgroup
 val GROUP_INNER: usize = 64;
+# invocations that share each output of a packed product without tiles, where its row has a block for each. fewer leave
+# the device idle through long rows and more spend their time waiting on each other
+val SHARING: u32 = 4;
 # products with fewer outputs than this and long contractions reduce across workgroups
 val FEW_OUTPUTS: usize = 1024;
 # inner elements one workgroup folds before the work splits into chunks
@@ -1045,8 +1049,7 @@ fun dispatch(context: ptr, c: *B.Command) u1 {
         ret spread(d, ?s, a, b, y, count);
     }
 
-    # packed activations are contiguous along the contraction. an invocation sums a whole row outside a tile, as reading
-    # it in order beats sharing it across a workgroup
+    # packed activations are contiguous along the contraction
     val packed: u1 = B.packed(c.op);
     if (packed) { s.astep = 1; }
 
@@ -1063,6 +1066,14 @@ fun dispatch(context: ptr, c: *B.Command) u1 {
         s.mode  = L.GROUPED;
         s.chunk = s.inner;
         ret spread(d, ?s, a, b, y, count);
+    }
+    if (packed && !tiles) {
+        s.mode  = L.SPLIT;
+        s.chunk = SHARING;
+        for (s.chunk::usize > ceil(inner, P.GROUP::usize)) {
+            s.chunk = s.chunk / 2;
+        }
+        ret spread(d, ?s, a, b, y, ceil(count * s.chunk::usize, L.GROUP::usize));
     }
     if (tiles) {
         s.mode = L.TILED;

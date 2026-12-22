@@ -291,44 +291,56 @@ fun weight(start: u32, k: u32) f32 {
     ret right.values[block]:~f32 * (code:~i32 - P.Q8_ZERO)::f32;
 }
 
-# products of four activations from inner element k with the codes a word holds in the low bits of its bytes, unscaled
-fun decoded(a: u32, k: u32, bits: u32, mask: u32, zero: i32) f32 {
+# products of four activations from inner element k with the codes a word holds in the low bits of its bytes, unscaled.
+# plain ones are binary32 words inside the row, read without a branch so their loads overlap
+fun decoded($plain: u1, a: u32, k: u32, bits: u32, mask: u32, zero: i32) f32 {
     var out: f32 = 0.0;
     var i:   u32 = 0;
     for (i < P.PER_WORD) {
-        if (k + i < s.inner) { out = out + real(L.A, a + k + i) * (((bits >> (i * P.BYTE)) & mask):~i32 - zero)::f32; }
+        val code: f32 = (((bits >> (i * P.BYTE)) & mask):~i32 - zero)::f32;
+        $if (plain) { out = out + left.values[a + k + i]:~f32 * code; }
+        $or {
+            if (k + i < s.inner) { out = out + real(L.A, a + k + i) * code; }
+        }
         i = i + 1;
     }
     ret out;
 }
 
-# activations at p.a through the packed row at p.b, scaling a block at a time
-fun unpack(p: Place) f32 {
+# activations from inner element k through the packed block at word at
+fun block($plain: u1, a: u32, k: u32, at: u32) f32 {
+    var part: f32 = 0.0;
+    var w:    u32 = 0;
+    if (s.op == L.Q4) {
+        for (w < P.HALF / P.PER_WORD) {
+            val bits: u32 = right.values[at + 1 + w];
+            val low:  f32 = decoded(plain, a, k + w * P.PER_WORD, bits, P.LOW, P.Q4_ZERO);
+            part = part + low + decoded(plain, a, k + P.HALF + w * P.PER_WORD, bits >> P.NIBBLE, P.LOW, P.Q4_ZERO);
+            w    = w + 1;
+        }
+    }
+    or {
+        for (w < P.GROUP / P.PER_WORD) {
+            part = part + decoded(plain, a, k + w * P.PER_WORD, right.values[at + 1 + w], P.FULL, P.Q8_ZERO);
+            w    = w + 1;
+        }
+    }
+    ret right.values[at]:~f32 * part;
+}
+
+# activations at p.a through the packed row at p.b, summing the blocks from first with the given stride
+fun unpack(p: Place, first: u32, stride: u32) f32 {
+    val single: u1  = storage(L.A) == L.SINGLE;
+    var words:  u32 = P.Q8_WORDS;
+    if (s.op == L.Q4) { words = P.Q4_WORDS; }
+
     var out: f32 = 0.0;
-    var g:   u32 = 0;
+    var g:   u32 = first;
     for (g * P.GROUP < s.inner) {
-        val k:    u32 = g * P.GROUP;
-        var part: f32 = 0.0;
-        var w:    u32 = 0;
-        if (s.op == L.Q4) {
-            val block: u32 = p.b + g * P.Q4_WORDS;
-            for (w < P.HALF / P.PER_WORD) {
-                val bits: u32 = right.values[block + 1 + w];
-                val low:  f32 = decoded(p.a, k + w * P.PER_WORD, bits, P.LOW, P.Q4_ZERO);
-                part = part + low + decoded(p.a, k + P.HALF + w * P.PER_WORD, bits >> P.NIBBLE, P.LOW, P.Q4_ZERO);
-                w    = w + 1;
-            }
-            out = out + right.values[block]:~f32 * part;
-        }
-        or {
-            val block: u32 = p.b + g * P.Q8_WORDS;
-            for (w < P.GROUP / P.PER_WORD) {
-                part = part + decoded(p.a, k + w * P.PER_WORD, right.values[block + 1 + w], P.FULL, P.Q8_ZERO);
-                w    = w + 1;
-            }
-            out = out + right.values[block]:~f32 * part;
-        }
-        g = g + 1;
+        val k: u32 = g * P.GROUP;
+        if (single && k + P.GROUP <= s.inner) { out = out + block(1, p.a, k, p.b + g * words); }
+        or                                    { out = out + block(0, p.a, k, p.b + g * words); }
+        g = g + stride;
     }
     ret out;
 }
@@ -478,7 +490,6 @@ fun element[T]() {
     if (s.op == L.GATHER) {
         store[T](p.y, load[T](L.A, p.a + right.values[p.b] * s.astep));
     }
-    or (packed()) { store_real(p.y, unpack(p)); }
     or (s.op == L.PRODUCT || s.op == L.SUM || s.op == L.MAXIMUM) {
         store[T](p.y, fold[T](empty[T](), p, 0, s.inner, 1));
     }
@@ -656,6 +667,28 @@ fun grouped[T]() {
     if (lane == 0) { store[T](p.y + chunk * s.ystep, tile_a[0]:~T); }
 }
 
+# outputs of a packed product, each summed by chunk invocations over blocks of their own and settled after one barrier
+fun divided() {
+    val each:  u32 = L.GROUP / s.chunk;
+    val base:  u32 = (group[1] * groups[0] + group[0]) * each;
+    val count: u32 = s.d0 * s.d1 * s.d2 * s.d3;
+    val index: u32 = base + lane / s.chunk;
+    var part:  f32 = 0.0;
+    if (index < count) { part = unpack(place(index), lane % s.chunk, s.chunk); }
+    tile_a[lane] = part:~u32;
+    barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+
+    if (lane >= each || base + lane >= count) { ret; }
+    var sum: f32 = 0.0;
+    var i:   u32 = 0;
+    for (i < s.chunk) {
+        sum = sum + tile_a[lane * s.chunk + i]:~f32;
+        i   = i + 1;
+    }
+    val p: Place = place(base + lane);
+    store_real(p.y, sum);
+}
+
 # synchronize after the read as the next reduction reuses the same shared storage
 fun row_fold(x: f32, maximum: u1) f32 {
     tile_a[lane] = x:~u32;
@@ -740,6 +773,10 @@ fun run[T]() {
 fun main() {
     if (s.mode == L.ROW) {
         row();
+        ret;
+    }
+    if (s.mode == L.SPLIT) {
+        divided();
         ret;
     }
     if (s.number == L.INTEGER) { run[i32](); }
