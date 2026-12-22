@@ -1,9 +1,9 @@
-# cooperative matrices of a device, which products of half operands run on where it has a size the shaders are built for
+# cooperative matrices of a device, which products of 16-bit operands run on where it has a size the shaders are built for
 #
-# the matrix sizes a device multiplies differ between vendors, and a shader states its size in its types. so each size in
-# use is one module in matrix/ and one row of SIZES. a device lists its sizes with the fastest first, and gets the first
-# one that has a module. everything about a size is in its row, and the shader body, the pass after it and the choice of a
-# product read it from there
+# the matrix sizes a device multiplies differ between vendors and between formats, and a shader states both in its types.
+# so each size in use in a format is one module in matrix/ and one row of SIZES. a device lists its sizes with the fastest
+# first, and gets the first one that has a module in each format. everything about a size is in its row, and the shader
+# body, the pass after it and the choice of a product read it from there
 
 use B: smll.backend;
 use T: smll.tensor;
@@ -14,37 +14,68 @@ use vk.lib.vk;
 
 val API_VERSION: u32 = (1u32 << 22) | (3u32 << 12);
 
-#[embed("{artifact.matrix_16x16x16.out}")]
-val CODE_16X16X16: [_]u8;
+#[embed("{artifact.matrix_half_16x16x16.out}")]
+val HALF_16X16X16:   [_]u8;
+#[embed("{artifact.matrix_bfloat_16x16x16.out}")]
+val BFLOAT_16X16X16: [_]u8;
+
+# formats of the matrices a product multiplies, whose sums are in single in each
+pub val FORMATS:    u32          = 2;
+pub val HALF:       u32          = 0;
+pub val BFLOAT:     u32          = 1;
+val     COMPONENTS: [FORMATS]i32 = [FORMATS]i32{vk.COMPONENT_TYPE_FLOAT16_KHR, vk.COMPONENT_TYPE_BFLOAT16_KHR};
 
 # one size of matrices, as a product of rows by contracted elements with contracted elements by columns
 # ---
-# high:  rows of the first matrix and of the sums
-# deep:  columns of the first matrix and rows of the second
-# wide:  columns of the second matrix and of the sums
-# code:  words of its module
-# bytes: bytes of its module
+# format: elements of the first and second matrix
+# high:   rows of the first matrix and of the sums
+# deep:   columns of the first matrix and rows of the second
+# wide:   columns of the second matrix and of the sums
+# code:   words of its module
+# bytes:  bytes of its module
 pub rec Size {
-    high:  u32;
-    deep:  u32;
-    wide:  u32;
-    code:  ptr;
-    bytes: usize;
+    format: u32;
+    high:   u32;
+    deep:   u32;
+    wide:   u32;
+    code:   ptr;
+    bytes:  usize;
 }
 
-val SIZES: [1]Size = [1]Size{Size{high: 16, deep: 16, wide: 16, code: ?CODE_16X16X16, bytes: $length_of(CODE_16X16X16)}};
+val SIZES: [_]Size = [_]Size{
+    Size{format: HALF, high: 16, deep: 16, wide: 16, code: ?HALF_16X16X16, bytes: $length_of(HALF_16X16X16)},
+    Size{format: BFLOAT, high: 16, deep: 16, wide: 16, code: ?BFLOAT_16X16X16, bytes: $length_of(BFLOAT_16X16X16)}
+};
 
 # what a device offers
 # ---
-# size:  matrices it multiplies fastest among those with a module, nil when it has none
+# sizes: matrices it multiplies fastest in each format among those with a module, nil where it has none
 # lanes: invocations of a subgroup, which share each matrix
 pub rec Offer {
-    size:  *Size;
+    sizes: [FORMATS]*Size;
     lanes: u32;
+}
+
+# whether a device multiplies matrices in any format
+pub fun offered(o: *Offer) u1 {
+    ret o.sizes[HALF] != nil || o.sizes[BFLOAT] != nil;
+}
+
+# extensions the matrices of a device need
+# ---
+# names: receives up to FORMATS names
+# ret:   how many
+pub fun extensions(o: *Offer, names: **u8) u32 {
+    if (!offered(o)) { ret 0; }
+    names[0] = vk.KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+    if (o.sizes[BFLOAT] == nil) { ret 1; }
+    names[1] = vk.KHR_SHADER_BFLOAT16_EXTENSION_NAME;
+    ret 2;
 }
 
 # features of a device, chained in a query of what it has or in a request for what the matrices need
 pub rec Features {
+    bfloat: vk.PhysicalDeviceShaderBfloat16FeaturesKHR;
     matrix: vk.PhysicalDeviceCooperativeMatrixFeaturesKHR;
     newest: vk.PhysicalDeviceVulkan13Features;
     newer:  vk.PhysicalDeviceVulkan12Features;
@@ -52,51 +83,62 @@ pub rec Features {
 }
 
 # link the records and return the first
-fun chain(f: *Features) ptr {
+# ---
+# bfloat: whether the device has the extension of that record
+fun chain(f: *Features, bfloat: u1) ptr {
+    f.bfloat.sType = vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR;
     f.matrix.sType = vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
     f.newest.sType = vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     f.newer.sType  = vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     f.older.sType  = vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+    if (bfloat) { f.matrix.pNext = ?f.bfloat; }
     f.newest.pNext = ?f.matrix;
     f.newer.pNext  = ?f.newest;
     f.older.pNext  = ?f.newer;
     ret ?f.older;
 }
 
-fun complete(f: *Features) u1 {
-    ret f.matrix.cooperativeMatrix != 0 && f.newest.subgroupSizeControl != 0 && f.newest.computeFullSubgroups != 0 &&
-        f.newest.maintenance4 != 0 && f.newer.shaderFloat16 != 0 && f.newer.vulkanMemoryModel != 0 && f.newer.vulkanMemoryModelDeviceScope != 0 && f.older.storageBuffer16BitAccess != 0;
+# whether a device has what the shaders of a format need
+fun complete(f: *Features, format: u32) u1 {
+    if (f.matrix.cooperativeMatrix == 0 || f.newest.subgroupSizeControl == 0 || f.newest.computeFullSubgroups == 0 || f.newest.maintenance4 == 0 ||
+        f.newer.vulkanMemoryModel == 0 || f.newer.vulkanMemoryModelDeviceScope == 0 || f.older.storageBuffer16BitAccess == 0) { ret 0; }
+    if (format == BFLOAT) { ret f.bfloat.shaderBFloat16Type != 0 && f.bfloat.shaderBFloat16CooperativeMatrix != 0; }
+    ret f.newer.shaderFloat16 != 0;
 }
 
-# ask for the features the matrices need, in a chain for the creation of a device
-pub fun request(f: *Features) ptr {
+# ask for the features the matrices of a device need, in a chain for its creation
+pub fun request(o: *Offer, f: *Features) ptr {
     @f                            = Features{};
     f.matrix.cooperativeMatrix    = 1;
     f.newest.subgroupSizeControl  = 1;
     f.newest.computeFullSubgroups = 1;
     f.newest.maintenance4         = 1;
-    f.newer.shaderFloat16         = 1;
     f.newer.vulkanMemoryModel     = 1;
     # with the memory model on, the atomics of every other shader need its widest scope
     f.newer.vulkanMemoryModelDeviceScope = 1;
     f.older.storageBuffer16BitAccess     = 1;
-    ret chain(f);
+
+    val bfloat: u1 = o.sizes[BFLOAT] != nil;
+    f.newer.shaderFloat16                    = (o.sizes[HALF] != nil)::u32;
+    f.bfloat.shaderBFloat16Type              = bfloat::u32;
+    f.bfloat.shaderBFloat16CooperativeMatrix = bfloat::u32;
+    ret chain(f, bfloat);
 }
 
-# whether a combination multiplies matrices of a size in half with exact enough sums, which are those in single
+# whether a combination multiplies matrices of a size in its format with exact enough sums, which are those in single
 fun matches(p: *vk.CooperativeMatrixPropertiesKHR, size: *Size) u1 {
     ret p.MSize == size.high && p.KSize == size.deep && p.NSize == size.wide && p.scope == vk.SCOPE_SUBGROUP_KHR &&
-        p.AType == vk.COMPONENT_TYPE_FLOAT16_KHR && p.BType == vk.COMPONENT_TYPE_FLOAT16_KHR &&
+        p.AType == COMPONENTS[size.format] && p.BType == COMPONENTS[size.format] &&
         p.CType == vk.COMPONENT_TYPE_FLOAT32_KHR && p.ResultType == vk.COMPONENT_TYPE_FLOAT32_KHR && p.saturatingAccumulation == 0;
 }
 
-# the size of the first combination that has a module, or nil
-fun choose(listed: *vk.CooperativeMatrixPropertiesKHR, count: usize) *Size {
+# the size of the first combination that has a module in a format, or nil
+fun choose(listed: *vk.CooperativeMatrixPropertiesKHR, count: usize, format: u32) *Size {
     var i: usize = 0;
     for (i < count) {
         var j: usize = 0;
         for (j < $length_of(SIZES)) {
-            if (matches(?listed[i], ?SIZES[j])) { ret ?SIZES[j]; }
+            if (SIZES[j].format == format && matches(?listed[i], ?SIZES[j])) { ret ?SIZES[j]; }
             j = j + 1;
         }
         i = i + 1;
@@ -104,14 +146,10 @@ fun choose(listed: *vk.CooperativeMatrixPropertiesKHR, count: usize) *Size {
     ret nil;
 }
 
-fun extended(api: *vk.InstanceDispatch, physical: vk.PhysicalDevice, scratch: *T.Tape) u1 {
-    var count: u32 = 0;
-    if (api.vkEnumerateDeviceExtensionProperties(physical, nil, ?count, nil) != vk.SUCCESS || count == 0) { ret 0; }
-    val listed: *vk.ExtensionProperties = T.reserve[vk.ExtensionProperties](scratch, count::usize);
-    if (listed == nil || api.vkEnumerateDeviceExtensionProperties(physical, nil, ?count, listed) != vk.SUCCESS) { ret 0; }
+fun extended(listed: *vk.ExtensionProperties, count: u32, name: *u8) u1 {
     var i: u32 = 0;
     for (i < count) {
-        if (str_equals(?listed[i].extensionName[0], vk.KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) { ret 1; }
+        if (str_equals(?listed[i].extensionName[0], name)) { ret 1; }
         i = i + 1;
     }
     ret 0;
@@ -125,12 +163,16 @@ pub fun offer(api: *vk.InstanceDispatch, physical: vk.PhysicalDevice, version: u
     val none: Offer = Offer{};
     if (version < API_VERSION || api.vkEnumerateDeviceExtensionProperties == nil || api.vkGetPhysicalDeviceFeatures2 == nil ||
         api.vkGetPhysicalDeviceProperties2 == nil || api.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR == nil) { ret none; }
-    if (!extended(api, physical, scratch)) { ret none; }
+    var count: u32 = 0;
+    if (api.vkEnumerateDeviceExtensionProperties(physical, nil, ?count, nil) != vk.SUCCESS || count == 0) { ret none; }
+    val names: *vk.ExtensionProperties = T.reserve[vk.ExtensionProperties](scratch, count::usize);
+    if (names == nil || api.vkEnumerateDeviceExtensionProperties(physical, nil, ?count, names) != vk.SUCCESS) { ret none; }
+    if (!extended(names, count, vk.KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))                                    { ret none; }
+    val bfloat: u1 = extended(names, count, vk.KHR_SHADER_BFLOAT16_EXTENSION_NAME);
 
     var has:   Features;
-    var asked: vk.PhysicalDeviceFeatures2 = vk.PhysicalDeviceFeatures2{sType: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, pNext: chain(?has)};
+    var asked: vk.PhysicalDeviceFeatures2 = vk.PhysicalDeviceFeatures2{sType: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, pNext: chain(?has, bfloat)};
     api.vkGetPhysicalDeviceFeatures2(physical, ?asked);
-    if (!complete(?has)) { ret none; }
 
     var matrix: vk.PhysicalDeviceCooperativeMatrixPropertiesKHR = vk.PhysicalDeviceCooperativeMatrixPropertiesKHR{
         sType: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR
@@ -145,7 +187,7 @@ pub fun offer(api: *vk.InstanceDispatch, physical: vk.PhysicalDevice, version: u
     api.vkGetPhysicalDeviceProperties2(physical, ?properties);
     if ((matrix.cooperativeMatrixSupportedStages & control.requiredSubgroupSizeStages & vk.SHADER_STAGE_COMPUTE_BIT) == 0) { ret none; }
 
-    var count: u32 = 0;
+    count = 0;
     if (api.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(physical, ?count, nil) != vk.SUCCESS || count == 0) { ret none; }
     val listed: *vk.CooperativeMatrixPropertiesKHR = T.reserve[vk.CooperativeMatrixPropertiesKHR](scratch, count::usize);
     if (listed == nil) { ret none; }
@@ -155,22 +197,29 @@ pub fun offer(api: *vk.InstanceDispatch, physical: vk.PhysicalDevice, version: u
         i         = i + 1;
     }
     if (api.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(physical, ?count, listed) != vk.SUCCESS) { ret none; }
-    ret Offer{size: choose(listed, count::usize), lanes: subgroup.subgroupSize};
+
+    var out:    Offer = Offer{lanes: subgroup.subgroupSize};
+    var format: u32   = 0;
+    for (format < FORMATS) {
+        if (complete(?has, format)) { out.sizes[format] = choose(listed, count::usize, format); }
+        format = format + 1;
+    }
+    ret out;
 }
 
 # how the matrices are read, by whether the elements of each operand lie side by side along the contraction or the outputs
 pub val WAYS: u32 = 4;
 pub val NONE: u32 = WAYS;
 
-# multiplications and outputs of one matrix product worth the second pass. the tiled kernel took as little time or less
-# below either on an RTX 2080 SUPER
-val WORTH:  usize = 131072;
+# multiplications and outputs of one matrix product worth the second pass. from here an RTX 2080 SUPER took less time than
+# the tiled kernel in either format, except up to a tenth more over many rows where the other axes are one matrix long
+val WORTH:  usize = 65536;
 val SPREAD: usize = 1024;
 
 # sums scratch holds at most, a larger product running as ranges of its rows
 pub val SUMS: usize = 8388608;
 
-# bytes a device may want rows and columns of matrices aligned to, and as many elements of half
+# bytes a device may want rows and columns of matrices aligned to, and as many elements
 pub val ALIGNMENT: usize = 16;
 val     LOT:       usize = ALIGNMENT / 2;
 
@@ -198,12 +247,19 @@ fun readable(v: *B.View, near: usize, far: usize, n: usize, side: u32, along: *u
     ret stride != 0 && (v.offset | v.strides[0] | v.strides[1] | stride) % LOT == 0;
 }
 
+# matrices of a device in the format both operands of a product share, or nil
+pub fun shared(o: *Offer, c: *B.Command) *Size {
+    if (sel c.a.buffer.dtype.half && sel c.b.buffer.dtype.half)     { ret o.sizes[HALF]; }
+    if (sel c.a.buffer.dtype.bfloat && sel c.b.buffer.dtype.bfloat) { ret o.sizes[BFLOAT]; }
+    ret nil;
+}
+
 # the way cooperative matrices read a tiled product, or NONE where another kernel takes it
 # ---
 # c:    product without a bias, its operands shared across the outputs of a tile
-# size: matrices of the device, or nil
+# size: matrices of the device in the format of its operands, or nil
 pub fun way(c: *B.Command, size: *Size) u32 {
-    if (size == nil || !sel c.a.buffer.dtype.half || !sel c.b.buffer.dtype.half || sel c.y.buffer.dtype.int32) { ret NONE; }
+    if (size == nil || sel c.y.buffer.dtype.int32) { ret NONE; }
 
     # other kernels read words an output shares with an operand atomically
     if (c.a.buffer == c.y.buffer || c.b.buffer == c.y.buffer)                                       { ret NONE; }
@@ -221,28 +277,72 @@ pub fun way(c: *B.Command, size: *Size) u32 {
     ret a_along::u32 * 2 + b_along::u32;
 }
 
-fun listing(high: u32, deep: u32, wide: u32, sums: i32) vk.CooperativeMatrixPropertiesKHR {
-    ret vk.CooperativeMatrixPropertiesKHR{MSize: high, KSize: deep, NSize: wide, AType: vk.COMPONENT_TYPE_FLOAT16_KHR,
-        BType: vk.COMPONENT_TYPE_FLOAT16_KHR, CType: sums, ResultType: sums, scope: vk.SCOPE_SUBGROUP_KHR};
+fun listing(kind: i32, high: u32, deep: u32, wide: u32, sums: i32) vk.CooperativeMatrixPropertiesKHR {
+    ret vk.CooperativeMatrixPropertiesKHR{MSize: high, KSize: deep, NSize: wide, AType: kind, BType: kind, CType: sums, ResultType: sums,
+        scope: vk.SCOPE_SUBGROUP_KHR};
 }
 
 test choose__takes_the_first_size_with_a_module {
-    val half:   i32                                  = vk.COMPONENT_TYPE_FLOAT16_KHR;
-    val single: i32                                  = vk.COMPONENT_TYPE_FLOAT32_KHR;
-    var listed: [4]vk.CooperativeMatrixPropertiesKHR = [4]vk.CooperativeMatrixPropertiesKHR{
-        listing(16, 16, 16, half), listing(16, 8, 8, single), listing(8, 16, 64, single), listing(16, 16, 16, single)
-    };
-    if (choose(?listed[0], 3) != nil)       { ret 1; }
-    if (choose(?listed[0], 4) != ?SIZES[0]) { ret 2; }
+    val half:   i32 = vk.COMPONENT_TYPE_FLOAT16_KHR;
+    val single: i32 = vk.COMPONENT_TYPE_FLOAT32_KHR;
+    var format: u32 = 0;
+    for (format < FORMATS) {
+        val kind:   i32                                  = COMPONENTS[format];
+        val other:  i32                                  = COMPONENTS[FORMATS - 1 - format];
+        var listed: [5]vk.CooperativeMatrixPropertiesKHR = [5]vk.CooperativeMatrixPropertiesKHR{
+            listing(kind, 16, 16, 16, half), listing(kind, 16, 8, 8, single), listing(kind, 8, 16, 64, single), listing(other, 16, 16, 16, single),
+            listing(kind, 16, 16, 16, single)
+        };
+        if (choose(?listed[0], 4, format) != nil) { ret 1; }
+        val size: *Size = choose(?listed[0], 5, format);
+        if (size == nil || size.format != format || size.high != 16) { ret 2; }
 
-    listed[3].saturatingAccumulation = 1;
-    if (choose(?listed[0], 4) != nil) { ret 3; }
-    listed[3]       = listing(16, 16, 16, single);
-    listed[3].scope = vk.SCOPE_WORKGROUP_KHR;
-    if (choose(?listed[0], 4) != nil) { ret 4; }
-    listed[3]       = listing(16, 16, 16, single);
-    listed[3].BType = vk.COMPONENT_TYPE_SINT8_KHR;
-    if (choose(?listed[0], 4) != nil) { ret 5; }
+        listed[4].saturatingAccumulation = 1;
+        if (choose(?listed[0], 5, format) != nil) { ret 3; }
+        listed[4]       = listing(kind, 16, 16, 16, single);
+        listed[4].scope = vk.SCOPE_WORKGROUP_KHR;
+        if (choose(?listed[0], 5, format) != nil) { ret 4; }
+        listed[4]       = listing(kind, 16, 16, 16, single);
+        listed[4].BType = other;
+        if (choose(?listed[0], 5, format) != nil) { ret 5; }
+        format = format + 1;
+    }
+    ret 0;
+}
+
+test request__asks_only_for_the_formats_offered {
+    var f:     Features;
+    var names: [FORMATS]*u8;
+    var o:     Offer = Offer{};
+    if (offered(?o) || extensions(?o, ?names[0]) != 0) { ret 1; }
+
+    o.sizes[HALF] = ?SIZES[0];
+    request(?o, ?f);
+    if (extensions(?o, ?names[0]) != 1 || f.matrix.pNext != nil || f.newer.shaderFloat16 != 1 || f.bfloat.shaderBFloat16Type != 0) { ret 2; }
+    if (!complete(?f, HALF) || complete(?f, BFLOAT))                                                                               { ret 3; }
+
+    o.sizes[HALF]   = nil;
+    o.sizes[BFLOAT] = ?SIZES[1];
+    request(?o, ?f);
+    if (extensions(?o, ?names[0]) != 2 || f.matrix.pNext == nil || f.newer.shaderFloat16 != 0) { ret 4; }
+    if (complete(?f, HALF) || !complete(?f, BFLOAT))                                           { ret 5; }
+    ret 0;
+}
+
+test shared__is_the_format_of_both_operands {
+    var a: B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    var b: B.Buffer  = B.Buffer{dtype: B.DType.bfloat{}};
+    var c: B.Command = dense(?a, ?b, ?a, 100, 2048, 100);
+    var o: Offer     = Offer{sizes: [FORMATS]*Size{?SIZES[0], ?SIZES[1]}};
+    if (shared(?o, ?c) != nil) { ret 1; }
+    b.dtype = B.DType.half{};
+    if (shared(?o, ?c) != ?SIZES[0]) { ret 2; }
+    a.dtype = B.DType.bfloat{};
+    b.dtype = B.DType.bfloat{};
+    if (shared(?o, ?c) != ?SIZES[1]) { ret 3; }
+    a.dtype = B.DType.single{};
+    b.dtype = B.DType.single{};
+    if (shared(?o, ?c) != nil) { ret 4; }
     ret 0;
 }
 
@@ -285,10 +385,10 @@ test way__leaves_other_products_alone {
     var c:    B.Command = dense(?a, ?b, ?y, 100, 2048, 100);
     if (way(?c, nil) != NONE) { ret 1; }
 
-    # one operand in another precision, or in the buffer of the output
-    b.dtype = B.DType.bfloat{};
+    # integers, or an operand in the buffer of the output
+    y.dtype = B.DType.int32{};
     if (way(?c, size) != NONE) { ret 2; }
-    b.dtype    = B.DType.half{};
+    y.dtype    = B.DType.half{};
     c.b.buffer = ?y;
     if (way(?c, size) != NONE) { ret 3; }
     c.b.buffer = ?b;

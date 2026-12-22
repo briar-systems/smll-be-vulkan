@@ -1,6 +1,6 @@
-# products by cooperative matrices of 16 rows, 16 contracted elements and 16 columns
+# products in half by cooperative matrices of 16 rows, 16 contracted elements and 16 columns
 #
-# another size is another module like this one, and a row of SIZES in cooperative.mach
+# another size or format is another module like this one, and a row of SIZES in cooperative.mach
 
 use smll_be_vk.matrix.block.block;
 use smll_be_vk.matrix.block.lanes;
@@ -19,6 +19,6 @@ def Sum;
 
 #[gpu.stage("compute")]
 #[gpu.workgroup(lanes, 1, 1)]
-fun product() {
+fun half() {
     block[Left, Right, Sum](HIGH, WIDE, DEEP);
 }

@@ -12,7 +12,8 @@ Version 0.2.0.
 | `pool` | `module` | [`smll_be_vk.pool`](pool.md) |
 | `softmax` | `module` | [`smll_be_vk.softmax`](softmax.md) |
 | `settle` | `module` | [`smll_be_vk.settle`](settle.md) |
-| `matrix_16x16x16` | `module` | [`smll_be_vk.matrix.16x16x16`](matrix/16x16x16.md) |
+| `matrix_half_16x16x16` | `module` | [`smll_be_vk.matrix.half_16x16x16`](matrix/half_16x16x16.md) |
+| `matrix_bfloat_16x16x16` | `module` | [`smll_be_vk.matrix.bfloat_16x16x16`](matrix/bfloat_16x16x16.md) |
 | `smll_be_vk` | `static` | [`smll_be_vk.device`](device.md) |
 
 | Directory | |
@@ -24,7 +25,7 @@ Version 0.2.0.
 | [`bias`](bias.md) | the bias of a convolution, one term for each channel it writes, which joins a sum just before a kernel stores it |
 | [`compute`](compute.md) | strided device kernels over rank-four output spaces sharing one descriptor layout |
 | [`conv`](conv.md) | convolutions tiled like products, one workgroup per block of maps and places |
-| [`cooperative`](cooperative.md) | cooperative matrices of a device, which products of half operands run on where it has a size the shaders are built for |
+| [`cooperative`](cooperative.md) | cooperative matrices of a device, which products of 16-bit operands run on where it has a size the shaders are built for |
 | [`device`](device.md) | independent Vulkan compute devices |
 | [`layout`](layout.md) | shared host and SPIR-V command encoding |
 | [`operand`](operand.md) | operands of a device command as every kernel sees them: their bindings, storage formats and positions |

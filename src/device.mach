@@ -91,12 +91,12 @@ rec Shader {
     size: usize;
 }
 
-val SHADERS: u32             = 9;
+val SHADERS: u32             = MATRIX_MODULE + C.FORMATS;
 val MODULES: [SHADERS]Shader = [SHADERS]Shader{
     Shader{code: ?COMPUTE_CODE, size: $length_of(COMPUTE_CODE)}, Shader{code: ?TILE_CODE, size: $length_of(TILE_CODE)},
     Shader{code: ?VECTOR_CODE, size: $length_of(VECTOR_CODE)}, Shader{code: ?CONV_CODE, size: $length_of(CONV_CODE)},
     Shader{code: ?THIN_CODE, size: $length_of(THIN_CODE)}, Shader{code: ?SOFTMAX_CODE, size: $length_of(SOFTMAX_CODE)},
-    Shader{code: ?POOL_CODE, size: $length_of(POOL_CODE)}, Shader{code: ?SETTLE_CODE, size: $length_of(SETTLE_CODE)}, Shader{}
+    Shader{code: ?POOL_CODE, size: $length_of(POOL_CODE)}, Shader{code: ?SETTLE_CODE, size: $length_of(SETTLE_CODE)}, Shader{}, Shader{}
 };
 val COMPUTE_MODULE: u32 = 0;
 val TILE_MODULE:    u32 = 1;
@@ -106,7 +106,7 @@ val THIN_MODULE:    u32 = 4;
 val SOFTMAX_MODULE: u32 = 5;
 val POOL_MODULE:    u32 = 6;
 val SETTLE_MODULE:  u32 = 7;
-val MATRIX_MODULE:  u32 = 8;  # of the size the device multiplies
+val MATRIX_MODULE:  u32 = 8;  # first of those the device multiplies matrices by, one for each format
 
 # products with at least this many large blocks use them, smaller ones spread small blocks over more workgroups
 val LARGE_BLOCKS: usize = 64;
@@ -146,11 +146,11 @@ val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
     Entry{shader: SOFTMAX_MODULE, blocking: ?L.GRADIENT_LONE, typed: 1},
     Entry{shader: SOFTMAX_MODULE, blocking: ?L.GRADIENT_MEASURE, typed: 1},
     Entry{shader: SOFTMAX_MODULE, blocking: ?L.GRADIENT_SETTLE, typed: 1, joins: 1},
-    Entry{shader: MATRIX_MODULE, name: "product", blocking: ?L.MATRIX_OUTER_OUTER},
-    Entry{shader: MATRIX_MODULE, name: "product", blocking: ?L.MATRIX_OUTER_INNER},
-    Entry{shader: MATRIX_MODULE, name: "product", blocking: ?L.MATRIX_INNER_OUTER},
-    Entry{shader: MATRIX_MODULE, name: "product", blocking: ?L.MATRIX_INNER_INNER},
-    Entry{shader: SETTLE_MODULE, name: "settle", joins: 1},
+    Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_OUTER_OUTER, typed: 1},
+    Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_OUTER_INNER, typed: 1},
+    Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_INNER_OUTER, typed: 1},
+    Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_INNER_INNER, typed: 1},
+    Entry{shader: SETTLE_MODULE, typed: 1, joins: 1},
     Entry{shader: POOL_MODULE, blocking: ?L.WINDOW_JOINED, typed: 1, joins: 1},
     Entry{shader: CONV_MODULE, blocking: ?L.LARGE, typed: 1},
     Entry{shader: CONV_MODULE, blocking: ?L.BROAD, typed: 1},
@@ -381,11 +381,11 @@ fun open_device(d: *Device, loader: vk.GetInstanceProcAddr, index: usize) u1 {
     };
     d.matrices = C.offer(?d.api, d.physical, properties.apiVersion, ?scratch);
     var features: C.Features;
-    var name:     *u8 = vk.KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
-    if (d.matrices.size != nil) {
-        device.pNext                   = C.request(?features);
-        device.enabledExtensionCount   = 1;
-        device.ppEnabledExtensionNames = ?name;
+    var names:    [C.FORMATS]*u8;
+    if (C.offered(?d.matrices)) {
+        device.pNext                   = C.request(?d.matrices, ?features);
+        device.enabledExtensionCount   = C.extensions(?d.matrices, ?names[0]);
+        device.ppEnabledExtensionNames = ?names[0];
     }
     if (d.api.vkCreateDevice(d.physical, ?device, nil, ?d.device) != vk.SUCCESS)         { ret 0; }
     if (vk.load_device_into(?d.commands, gdpa, d.device) <= 0 || !complete(?d.commands)) { ret 0; }
@@ -422,9 +422,13 @@ fun setup(d: *Device) u1 {
     i = 0;
     for (i < SHADERS) {
         var from: Shader = MODULES[i];
-        if (i == MATRIX_MODULE) {
-            if (d.matrices.size == nil) { brk; }
-            from = Shader{code: d.matrices.size.code, size: d.matrices.size.bytes};
+        if (i >= MATRIX_MODULE) {
+            val size: *C.Size = d.matrices.sizes[i - MATRIX_MODULE];
+            if (size == nil) {
+                i = i + 1;
+                cnt;
+            }
+            from = Shader{code: size.code, size: size.bytes};
         }
         var shader: vk.ShaderModuleCreateInfo = vk.ShaderModuleCreateInfo{
             sType: vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize: from.size, pCode: from.code
@@ -464,10 +468,12 @@ fun pipeline(d: *Device, number: u32) vk.Pipeline {
     var name: *u8    = e.name;
     if (e.typed)            { name = STORED[part % STORAGES]; }
     if (e.typed && e.joins) { name = JOINED[part % STORAGES]; }
+    var shader: u32 = e.shader;
+    if (e.shader == MATRIX_MODULE && part % STORAGES == L.BFLOAT) { shader = MATRIX_MODULE + C.BFLOAT; }
     var info: vk.ComputePipelineCreateInfo = vk.ComputePipelineCreateInfo{
         sType: vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, layout: d.layout,
         stage: vk.PipelineShaderStageCreateInfo{sType: vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            stage: vk.SHADER_STAGE_COMPUTE_BIT::i32, module: d.modules[e.shader], pName: name}
+            stage: vk.SHADER_STAGE_COMPUTE_BIT::i32, module: d.modules[shader], pName: name}
     };
 
     # blocking fields are consecutive u32 constants
@@ -713,7 +719,7 @@ fun claim(d: *Device, w: *Allocation, b: *Block, r: *vk.MemoryRequirements) u1 {
     # a mapped region starts where a mapping of its own would, so the host reads it aligned as one
     var alignment: usize = r.alignment;
     if (b.mapped != nil && d.limits.minMemoryMapAlignment > alignment) { alignment = d.limits.minMemoryMapAlignment; }
-    if (d.matrices.size != nil && alignment < C.ALIGNMENT)             { alignment = C.ALIGNMENT; }
+    if (C.offered(?d.matrices) && alignment < C.ALIGNMENT)             { alignment = C.ALIGNMENT; }
 
     val at: opt[usize] = R.take(?b.space, r.size, alignment);
     if (sel at.none) { ret 0; }
@@ -1528,11 +1534,10 @@ fun tiled(d: *Device, c: *B.Command) u1 {
 }
 
 # run a product on cooperative matrices, which leave its sums in scratch, and settle its outputs from them
-fun matrices(d: *Device, c: *B.Command, s: *L.Shape, way: u32, a: *Allocation, b: *Allocation, y: *Allocation) u1 {
-    val size:    *C.Size = d.matrices.size;
-    val batches: usize   = c.dims[0] * c.dims[1];
-    val cols:    usize   = C.padded(c.dims[3], size.wide);
-    val rows:    usize   = C.padded(c.dims[2], size.high);
+fun matrices(d: *Device, c: *B.Command, s: *L.Shape, size: *C.Size, way: u32, a: *Allocation, b: *Allocation, y: *Allocation) u1 {
+    val batches: usize = c.dims[0] * c.dims[1];
+    val cols:    usize = C.padded(c.dims[3], size.wide);
+    val rows:    usize = C.padded(c.dims[2], size.high);
     if (batches * rows * cols > C.SUMS) {
         val block: usize = (L.BLOCK * size.high)::usize;
         val most:  usize = C.SUMS / (batches * cols) / block * block;
@@ -1638,8 +1643,9 @@ fun dispatch(context: ptr, command: *B.Command) u1 {
     if (packed && !tiles) { ret share(d, PACKED, c, ?s, a, b, y); }
     if (tiles) {
         if (s.op == L.PRODUCT && c.bias.buffer == nil) {
-            val way: u32 = C.way(c, d.matrices.size);
-            if (way != C.NONE) { ret matrices(d, c, ?s, way, a, b, y); }
+            val size: *C.Size = C.shared(?d.matrices, c);
+            val way:  u32     = C.way(c, size);
+            if (way != C.NONE) { ret matrices(d, c, ?s, size, way, a, b, y); }
         }
 
         val batches: usize = c.dims[0] * c.dims[1];

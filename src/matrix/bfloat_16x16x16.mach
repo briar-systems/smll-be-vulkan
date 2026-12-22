@@ -1,0 +1,24 @@
+# products in bfloat by cooperative matrices of 16 rows, 16 contracted elements and 16 columns
+#
+# another size or format is another module like this one, and a row of SIZES in cooperative.mach
+
+use smll_be_vk.matrix.block.block;
+use smll_be_vk.matrix.block.lanes;
+
+val HIGH:     u32 = 16;
+val DEEP:     u32 = 16;
+val WIDE:     u32 = 16;
+val SUBGROUP: u32 = 3;
+
+#[handle("spirv", "cooperative_matrix", bf16, SUBGROUP, HIGH, DEEP, 0)]
+def Left;
+#[handle("spirv", "cooperative_matrix", bf16, SUBGROUP, DEEP, WIDE, 1)]
+def Right;
+#[handle("spirv", "cooperative_matrix", f32, SUBGROUP, HIGH, WIDE, 2)]
+def Sum;
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(lanes, 1, 1)]
+fun bfloat() {
+    block[Left, Right, Sum](HIGH, WIDE, DEEP);
+}

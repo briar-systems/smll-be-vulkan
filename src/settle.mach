@@ -33,19 +33,17 @@ fun whole(n: u32, side: u32) u32 {
 }
 
 # the output in column c of a row, with what the contraction has beyond whole matrices
-fun total(a: u32, b: u32, row: u32, c: u32) f32 {
+fun total($code: u32, a: u32, b: u32, row: u32, c: u32) f32 {
     var x: f32 = sums.values[row + padded(c, s.d3, s.bias)];
     var k: u32 = s.chunk;
     for (k < s.inner) {
-        x = x + element(L.HALF, L.A, a + k * s.astep) * element(L.HALF, L.B, b + c * s.b3 + k * s.bstep);
+        x = x + element(code, L.A, a + k * s.astep) * element(code, L.B, b + c * s.b3 + k * s.bstep);
         k = k + 1;
     }
     ret x;
 }
 
-#[gpu.stage("compute")]
-#[gpu.workgroup(L.GROUP, 1, 1)]
-fun settle() {
+fun settle($code: u32) {
     var each: u32 = 1;
     if (s.mode == L.PAIR) { each = 2; }
     val i: u32 = ((group[0] + group[1] * groups[0]) * L.GROUP + lane) * each;
@@ -61,6 +59,18 @@ fun settle() {
     val y:  u32 = s.y + i0 * s.y0 + i1 * s.y1 + r * s.y2 + c * s.y3;
 
     val row: u32 = (z * whole(s.d2, s.ystep) + padded(r, s.d2, s.ystep)) * whole(s.d3, s.bias);
-    if (s.mode == L.PAIR) { store_pair(y, total(a, b, row, c), total(a, b, row, c + 1)); }
-    or                    { store_real(y, total(a, b, row, c)); }
+    if (s.mode == L.PAIR) { store_pair(y, total(code, a, b, row, c), total(code, a, b, row, c + 1)); }
+    or                    { store_real(y, total(code, a, b, row, c)); }
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun joined_half() {
+    settle(L.HALF);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun joined_bfloat() {
+    settle(L.BFLOAT);
 }
