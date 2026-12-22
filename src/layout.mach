@@ -343,7 +343,7 @@ pub rec Sweep {
     woven:  u32;
 }
 
-# push constants for a fused Adam/AdamW update or overflow check
+# uniform block of a fused Adam/AdamW update or overflow check
 # ---
 # d0:           outermost extent
 # d1:           second extent

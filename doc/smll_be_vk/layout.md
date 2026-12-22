@@ -13,7 +13,7 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | [`Axis`](#axis) | `rec` | one spatial axis of a sweep, along which taps meet a source at regular distances |
 | [`Walk`](#walk) | `rec` | strides of one operand of a sweep besides those along its axes, in elements |
 | [`Sweep`](#sweep) | `rec` | a convolution or pooling command as filters swept over a source, whichever of its operands it writes |
-| [`Adam`](#adam) | `rec` | push constants for a fused Adam/AdamW update or overflow check |
+| [`Adam`](#adam) | `rec` | uniform block of a fused Adam/AdamW update or overflow check |
 
 ---
 
@@ -400,7 +400,7 @@ pub rec Adam {
 }
 ```
 
-push constants for a fused Adam/AdamW update or overflow check
+uniform block of a fused Adam/AdamW update or overflow check
 
 | Field | Type | |
 | :--- | :--- | :--- |
