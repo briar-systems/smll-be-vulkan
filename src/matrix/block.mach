@@ -1,0 +1,144 @@
+# products of half operands by cooperative matrices of any size, one workgroup per block of outputs
+#
+# the subgroup that is the workgroup multiplies matrices of high rows, wide columns and deep contracted elements. a block
+# is BLOCK of them each way, and its sums go to scratch in single, where settle.mach finds them. scratch pads both axes of
+# outputs to whole blocks. where the outputs end within a matrix, it covers the last ones that fill it instead, so every
+# element read lies in an operand, and what matrices past the end sum is the same again and nobody reads it
+
+use L: smll_be_vk.layout;
+
+val ROWS:    u32 = 0;
+val COLUMNS: u32 = 1;
+
+rec Halves {
+    data: []f16;
+}
+
+rec Sums {
+    data: []f32;
+}
+
+#[gpu.storage(0, 0, "readonly")]
+var left:  Halves;
+#[gpu.storage(0, 1, "readonly")]
+var right: Halves;
+#[gpu.storage(0, 2)]
+var sums:  Sums;
+#[gpu.push]
+var s:     L.Shape;
+#[gpu.builtin("workgroup_id")]
+var group: u32x3;
+
+# whether elements of an operand lie side by side along the contraction, and not along the outputs
+#[gpu.spec(0)]
+var a_along: u32 = 1;
+#[gpu.spec(1)]
+var b_along: u32 = 1;
+# invocations of a subgroup
+#[gpu.spec(2)]
+pub var lanes: u32 = 32;
+
+#[intrinsic("spirv", "core", "OpCooperativeMatrixLoadKHR")]
+fun load[M](from: *f16, layout: u32, stride: u32) M;
+
+#[intrinsic("spirv", "core", "OpCooperativeMatrixMulAddKHR")]
+fun multiply_add[Left, Right, Sum](a: Left, b: Right, sum: Sum) Sum;
+
+#[intrinsic("spirv", "core", "OpCooperativeMatrixStoreKHR")]
+fun store[Sum](to: *f32, sum: Sum, layout: u32, stride: u32);
+
+fun least(a: u32, b: u32) u32 {
+    if (a < b) { ret a; }
+    ret b;
+}
+
+# matrix of the first operand at a row and a contracted element
+fun left_at[Left](first: u32, row: u32, k: u32) Left {
+    if (a_along != 0) { ret load[Left](?left.data[first + row * s.a2 + k], ROWS, s.a2); }
+    ret load[Left](?left.data[first + row + k * s.astep], COLUMNS, s.astep);
+}
+
+# matrix of the second operand at a column and a contracted element
+fun right_at[Right](first: u32, col: u32, k: u32) Right {
+    if (b_along != 0) { ret load[Right](?right.data[first + col * s.b3 + k], COLUMNS, s.b3); }
+    ret load[Right](?right.data[first + col + k * s.bstep], ROWS, s.bstep);
+}
+
+pub fun block[Left, Right, Sum](high: u32, wide: u32, deep: u32) {
+    val i0: u32 = group[2] / s.d1;
+    val i1: u32 = group[2] % s.d1;
+    val a:  u32 = s.a + i0 * s.a0 + i1 * s.a1;
+    val b:  u32 = s.b + i0 * s.b0 + i1 * s.b1;
+
+    val row: u32 = group[1] * L.BLOCK * high;
+    val col: u32 = group[0] * L.BLOCK * wide;
+    val r0:  u32 = least(row, s.d2 - high);
+    val r1:  u32 = least(row + high, s.d2 - high);
+    val r2:  u32 = least(row + 2 * high, s.d2 - high);
+    val r3:  u32 = least(row + 3 * high, s.d2 - high);
+    val c0:  u32 = least(col, s.d3 - wide);
+    val c1:  u32 = least(col + wide, s.d3 - wide);
+    val c2:  u32 = least(col + 2 * wide, s.d3 - wide);
+    val c3:  u32 = least(col + 3 * wide, s.d3 - wide);
+
+    # a matrix is a local of its own, as no array holds one
+    var y00: Sum;
+    var y01: Sum;
+    var y02: Sum;
+    var y03: Sum;
+    var y10: Sum;
+    var y11: Sum;
+    var y12: Sum;
+    var y13: Sum;
+    var y20: Sum;
+    var y21: Sum;
+    var y22: Sum;
+    var y23: Sum;
+    var y30: Sum;
+    var y31: Sum;
+    var y32: Sum;
+    var y33: Sum;
+
+    var k: u32 = 0;
+    for (k < s.chunk) {
+        val a0: Left  = left_at[Left](a, r0, k);
+        val a1: Left  = left_at[Left](a, r1, k);
+        val a2: Left  = left_at[Left](a, r2, k);
+        val a3: Left  = left_at[Left](a, r3, k);
+        val b0: Right = right_at[Right](b, c0, k);
+        val b1: Right = right_at[Right](b, c1, k);
+        val b2: Right = right_at[Right](b, c2, k);
+        val b3: Right = right_at[Right](b, c3, k);
+        y00 = multiply_add[Left, Right, Sum](a0, b0, y00);
+        y01 = multiply_add[Left, Right, Sum](a0, b1, y01);
+        y02 = multiply_add[Left, Right, Sum](a0, b2, y02);
+        y03 = multiply_add[Left, Right, Sum](a0, b3, y03);
+        y10 = multiply_add[Left, Right, Sum](a1, b0, y10);
+        y11 = multiply_add[Left, Right, Sum](a1, b1, y11);
+        y12 = multiply_add[Left, Right, Sum](a1, b2, y12);
+        y13 = multiply_add[Left, Right, Sum](a1, b3, y13);
+        y20 = multiply_add[Left, Right, Sum](a2, b0, y20);
+        y21 = multiply_add[Left, Right, Sum](a2, b1, y21);
+        y22 = multiply_add[Left, Right, Sum](a2, b2, y22);
+        y23 = multiply_add[Left, Right, Sum](a2, b3, y23);
+        y30 = multiply_add[Left, Right, Sum](a3, b0, y30);
+        y31 = multiply_add[Left, Right, Sum](a3, b1, y31);
+        y32 = multiply_add[Left, Right, Sum](a3, b2, y32);
+        y33 = multiply_add[Left, Right, Sum](a3, b3, y33);
+        k   = k + deep;
+    }
+
+    val y: u32 = group[2] * s.y1 + row * s.y2 + col;
+    keep[Sum](y, wide, y00, y01, y02, y03);
+    keep[Sum](y + high * s.y2, wide, y10, y11, y12, y13);
+    keep[Sum](y + 2 * high * s.y2, wide, y20, y21, y22, y23);
+    keep[Sum](y + 3 * high * s.y2, wide, y30, y31, y32, y33);
+}
+
+# leave a row of matrices from position i of scratch
+fun keep[Sum](i: u32, wide: u32, y0: Sum, y1: Sum, y2: Sum, y3: Sum) {
+    store[Sum](?sums.data[i], y0, ROWS, s.y2);
+    store[Sum](?sums.data[i + wide], y1, ROWS, s.y2);
+    store[Sum](?sums.data[i + 2 * wide], y2, ROWS, s.y2);
+    store[Sum](?sums.data[i + 3 * wide], y3, ROWS, s.y2);
+}
