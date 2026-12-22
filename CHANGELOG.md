@@ -8,3 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed` and `Security`, and marks a breaking change inside the entry.
 
 ## [Unreleased]
+
+## [0.1.0] - 2026-12-21
+
+The first release, for [SMLL 0.1.0](https://github.com/briar-systems/smll/releases/tag/v0.1.0). It needs Mach 8.20.2 or newer in the 8 series, as SMLL does.
+
+### Added
+
+- A Vulkan 1.1 device for SMLL that needs no optional device feature and runs every command SMLL records, for training and inference.
+- Tensors in binary32, binary16, bfloat16 and 32-bit integers.
+- Products with INT8 and INT4 weights, for inference.
+- Uploads, commands and downloads recorded into a ring of frames, so a training step queues without waiting for the device until something is read back.
