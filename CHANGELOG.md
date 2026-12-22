@@ -12,7 +12,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 ### Added
 
 - Dense products of two `half` operands run on the matrix units of a device that has Vulkan 1.3 and `VK_KHR_cooperative_matrix`, and add in `single` ([#8](https://github.com/briar-systems/smll-be-vulkan/issues/8)). Products too small to gain from it, and every product on another device, run as before. On an RTX 2080 SUPER, a 2048 by 2048 product takes 0.94 ms instead of 3.7. SmolLM2-1.7B with its weights and activations in `half` reads a prompt of 512 tokens in 139 ms instead of 462. Weights in `half` under activations in `single` gain nothing.
-- Dense products of two `bfloat` operands run on the matrix units too, where the device also has `VK_KHR_shader_bfloat16` ([#30](https://github.com/briar-systems/smll-be-vulkan/issues/30)). On an RTX 2080 SUPER, a 2048 by 2048 product takes 0.93 ms instead of 3.5. SmolLM2-1.7B with its weights and activations in `bfloat` reads a prompt of 512 tokens in 133 ms instead of 445.
+- Dense products of two `bfloat` operands run on the matrix units too, where the device also has `VK_KHR_shader_bfloat16` ([#30](https://github.com/briar-systems/smll-be-vulkan/issues/30)). On an RTX 2080 SUPER, a 2048 by 2048 product takes 0.93 ms instead of 3.5. SmolLM2-1.7B with its weights and activations in `bfloat` reads a prompt of 512 tokens in 132 ms instead of 444.
 
 ### Changed
 
