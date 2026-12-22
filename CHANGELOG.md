@@ -15,7 +15,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ### Changed
 
-- Mach 8.21.0 and mach-vk 0.12.0 are required.
+- Mach 8.22.0 and mach-vk 0.12.0 are required. Earlier compilers build a softmax over long rows wrong in the debug profile, and let a driver fuse operations that no kernel permits ([#16](https://github.com/briar-systems/smll-be-vulkan/issues/16)).
 - A convolution adds its bias in the pass that computes it instead of one more over the whole output, for the output and the image, in every real precision and with a bias in any of them ([#26](https://github.com/briar-systems/smll-be-vulkan/issues/26)). On an RTX 2080 SUPER, a folded ResNet-18 on 16 images takes 14.5 ms instead of 15.4 in `single`, 18.0 instead of 19.2 in `half` and 15.5 instead of 16.6 in `bfloat`. The first use of a kernel with a bias builds a pipeline of its own.
 - SMLL at or after [de1ea94](https://github.com/briar-systems/smll/commit/de1ea945e3cb05442321b698a9c4b97c2224c121) is required.
 
