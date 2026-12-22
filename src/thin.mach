@@ -1,11 +1,8 @@
 # convolutions with few filters for each source plane, one invocation for a map or four and a few places
 #
-# nothing is staged, as few filters would share what is read. neighbouring invocations settle neighbouring places,
-# so together they read whole cache lines, and the places of one invocation are a turn apart
+# nothing is staged, as few filters would share what is read
 
 use L: smll_be_vk.layout;
-use smll_be_vk.operand.group;
-use smll_be_vk.operand.lane;
 use smll_be_vk.operand.store_real;
 use W: smll_be_vk.walk;
 
@@ -52,13 +49,11 @@ fun weights($code: u32, p: L.Sweep, i: u32, maps: u32) f32x4 {
 #[relax("float-contract")]
 fun thin($code: u32) {
     val p:    L.Sweep = W.plan;
-    val turn: u32     = (p.planes * p.y.places * p.x.places + L.RUN - 1) / L.RUN;
-    val i:    u32     = (group[0] + p.first) * L.GROUP + lane;
-    val j:    u32     = i % turn;
-    val rest: u32     = i / turn;
-    val tall: u32     = (p.maps + block_m - 1) / block_m;
-    val m:    u32     = rest % tall * block_m;
-    val b:    W.Part  = W.part(p, rest / tall);
+    val at:   W.Spots = W.spots(p, (p.maps + block_m - 1) / block_m);
+    val b:    W.Part  = at.b;
+    val m:    u32     = at.m * block_m;
+    val j:    u32     = at.j;
+    val turn: u32     = at.turn;
     if (b.group >= p.groups) { ret; }
 
     val filter: u32 = p.filter.offset + b.group * p.filter.group + m * p.filter.free + b.y.first * p.y.filter + b.x.first * p.x.filter;

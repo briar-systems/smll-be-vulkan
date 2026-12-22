@@ -2,6 +2,8 @@
 
 use L: smll_be_vk.layout;
 use smll_be_vk.operand.element;
+use smll_be_vk.operand.group;
+use smll_be_vk.operand.lane;
 
 #[gpu.uniform(1, 0)]
 pub var plan: L.Sweep;
@@ -65,6 +67,38 @@ pub fun part(p: L.Sweep, i: u32) Part {
     val whole: u32 = p.depth * b.y.count * b.x.count;
     if (b.last > whole) { b.last = whole; }
     ret b;
+}
+
+# where an invocation that settles a few places is in its sweep
+# ---
+# b:    part it belongs to
+# m:    which of the invocations that share the maps of its places
+# j:    first of its places, the others a turn apart
+# turn: places between two of its own
+pub rec Spots {
+    b:    Part;
+    m:    u32;
+    j:    u32;
+    turn: u32;
+}
+
+# neighbouring invocations take neighbouring places, or groups where the sweep is woven, so that together they read
+# whole cache lines
+# ---
+# tall: invocations that share the maps of a place
+#[relax("float-contract")]
+pub fun spots(p: L.Sweep, tall: u32) Spots {
+    val turn: u32 = (p.planes * p.y.places * p.x.places + L.RUN - 1) / L.RUN;
+    val i:    u32 = (group[0] + p.first) * L.GROUP + lane;
+    if (p.woven != 0) {
+        val at:   u32 = i / p.groups;
+        val each: u32 = p.y.phases * p.x.phases * p.chunks;
+        val rest: u32 = at / turn;
+        if (rest >= each * tall) { ret Spots{b: Part{group: p.groups}}; }
+        ret Spots{b: part(p, (i - at * p.groups) * each + rest / tall), m: rest % tall, j: at % turn, turn: turn};
+    }
+    val rest: u32 = i / turn;
+    ret Spots{b: part(p, rest / tall), m: rest % tall, j: i % turn, turn: turn};
 }
 
 # a contracted element as its channel and tap
