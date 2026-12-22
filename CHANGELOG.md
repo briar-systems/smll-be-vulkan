@@ -9,6 +9,8 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
 ### Added
 
 - Dense products of two `half` operands run on the matrix units of a device that has Vulkan 1.3 and `VK_KHR_cooperative_matrix`, and add in `single` ([#8](https://github.com/briar-systems/smll-be-vulkan/issues/8)). Products too small to gain from it, and every product on another device, run as before. On an RTX 2080 SUPER, a 2048 by 2048 product takes 0.94 ms instead of 3.7. SmolLM2-1.7B with its weights and activations in `half` reads a prompt of 512 tokens in 139 ms instead of 462. Weights in `half` under activations in `single` gain nothing.
@@ -18,7 +20,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 - Mach 8.23.0 and mach-vk 0.13.0 are required, for shaders with matrices in `bfloat` ([#30](https://github.com/briar-systems/smll-be-vulkan/issues/30)). Compilers before 8.22.0 build a softmax over long rows wrong in the debug profile, and let a driver fuse operations that no kernel permits ([#16](https://github.com/briar-systems/smll-be-vulkan/issues/16)).
 - A convolution adds its bias in the pass that computes it instead of one more over the whole output, for the output and the image, in every real precision and with a bias in any of them ([#26](https://github.com/briar-systems/smll-be-vulkan/issues/26)). On an RTX 2080 SUPER, a folded ResNet-18 on 16 images takes 14.5 ms instead of 15.4 in `single`, 18.0 instead of 19.2 in `half` and 15.5 instead of 16.6 in `bfloat`. The first use of a kernel with a bias builds a pipeline of its own.
-- SMLL at or after [de1ea94](https://github.com/briar-systems/smll/commit/de1ea945e3cb05442321b698a9c4b97c2224c121) is required.
+- SMLL 0.3.0 and mach-std 10.23.0 are required.
 
 ### Fixed
 
