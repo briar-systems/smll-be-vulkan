@@ -3,6 +3,8 @@
 # both operands are staged a slab at a time through workgroup memory, in the blocking its pipeline is specialized to
 
 use P: smll.backend.packing;
+use smll_be_vk.bias.biased;
+use smll_be_vk.bias.term;
 use L: smll_be_vk.layout;
 use smll_be_vk.operand.barrier;
 use smll_be_vk.operand.group;
@@ -137,6 +139,26 @@ fun stage(from: *Slabs) {
     }
 }
 
+# add the bias to the outputs an invocation accumulated, one term for each row of every d0
+#[relax("float-contract")]
+fun lift[T](acc: *[L.THREAD_M * L.THREAD_N]T, first: u32) {
+    $if ($type_of((@acc)[0]) == f32) {
+        var i: u32 = 0;
+        for (i < thread_m) {
+            val row: u32 = first + i * (block_m / thread_m);
+            if (row < s.d2) {
+                val x: f32 = term(group[2] / s.d1 * s.d2 + row);
+                var j: u32 = 0;
+                for (j < thread_n) {
+                    (@acc)[i * thread_n + j] = (@acc)[i * thread_n + j] + x;
+                    j                        = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+    }
+}
+
 # one output block of one batch. both operands are staged a slab at a time through workgroup memory, the next
 # slab loading into registers while the current one is multiplied, and each invocation accumulates a block of
 # outputs spread across the tile so neighbours read and write neighbours
@@ -189,6 +211,8 @@ fun blocked[T]() {
         barrier();
         k = k + block_k;
     }
+
+    if (biased()) { lift[T](?acc, r0 + ty); }
 
     val y: u32 = s.y + i0 * s.y0 + i1 * s.y1;
     var i: u32 = 0;

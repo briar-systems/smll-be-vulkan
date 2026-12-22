@@ -357,6 +357,9 @@ pub fun product(c: *B.Command, p: *B.Command) u1 {
     p.a         = B.View{buffer: c.b.buffer, offset: c.b.offset, strides: [B.RANK]usize{f[0] * k.outputs, 0, free, 0}, step: step};
     p.b         = B.View{buffer: c.a.buffer, offset: c.a.offset, strides: [B.RANK]usize{c.a.strides[1] * depth, c.a.strides[0], 0, c.a.strides[3]}, step: c.a.strides[1]};
     p.y.strides = [B.RANK]usize{c.y.strides[1] * maps, c.y.strides[0], c.y.strides[1], c.y.strides[3]};
+
+    # a term covers every batch and pixel
+    p.bias.strides = [B.RANK]usize{c.bias.strides[1] * maps, 0, c.bias.strides[1], 0};
     ret 1;
 }
 
@@ -674,6 +677,11 @@ test product__takes_dense_images_of_enough_pixels {
     if (!product(?c, ?p) || p.inner != 40 || p.dims[2] != 50 || p.dims[3] != 512) { ret 1; }
     c = described(B.Operation.conv_image{}, ?k);
     if (!product(?c, ?p) || p.inner != 50 || p.dims[2] != 40) { ret 2; }
+
+    # one term of the bias for each map of every group, whatever the batch and pixel
+    c.bias = B.View{offset: 7, strides: [B.RANK]usize{0, 3, 0, 0}};
+    if (!product(?c, ?p) || p.bias.offset != 7 || p.bias.strides[0] != 120 || p.bias.strides[2] != 3) { ret 6; }
+    if (p.bias.strides[1] != 0 || p.bias.strides[3] != 0)                                             { ret 7; }
     c = described(B.Operation.conv_filter{}, ?k);
     if (product(?c, ?p)) { ret 3; }
 

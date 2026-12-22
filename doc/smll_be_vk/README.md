@@ -15,6 +15,7 @@ Version 0.2.0.
 
 | Module | |
 | :--- | :--- |
+| [`bias`](bias.md) | the bias of a convolution, one term for each channel it writes, which joins a sum just before a kernel stores it |
 | [`compute`](compute.md) | strided device kernels over rank-four output spaces sharing one descriptor layout |
 | [`conv`](conv.md) | convolutions tiled like products, one workgroup per block of maps and places |
 | [`device`](device.md) | independent Vulkan compute devices |
