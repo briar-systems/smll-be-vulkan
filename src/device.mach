@@ -420,8 +420,8 @@ fun words(bytes: usize) usize {
     ret (bytes + WORD - 1) / WORD;
 }
 
-# create a buffer in host memory when host is set, otherwise in the fastest memory the device can compute on.
-# a failure leaves w for free to clear
+# create a buffer in host memory when host is set, cached where the device has it because the host reads results from it,
+# otherwise in the fastest memory the device can compute on. a failure leaves w for free to clear
 fun create(d: *Device, w: *Allocation, bytes: usize, usage: u32, host: u1) u1 {
     val size: usize = words(bytes) * WORD;
     w.size = size;
@@ -437,11 +437,12 @@ fun create(d: *Device, w: *Allocation, bytes: usize, usage: u32, host: u1) u1 {
     # devices sharing host memory map their storage directly
     val bits: u32 = requirements.memoryTypeBits;
     var type: u32 = INVALID;
-    if (host)            { type = kind(d, bits, HOST_MEMORY); }
-    or (d.shared)        { type = kind(d, bits, LOCAL | HOST_MEMORY); }
-    if (type == INVALID) { type = kind(d, bits, LOCAL); }
-    if (type == INVALID) { type = kind(d, bits, HOST_MEMORY); }
-    if (type == INVALID) { ret 0; }
+    if (host)                    { type = kind(d, bits, HOST_MEMORY | vk.MEMORY_PROPERTY_HOST_CACHED_BIT); }
+    or (d.shared)                { type = kind(d, bits, LOCAL | HOST_MEMORY); }
+    if (host && type == INVALID) { type = kind(d, bits, HOST_MEMORY); }
+    if (type == INVALID)         { type = kind(d, bits, LOCAL); }
+    if (type == INVALID)         { type = kind(d, bits, HOST_MEMORY); }
+    if (type == INVALID)         { ret 0; }
 
     # the host buffer is staging, which lives as long as the device and fills a block of its own
     var grain: usize = BLOCK;
