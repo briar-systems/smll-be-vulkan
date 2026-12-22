@@ -14,6 +14,7 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | [`Part`](#part) | `rec` | the part of a sweep one workgroup or invocation settles besides its maps and places |
 | [`Tap`](#tap) | `rec` | a contracted element as its channel and tap |
 | [`Seat`](#seat) | `rec` | where a place reads its first tap, not live when no plane has it |
+| [`Row`](#row) | `rec` | where a place reads the first tap of a row of taps, not live when that row is outside the source |
 | [`Spot`](#spot) | `rec` | the target element of map 0 at a place, not live when outside the target |
 
 | Functions | |
@@ -22,7 +23,7 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | [`tap`](#tap-1) | |
 | [`after`](#after) | the element by contracted elements after t |
 | [`seat`](#seat-1) | place j of a part, counting over planes, rows and columns |
-| [`spot`](#spot-1), [`source`](#source), [`filter`](#filter) | |
+| [`row`](#row-1), [`spot`](#spot-1), [`source`](#source), [`filter`](#filter) | |
 
 ---
 
@@ -45,6 +46,12 @@ pub rec Line {
 ```
 
 one axis in one phase
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `start` | `i32` | source position of the first place and tap it meets |
+| `first` | `u32` | that tap |
+| `count` | `u32` | taps it meets |
 
 ### Part
 
@@ -94,6 +101,18 @@ pub rec Seat {
 
 where a place reads its first tap, not live when no plane has it
 
+### Row
+
+```mach
+pub rec Row {
+    base: u32;
+    x:    i32;
+    live: u32;
+}
+```
+
+where a place reads the first tap of a row of taps, not live when that row is outside the source
+
 ### Spot
 
 ```mach
@@ -140,6 +159,13 @@ pub fun seat(p: smll_be_vk.layout.Sweep, b: Part, j: u32) Seat
 ```
 
 place j of a part, counting over planes, rows and columns
+
+### row
+
+```mach
+#[relax("float-contract")]
+pub fun row(p: smll_be_vk.layout.Sweep, at: Seat, deep: u32, down: i32) Row
+```
 
 ### spot
 

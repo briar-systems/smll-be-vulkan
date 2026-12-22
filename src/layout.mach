@@ -72,6 +72,18 @@ pub val GRADIENT_LONE:    Blocking = Blocking{m: GRADIENT, n: LONE};
 pub val GRADIENT_MEASURE: Blocking = Blocking{m: GRADIENT, n: MEASURE};
 pub val GRADIENT_SETTLE:  Blocking = Blocking{m: GRADIENT, n: SETTLE};
 
+# what the kernels of windows leave
+pub val MAXIMA:   u32 = 0;  # the greatest value of each, or of a part of it in scratch
+pub val MEASURED: u32 = 1;  # that and the share of the gradient a tap receives, or the taps that tie in a part of it
+pub val JOINED:   u32 = 2;  # the same from what every part left
+pub val GIVEN:    u32 = 3;  # the gradient of the pixels
+
+# specializations of those kernels, which use no other field
+pub val WINDOW_MAXIMA:   Blocking = Blocking{m: MAXIMA};
+pub val WINDOW_MEASURED: Blocking = Blocking{m: MEASURED};
+pub val WINDOW_JOINED:   Blocking = Blocking{m: JOINED};
+pub val WINDOW_GIVEN:    Blocking = Blocking{m: GIVEN};
+
 pub val RUN: u32 = 4;  # places an invocation of the untiled sweep settles
 
 pub val FILL:    u32 = 0;   # alpha everywhere
@@ -120,6 +132,9 @@ pub val AFFINE: u32 = 35;  # scale and shift, both read from the second input
 
 pub val SOFTMAX:      u32 = 36;  # probabilities of a row of scores
 pub val SOFTMAX_GRAD: u32 = 37;  # gradient of the scores from the probabilities and their gradient
+
+pub val POOL_MAX:      u32 = 38;  # greatest pixel of every window, a sweep without weights
+pub val POOL_MAX_GRAD: u32 = 39;  # gradient of the image from that of its greatest pixels
 
 pub val ELEMENT: u32 = 0;  # one invocation per output element
 pub val GROUPED: u32 = 1;  # one workgroup per output and inner chunk
@@ -219,6 +234,9 @@ pub rec Shape {
 # target position q + p * phases - skip, when it is below reach. of the taps, phase q meets the first v below every with
 # (q - v * pitch) divisible by phases and each one every further on. tap t of those reads source position
 # lead + (q - v * pitch) / phases + p * step + t * hop, or zero outside the extent
+#
+# pixels may instead be read for by window, where there are fewer of those than taps. the two then change places, so that
+# windows are what an axis calls taps and a position is one within the window, and the tap decides the source element
 # ---
 # places: target positions in each phase, some outside the target
 # taps:   filter positions
@@ -234,8 +252,8 @@ pub rec Shape {
 # source: source elements between neighbouring positions
 # filter: filter elements between neighbouring positions
 # target: target elements between neighbouring positions
-# spare0: unused, as a uniform block places records at multiples of 16 bytes
-# spare1: unused
+# across: source elements between neighbouring taps, for pixels read for by window, and source is zero then
+# spare:  unused, as a uniform block places records at multiples of 16 bytes
 pub rec Axis {
     places: u32;
     taps:   u32;
@@ -251,8 +269,8 @@ pub rec Axis {
     source: u32;
     filter: u32;
     target: u32;
-    spare0: u32;
-    spare1: u32;
+    across: u32;
+    spare:  u32;
 }
 
 # strides of one operand of a sweep besides those along its axes, in elements
@@ -268,14 +286,15 @@ pub rec Walk {
     deep:   u32;
 }
 
-# a convolution command as filters swept over a source, whichever of its operands it writes
+# a convolution or pooling command as filters swept over a source, whichever of its operands it writes
 #
 # in each group, map m of the target at plane f and a place sums filter m times source plane f over depth and taps
 # ---
 # y:      rows
 # x:      columns
 # source: first input
-# filter: second input
+# filter: second input. windows have no weights, so there it walks the operand that lies like the target, with its planes
+#         in free
 # target: output
 # groups: separate groups
 # maps:   filters in each group
@@ -286,6 +305,7 @@ pub rec Walk {
 # chunks: workgroups that share the contraction of an output
 # part:   target elements between the partial sums of neighbouring chunks
 # first:  workgroup this dispatch starts from
+# woven:  whether neighbouring invocations of a pooling kernel take neighbouring groups instead of places, for channels last
 pub rec Sweep {
     y:      Axis;
     x:      Axis;
@@ -301,4 +321,5 @@ pub rec Sweep {
     chunks: u32;
     part:   u32;
     first:  u32;
+    woven:  u32;
 }

@@ -7,6 +7,10 @@ use smll_be_vk.operand.element;
 pub var plan: L.Sweep;
 
 # one axis in one phase
+# ---
+# start: source position of the first place and tap it meets
+# first: that tap
+# count: taps it meets
 pub rec Line {
     start: i32;
     first: u32;
@@ -112,6 +116,19 @@ pub fun seat(p: L.Sweep, b: Part, j: u32) Seat {
     val col:   u32 = rest - row * p.x.places;
     ret Seat{base: p.source.offset + b.group * p.source.group + plane * p.source.free,
         y: b.y.start + row:~i32 * p.y.step, x: b.x.start + col:~i32 * p.x.step, live: (plane < p.planes)::u32};
+}
+
+# where a place reads the first tap of a row of taps, not live when that row is outside the source
+pub rec Row {
+    base: u32;
+    x:    i32;
+    live: u32;
+}
+
+#[relax("float-contract")]
+pub fun row(p: L.Sweep, at: Seat, deep: u32, down: i32) Row {
+    val y: u32 = (at.y + down):~u32;
+    ret Row{base: at.base + deep + y * p.y.source + at.x:~u32 * p.x.source, x: at.x, live: (at.live != 0 && y < p.y.extent)::u32};
 }
 
 # the target element of map 0 at a place, not live when outside the target

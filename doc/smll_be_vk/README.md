@@ -9,6 +9,7 @@ Version 0.1.1.
 | `vector` | `module` | [`smll_be_vk.vector`](vector.md) |
 | `conv` | `module` | [`smll_be_vk.conv`](conv.md) |
 | `thin` | `module` | [`smll_be_vk.thin`](thin.md) |
+| `pool` | `module` | [`smll_be_vk.pool`](pool.md) |
 | `softmax` | `module` | [`smll_be_vk.softmax`](softmax.md) |
 | `smll_be_vk` | `static` | [`smll_be_vk.device`](device.md) |
 
@@ -19,9 +20,10 @@ Version 0.1.1.
 | [`device`](device.md) | independent Vulkan compute devices |
 | [`layout`](layout.md) | shared host and SPIR-V command encoding |
 | [`operand`](operand.md) | operands of a device command as every kernel sees them: their bindings, storage formats and positions |
+| [`pool`](pool.md) | maxima of windows and their gradient, one invocation for a few places |
 | [`region`](region.md) | free space of one memory block, kept as address-ordered runs that merge as regions return |
 | [`softmax`](softmax.md) | rows of probabilities and their gradient |
-| [`sweep`](sweep.md) | lower convolution commands to sweeps of filters over a source |
+| [`sweep`](sweep.md) | lower convolution and pooling commands to sweeps of filters over a source |
 | [`thin`](thin.md) | convolutions with few filters for each source plane, one invocation for a map or four and a few places |
 | [`tile`](tile.md) | tiled products, one workgroup per block of outputs |
 | [`vector`](vector.md) | products without tiles, most of them one row through a matrix, read a vector of elements at a time |
