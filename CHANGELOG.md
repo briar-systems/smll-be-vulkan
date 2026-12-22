@@ -9,6 +9,11 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+### Changed
+
+- A convolution adds its bias in the pass that computes it instead of one more over the whole output, for the output and the image, in every real precision and with a bias in any of them ([#26](https://github.com/briar-systems/smll-be-vulkan/issues/26)). On an RTX 2080 SUPER, a folded ResNet-18 on 16 images takes 14.5 ms instead of 15.4 in `single`, 18.0 instead of 19.2 in `half` and 15.5 instead of 16.6 in `bfloat`. The first use of a kernel with a bias builds a pipeline of its own.
+- SMLL at or after [de1ea94](https://github.com/briar-systems/smll/commit/de1ea945e3cb05442321b698a9c4b97c2224c121) is required.
+
 ### Fixed
 
 - The maxima of windows and the probabilities of scores without added terms run in the kernels made for `half` and `bfloat`, and no longer in the slower ones for operands of different precisions. On an RTX 2080 SUPER, the maxima of 3 by 3 windows with stride 2 over 16 images of 64 channels at 112 by 112 take 0.32 ms instead of 0.38 in `half` and 0.21 instead of 0.33 in `bfloat`.

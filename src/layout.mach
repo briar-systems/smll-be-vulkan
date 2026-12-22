@@ -19,6 +19,7 @@ pub val THREADS:  u32 = 256;  # invocations per product workgroup in every block
 # rows: output rows per invocation
 # cols: output columns per invocation
 # deep: whether neighbouring invocations of a sweep stage neighbouring contracted elements of the source, and not places
+# bias: whether the kernel adds a bias, which every blocking leaves to the pipeline built from it
 pub rec Blocking {
     m:    u32;
     n:    u32;
@@ -26,6 +27,7 @@ pub rec Blocking {
     rows: u32;
     cols: u32;
     deep: u32;
+    bias: u32;
 }
 
 pub val LARGE: Blocking = Blocking{m: BLOCK_M, n: BLOCK_N, k: BLOCK_K, rows: THREAD_M, cols: THREAD_N};
@@ -136,6 +138,8 @@ pub val SOFTMAX_GRAD: u32 = 37;  # gradient of the scores from the probabilities
 pub val POOL_MAX:      u32 = 38;  # greatest pixel of every window, a sweep without weights
 pub val POOL_MAX_GRAD: u32 = 39;  # gradient of the image from that of its greatest pixels
 
+pub val TOTAL: u32 = 40;  # sum over the inner axis with a term of the second input
+
 pub val ELEMENT: u32 = 0;  # one invocation per output element
 pub val GROUPED: u32 = 1;  # one workgroup per output and inner chunk
 pub val ROW:     u32 = 2;  # one workgroup per dense row
@@ -149,9 +153,10 @@ pub val BFLOAT: u32 = 3;  # upper half of a binary32, packed like half
 
 pub val MIXED: u32 = 4;  # inputs of a kernel that differ in storage, or share 16-bit words with the output
 
-pub val A: u32 = 0;  # first input binding
-pub val B: u32 = 1;  # second input binding
-pub val Y: u32 = 2;  # output binding
+pub val A:    u32 = 0;  # first input binding
+pub val B:    u32 = 1;  # second input binding
+pub val Y:    u32 = 2;  # output binding
+pub val BIAS: u32 = 3;  # bias, which the second set binds
 
 pub val TYPE_WIDTH: u32 = 4;    # bits per binding in types, at binding times width
 pub val TYPE_MASK:  u32 = 0x7;  # storage code within a binding's bits
@@ -193,7 +198,9 @@ pub val INTEGER: u32 = 1;  # exact two's complement arithmetic over int32 operan
 # y1:     output stride along d1
 # y2:     output stride along d2
 # y3:     output stride along d3
-# ystep:  output stride per inner chunk, or per row for scatter, or strips of a softmax row per workgroup that shares it
+# ystep:  output stride per inner chunk, or per row for scatter, or strips of a softmax row per workgroup that shares it,
+#         or distance of neighbouring terms of a bias
+# bias:   offset of the bias
 pub rec Shape {
     op:     u32;
     mode:   u32;
@@ -226,6 +233,7 @@ pub rec Shape {
     y2:     u32;
     y3:     u32;
     ystep:  u32;
+    bias:   u32;
 }
 
 # one spatial axis of a sweep, along which taps meet a source at regular distances

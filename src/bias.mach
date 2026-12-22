@@ -1,0 +1,48 @@
+# the bias of a convolution, one term for each channel it writes, which joins a sum just before a kernel stores it
+#
+# it lies where other kernels read scratch, because a device may allow a pipeline no more than four storage buffers. a
+# kernel that writes partial sums takes none, and what joins them adds the bias
+
+use shader.atomic;
+use shader.sync;
+use L: smll_be_vk.layout;
+use smll_be_vk.operand.HALF_BITS;
+use smll_be_vk.operand.HALF_MASK;
+use smll_be_vk.operand.bits;
+use smll_be_vk.operand.four;
+use smll_be_vk.operand.raise;
+use smll_be_vk.operand.s;
+use smll_be_vk.operand.storage;
+
+rec Terms {
+    values: []u32;
+}
+
+#[gpu.storage(1, 1, "readonly")]
+var terms: Terms;
+
+# whether the command has a bias
+#[gpu.spec(6)]
+var some: u32 = 0;
+
+#[relax("float-contract")]
+pub fun biased() u1 {
+    ret some != 0;
+}
+
+# term of a channel, counting over groups
+#[relax("float-contract")]
+pub fun term(channel: u32) f32 {
+    val i:    u32 = s.bias + channel * s.ystep;
+    val code: u32 = storage(L.BIAS);
+    if (code == L.SINGLE) { ret terms.values[i]:~f32; }
+
+    # the other half of a word it shares with the output may be written meanwhile
+    var held: u32 = 0;
+    if ((bits(L.BIAS) & L.ALIASED) == 0) { held = terms.values[i >> 1]; }
+    or                                   { held = atomic.atomic_load_u32(?terms.values[i >> 1], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED); }
+
+    val high: u32 = (held << ((~i & 1) * HALF_BITS)) & ~HALF_MASK;
+    if (code == L.BFLOAT) { ret high:~f32; }
+    ret raise(four(high))[0];
+}

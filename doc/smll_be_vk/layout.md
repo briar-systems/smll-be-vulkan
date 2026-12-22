@@ -108,6 +108,7 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `SOFTMAX_GRAD` | `u32` | `37` | gradient of the scores from the probabilities and their gradient |
 | `POOL_MAX` | `u32` | `38` | greatest pixel of every window, a sweep without weights |
 | `POOL_MAX_GRAD` | `u32` | `39` | gradient of the image from that of its greatest pixels |
+| `TOTAL` | `u32` | `40` | sum over the inner axis with a term of the second input |
 | `ELEMENT` | `u32` | `0` | one invocation per output element |
 | `GROUPED` | `u32` | `1` | one workgroup per output and inner chunk |
 | `ROW` | `u32` | `2` | one workgroup per dense row |
@@ -120,6 +121,7 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `A` | `u32` | `0` | first input binding |
 | `B` | `u32` | `1` | second input binding |
 | `Y` | `u32` | `2` | output binding |
+| `BIAS` | `u32` | `3` | bias, which the second set binds |
 | `TYPE_WIDTH` | `u32` | `4` | bits per binding in types, at binding times width |
 | `TYPE_MASK` | `u32` | `0x7` | storage code within a binding's bits |
 | `ALIASED` | `u32` | `0x8` | an input shares the output buffer, so its 16-bit words are read atomically |
@@ -138,6 +140,7 @@ pub rec Blocking {
     rows: u32;
     cols: u32;
     deep: u32;
+    bias: u32;
 }
 ```
 
@@ -152,6 +155,7 @@ rows divide m and cols divide n, with m / rows * n / cols equal to THREADS, and 
 | `rows` | `u32` | output rows per invocation |
 | `cols` | `u32` | output columns per invocation |
 | `deep` | `u32` | whether neighbouring invocations of a sweep stage neighbouring contracted elements of the source, and not places |
+| `bias` | `u32` | whether the kernel adds a bias, which every blocking leaves to the pipeline built from it |
 
 ### Shape
 
@@ -188,6 +192,7 @@ pub rec Shape {
     y2:     u32;
     y3:     u32;
     ystep:  u32;
+    bias:   u32;
 }
 ```
 
@@ -225,7 +230,8 @@ push constants in physical elements, mirroring the backend command
 | `y1` | `u32` | output stride along d1 |
 | `y2` | `u32` | output stride along d2 |
 | `y3` | `u32` | output stride along d3 |
-| `ystep` | `u32` | output stride per inner chunk, or per row for scatter, or strips of a softmax row per workgroup that shares it |
+| `ystep` | `u32` | output stride per inner chunk, or per row for scatter, or strips of a softmax row per workgroup that shares it, or distance of neighbouring terms of a bias |
+| `bias` | `u32` | offset of the bias |
 
 ### Axis
 

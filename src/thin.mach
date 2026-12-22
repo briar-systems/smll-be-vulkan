@@ -2,6 +2,8 @@
 #
 # nothing is staged, as few filters would share what is read
 
+use smll_be_vk.bias.biased;
+use smll_be_vk.bias.term;
 use L: smll_be_vk.layout;
 use smll_be_vk.operand.store_real;
 use W: smll_be_vk.walk;
@@ -44,6 +46,18 @@ fun weights($code: u32, p: L.Sweep, i: u32, maps: u32) f32x4 {
     if (maps > 2) { w[2] = W.filter(code, i + 2 * p.filter.free); }
     if (maps > 3) { w[3] = W.filter(code, i + 3 * p.filter.free); }
     ret w;
+}
+
+# terms of the bias for the maps of an invocation, from channel i
+#[relax("float-contract")]
+fun terms(i: u32, maps: u32) f32x4 {
+    if (block_m == 1) { ret four(term(i)); }
+    var x: f32x4 = four(0.0);
+    x[0] = term(i);
+    if (maps > 1) { x[1] = term(i + 1); }
+    if (maps > 2) { x[2] = term(i + 2); }
+    if (maps > 3) { x[3] = term(i + 3); }
+    ret x;
 }
 
 #[relax("float-contract")]
@@ -101,6 +115,13 @@ fun thin($code: u32) {
                 t.deep = t.deep + 1;
             }
         }
+    }
+    if (biased()) {
+        val x: f32x4 = terms(b.group * p.maps + m, p.maps - m);
+        a0 = a0 + x;
+        a1 = a1 + x;
+        a2 = a2 + x;
+        a3 = a3 + x;
     }
     save(p, b, m, j, a0);
     save(p, b, m, j + turn, a1);

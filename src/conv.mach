@@ -2,6 +2,8 @@
 #
 # a slab of filters and of the source elements they meet is staged at a time, so no patch is ever stored
 
+use smll_be_vk.bias.biased;
+use smll_be_vk.bias.term;
 use L: smll_be_vk.layout;
 use smll_be_vk.operand.barrier;
 use smll_be_vk.operand.group;
@@ -206,6 +208,22 @@ fun sweep($code: u32) {
             }
             barrier();
             k = k + block_k;
+        }
+    }
+
+    if (biased()) {
+        var r: u32 = 0;
+        for (r < thread_m) {
+            val at: u32 = m + ty + r * (block_m / thread_m);
+            if (at < p.maps) {
+                val x: f32 = term(b.group * p.maps + at);
+                var c: u32 = 0;
+                for (c < thread_n) {
+                    acc[r * thread_n + c] = acc[r * thread_n + c] + x;
+                    c                     = c + 1;
+                }
+            }
+            r = r + 1;
         }
     }
 
