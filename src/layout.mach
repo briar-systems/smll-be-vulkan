@@ -10,7 +10,7 @@ pub val THREAD_M: u32 = 8;    # largest product output rows per invocation
 pub val THREAD_N: u32 = 8;    # largest product output columns per invocation
 pub val THREADS:  u32 = 256;  # invocations per product workgroup in every blocking
 
-# product blocking, specialized per pipeline as constants numbered in field order.
+# blocking of a tiled kernel, specialized per pipeline as constants numbered in field order.
 # rows divide m and cols divide n, with m / rows * n / cols equal to THREADS, and each field at most its maximum
 # ---
 # m:    output rows per workgroup
@@ -18,16 +18,32 @@ pub val THREADS:  u32 = 256;  # invocations per product workgroup in every block
 # k:    inner elements staged per step
 # rows: output rows per invocation
 # cols: output columns per invocation
+# deep: whether neighbouring invocations of a sweep stage neighbouring contracted elements of the source, and not places
 pub rec Blocking {
     m:    u32;
     n:    u32;
     k:    u32;
     rows: u32;
     cols: u32;
+    deep: u32;
 }
 
 pub val LARGE: Blocking = Blocking{m: BLOCK_M, n: BLOCK_N, k: BLOCK_K, rows: THREAD_M, cols: THREAD_N};
 pub val SMALL: Blocking = Blocking{m: 64, n: 64, k: 8, rows: 4, cols: 4};
+
+# blockings of a sweep, by maps and places
+pub val BROAD:  Blocking = Blocking{m: 64, n: 128, k: 8, rows: 8, cols: 4};
+pub val NARROW: Blocking = Blocking{m: 32, n: 128, k: 8, rows: 4, cols: 4};
+
+pub val LARGE_DEEP:  Blocking = Blocking{m: 128, n: 128, k: 8, rows: 8, cols: 8, deep: 1};
+pub val BROAD_DEEP:  Blocking = Blocking{m: 64, n: 128, k: 8, rows: 8, cols: 4, deep: 1};
+pub val NARROW_DEEP: Blocking = Blocking{m: 32, n: 128, k: 8, rows: 4, cols: 4, deep: 1};
+
+# maps of an untiled sweep's invocation, which uses no other field
+pub val SINGLY: Blocking = Blocking{m: 1};
+pub val FEWER:  Blocking = Blocking{m: 4};
+
+pub val RUN: u32 = 4;  # places an invocation of the untiled sweep settles
 
 pub val FILL:    u32 = 0;   # alpha everywhere
 pub val COPY:    u32 = 1;   # identity
@@ -69,6 +85,8 @@ pub val ADAPTIVE: u32 = 31;  # normalized optimizer direction
 pub val Q4: u32 = 32;  # product with packed four-bit weights
 pub val Q8: u32 = 33;  # product with packed eight-bit weights
 
+pub val CONVOLVE: u32 = 34;  # sweep of filters over a source, see Sweep
+
 pub val ELEMENT: u32 = 0;  # one invocation per output element
 pub val GROUPED: u32 = 1;  # one workgroup per output and inner chunk
 pub val ROW:     u32 = 2;  # one workgroup per dense row
@@ -79,6 +97,8 @@ pub val SINGLE: u32 = 0;  # binary32 storage
 pub val INT32:  u32 = 1;  # two's complement 32-bit storage
 pub val HALF:   u32 = 2;  # binary16 storage, two elements per word with the first in the low half
 pub val BFLOAT: u32 = 3;  # upper half of a binary32, packed like half
+
+pub val MIXED: u32 = 4;  # inputs of a kernel that differ in storage, or share 16-bit words with the output
 
 pub val A: u32 = 0;  # first input binding
 pub val B: u32 = 1;  # second input binding
@@ -157,4 +177,94 @@ pub rec Shape {
     y2:     u32;
     y3:     u32;
     ystep:  u32;
+}
+
+# one spatial axis of a sweep, along which taps meet a source at regular distances
+#
+# target positions that are phases apart meet the same taps, so they form one phase of places. place p of phase q writes
+# target position q + p * phases - skip, when it is below reach. of the taps, phase q meets the first v below every with
+# (q - v * pitch) divisible by phases and each one every further on. tap t of those reads source position
+# lead + (q - v * pitch) / phases + p * step + t * hop, or zero outside the extent
+# ---
+# places: target positions in each phase, some outside the target
+# taps:   filter positions
+# extent: source positions
+# lead:   source position of the first place and tap
+# step:   source positions between neighbouring places
+# hop:    source positions between neighbouring taps a phase meets
+# phases: target positions between neighbouring places
+# pitch:  distance of neighbouring taps, in units of a phase
+# every:  filter positions between neighbouring taps a phase meets
+# skip:   target positions before the first one
+# reach:  target positions
+# source: source elements between neighbouring positions
+# filter: filter elements between neighbouring positions
+# target: target elements between neighbouring positions
+# spare0: unused, as a uniform block places records at multiples of 16 bytes
+# spare1: unused
+pub rec Axis {
+    places: u32;
+    taps:   u32;
+    extent: u32;
+    lead:   i32;
+    step:   i32;
+    hop:    i32;
+    phases: u32;
+    pitch:  u32;
+    every:  u32;
+    skip:   u32;
+    reach:  u32;
+    source: u32;
+    filter: u32;
+    target: u32;
+    spare0: u32;
+    spare1: u32;
+}
+
+# strides of one operand of a sweep besides those along its axes, in elements
+# ---
+# offset: first element
+# group:  between groups
+# free:   between maps of the filters and target, or planes of the source
+# deep:   between contracted channels, or planes of the target
+pub rec Walk {
+    offset: u32;
+    group:  u32;
+    free:   u32;
+    deep:   u32;
+}
+
+# a convolution command as filters swept over a source, whichever of its operands it writes
+#
+# in each group, map m of the target at plane f and a place sums filter m times source plane f over depth and taps
+# ---
+# y:      rows
+# x:      columns
+# source: first input
+# filter: second input
+# target: output
+# groups: separate groups
+# maps:   filters in each group
+# planes: source planes that every filter visits
+# depth:  channels contracted besides the taps
+# origin: contracted elements before the first chunk
+# chunk:  contracted elements per workgroup
+# chunks: workgroups that share the contraction of an output
+# part:   target elements between the partial sums of neighbouring chunks
+# first:  workgroup this dispatch starts from
+pub rec Sweep {
+    y:      Axis;
+    x:      Axis;
+    source: Walk;
+    filter: Walk;
+    target: Walk;
+    groups: u32;
+    maps:   u32;
+    planes: u32;
+    depth:  u32;
+    origin: u32;
+    chunk:  u32;
+    chunks: u32;
+    part:   u32;
+    first:  u32;
 }

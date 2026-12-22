@@ -5,6 +5,7 @@ use P: smll.backend.packing;
 use T: smll.tensor;
 use L: smll_be_vk.layout;
 use R: smll_be_vk.region;
+use S: smll_be_vk.sweep;
 use A: std.allocator;
 use std.allocator.page;
 use std.memory;
@@ -19,13 +20,16 @@ val INT32_LOW:   f64   = -2147483648.0;
 val INT32_HIGH:  f64   = 2147483647.0;
 val API_VERSION: u32   = (1u32 << 22) | (1u32 << 12);
 val BINDINGS:    u32   = 3;
-val PIPELINES:   u32   = 6;
-val SPECIALIZED: u32   = 5;  # fields of a product blocking
+val PIPELINES:   u32   = SWEEP + S.KERNELS;
+val LAYOUTS:     u32   = 2;
+val VARIANTS:    u32   = 5;  # storage codes both inputs may share, and L.MIXED
+val SPECIALIZED: u32   = 6;  # fields of a blocking
 val FRAMES:      u32   = 3;
 val SETS:        u32   = 256;
-val BLOCK:       usize = 67108864;   # bytes of driver memory buffers share, a larger buffer taking a block of its own size
-val IDLE:        usize = 268435456;  # bytes of empty blocks kept for reuse at most
-val SUBMIT:      u32   = 128;        # dispatches a frame records before it is submitted, so the device starts early
+val BLOCK:       usize = 67108864;     # bytes of driver memory buffers share, a larger buffer taking a block of its own size
+val IDLE:        usize = 268435456;    # bytes of empty blocks kept for reuse at most
+val SUBMIT:      u32   = 128;          # dispatches a frame records before it is submitted, so the device starts early
+val BUDGET:      usize = 17179869184;  # multiplications of convolutions a frame records, so a submission stays short
 val STAGING:     usize = 4194304;
 val FOREVER:     u64   = 0xffffffffffffffff;
 val WORD:        usize = 4;
@@ -55,6 +59,10 @@ val COMPUTE_CODE: [_]u8;
 val TILE_CODE:    [_]u8;
 #[embed("{artifact.vector.out}")]
 val VECTOR_CODE:  [_]u8;
+#[embed("{artifact.conv.out}")]
+val CONV_CODE:    [_]u8;
+#[embed("{artifact.thin.out}")]
+val THIN_CODE:    [_]u8;
 
 # one SPIR-V module
 # ---
@@ -65,14 +73,17 @@ rec Shader {
     size: usize;
 }
 
-val SHADERS: u32             = 3;
+val SHADERS: u32             = 5;
 val MODULES: [SHADERS]Shader = [SHADERS]Shader{
     Shader{code: ?COMPUTE_CODE, size: $length_of(COMPUTE_CODE)}, Shader{code: ?TILE_CODE, size: $length_of(TILE_CODE)},
-    Shader{code: ?VECTOR_CODE, size: $length_of(VECTOR_CODE)}
+    Shader{code: ?VECTOR_CODE, size: $length_of(VECTOR_CODE)}, Shader{code: ?CONV_CODE, size: $length_of(CONV_CODE)},
+    Shader{code: ?THIN_CODE, size: $length_of(THIN_CODE)}
 };
 val COMPUTE_MODULE: u32 = 0;
 val TILE_MODULE:    u32 = 1;
 val VECTOR_MODULE:  u32 = 2;
+val CONV_MODULE:    u32 = 3;
+val THIN_MODULE:    u32 = 4;
 
 # products with at least this many large blocks use them, smaller ones spread small blocks over more workgroups
 val LARGE_BLOCKS: usize = 64;
@@ -81,11 +92,13 @@ val LARGE_BLOCKS: usize = 64;
 # ---
 # shader:   module holding its entry point
 # name:     entry point
-# blocking: constants a tiled product is specialized to, nil for the others
+# blocking: tiles it is specialized to, nil for a kernel without
+# typed:    whether the entry points are named by the storage of the inputs, name being unused
 rec Entry {
     shader:   u32;
     name:     *u8;
     blocking: *L.Blocking;
+    typed:    u1;
 }
 
 val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
@@ -94,14 +107,26 @@ val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
     Entry{shader: TILE_MODULE, name: "product", blocking: ?L.SMALL},
     Entry{shader: VECTOR_MODULE, name: "rows"},
     Entry{shader: VECTOR_MODULE, name: "columns"},
-    Entry{shader: VECTOR_MODULE, name: "blocks"}
+    Entry{shader: VECTOR_MODULE, name: "blocks"},
+    Entry{shader: CONV_MODULE, blocking: ?L.LARGE, typed: 1},
+    Entry{shader: CONV_MODULE, blocking: ?L.BROAD, typed: 1},
+    Entry{shader: CONV_MODULE, blocking: ?L.NARROW, typed: 1},
+    Entry{shader: CONV_MODULE, blocking: ?L.LARGE_DEEP, typed: 1},
+    Entry{shader: CONV_MODULE, blocking: ?L.BROAD_DEEP, typed: 1},
+    Entry{shader: CONV_MODULE, blocking: ?L.NARROW_DEEP, typed: 1},
+    Entry{shader: THIN_MODULE, blocking: ?L.FEWER, typed: 1},
+    Entry{shader: THIN_MODULE, blocking: ?L.SINGLY, typed: 1}
 };
+# entry points of the typed kernels by storage code, with none for integers alone
+val STORED: [VARIANTS]*u8 = [VARIANTS]*u8{"single", "mixed", "half", "bfloat", "mixed"};
+
 val GENERAL: u32 = 0;
 val LARGE:   u32 = 1;
 val SMALL:   u32 = 2;
 val ROWS:    u32 = 3;
 val COLUMNS: u32 = 4;
 val PACKED:  u32 = 5;
+val SWEEP:   u32 = 6;  # first kernel of a convolution, the others in the order of a plan
 
 # one allocation of driver memory, shared out to buffers of its memory type as regions
 # ---
@@ -189,32 +214,39 @@ rec Frame {
     pipeline:    u32;
     bound:       vk.DescriptorSet;
     staged:      usize;
+    work:        usize;
     hazards:     Hazards;
     recording:   u1;
     pending:     u1;
 }
 
 rec Device {
-    allocator:  A.Allocator;
-    instance:   vk.Instance;
-    api:        vk.InstanceDispatch;
-    physical:   vk.PhysicalDevice;
-    device:     vk.Device;
-    commands:   vk.DeviceDispatch;
-    queue:      vk.Queue;
-    family:     u32;
-    shared:     u1;
-    limits:     vk.PhysicalDeviceLimits;
-    memory:     vk.PhysicalDeviceMemoryProperties;
-    set_layout: vk.DescriptorSetLayout;
-    layout:     vk.PipelineLayout;
-    pipelines:  [PIPELINES]vk.Pipeline;
-    frames:     [FRAMES]Frame;
-    current:    u32;
-    staging:    Allocation;
-    scratch:    Allocation;
-    capacity:   usize;
-    blocks:     *Block;
+    allocator:   A.Allocator;
+    instance:    vk.Instance;
+    api:         vk.InstanceDispatch;
+    physical:    vk.PhysicalDevice;
+    device:      vk.Device;
+    commands:    vk.DeviceDispatch;
+    queue:       vk.Queue;
+    family:      u32;
+    shared:      u1;
+    limits:      vk.PhysicalDeviceLimits;
+    memory:      vk.PhysicalDeviceMemoryProperties;
+    set_layout:  vk.DescriptorSetLayout;
+    plan_layout: vk.DescriptorSetLayout;
+    plan_pool:   vk.DescriptorPool;
+    plan_set:    vk.DescriptorSet;
+    plans:       Allocation;
+    stride:      usize;
+    layout:      vk.PipelineLayout;
+    modules:     [SHADERS]vk.ShaderModule;
+    pipelines:   [PIPELINES * VARIANTS]vk.Pipeline;
+    frames:      [FRAMES]Frame;
+    current:     u32;
+    staging:     Allocation;
+    scratch:     Allocation;
+    capacity:    usize;
+    blocks:      *Block;
 }
 
 fun instance(d: *Device, loader: vk.GetInstanceProcAddr) u1 {
@@ -308,64 +340,97 @@ fun setup(d: *Device) u1 {
         sType: vk.STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, bindingCount: BINDINGS, pBindings: ?bindings[0]
     };
     if (d.commands.vkCreateDescriptorSetLayout(d.device, ?set_info, nil, ?d.set_layout) != vk.SUCCESS) { ret 0; }
+    set_info.bindingCount      = 1;
+    bindings[0].descriptorType = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    if (d.commands.vkCreateDescriptorSetLayout(d.device, ?set_info, nil, ?d.plan_layout) != vk.SUCCESS) { ret 0; }
+    var layouts: [LAYOUTS]vk.DescriptorSetLayout = [LAYOUTS]vk.DescriptorSetLayout{d.set_layout, d.plan_layout};
 
     var range:  vk.PushConstantRange        = vk.PushConstantRange{stageFlags: vk.SHADER_STAGE_COMPUTE_BIT, size: $size_of(L.Shape)};
     var layout: vk.PipelineLayoutCreateInfo = vk.PipelineLayoutCreateInfo{
-        sType:                  vk.STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, setLayoutCount: 1, pSetLayouts: ?d.set_layout,
+        sType:                  vk.STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, setLayoutCount: LAYOUTS, pSetLayouts: ?layouts[0],
         pushConstantRangeCount: 1, pPushConstantRanges: ?range
     };
     if (d.commands.vkCreatePipelineLayout(d.device, ?layout, nil, ?d.layout) != vk.SUCCESS) { ret 0; }
 
-    # pipelines keep what they need of the modules, so the ones made are destroyed however far this gets
-    var modules: [SHADERS]vk.ShaderModule;
-    var made:    u32 = 0;
-    fin {
-        for (made > 0) {
-            made = made - 1;
-            d.commands.vkDestroyShaderModule(d.device, modules[made], nil);
-        }
-    }
-    for (made < SHADERS) {
+    i = 0;
+    for (i < SHADERS) {
         var shader: vk.ShaderModuleCreateInfo = vk.ShaderModuleCreateInfo{
-            sType: vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize: MODULES[made].size, pCode: MODULES[made].code
+            sType: vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize: MODULES[i].size, pCode: MODULES[i].code
         };
-        if (d.commands.vkCreateShaderModule(d.device, ?shader, nil, ?modules[made]) != vk.SUCCESS) { ret 0; }
-        made = made + 1;
-    }
-
-    # blocking fields are consecutive u32 constants
-    var constants: [SPECIALIZED]vk.SpecializationMapEntry;
-    i = 0;
-    for (i < SPECIALIZED) {
-        constants[i] = vk.SpecializationMapEntry{constantID: i, offset: i * $size_of(u32), size: $size_of(u32)};
-        i            = i + 1;
-    }
-
-    var special:   [PIPELINES]vk.SpecializationInfo;
-    var pipelines: [PIPELINES]vk.ComputePipelineCreateInfo;
-    i = 0;
-    for (i < PIPELINES) {
-        val e: *Entry = ?ENTRIES[i];
-        pipelines[i] = vk.ComputePipelineCreateInfo{
-            sType: vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, layout: d.layout,
-            stage: vk.PipelineShaderStageCreateInfo{sType: vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                stage: vk.SHADER_STAGE_COMPUTE_BIT::i32, module: modules[e.shader], pName: e.name}
-        };
-        if (e.blocking != nil) {
-            special[i] = vk.SpecializationInfo{mapEntryCount: SPECIALIZED, pMapEntries: ?constants[0],
-                dataSize: $size_of(L.Blocking), pData: e.blocking};
-            pipelines[i].stage.pSpecializationInfo = ?special[i];
-        }
+        if (d.commands.vkCreateShaderModule(d.device, ?shader, nil, ?d.modules[i]) != vk.SUCCESS) { ret 0; }
         i = i + 1;
     }
-    if (d.commands.vkCreateComputePipelines(d.device, nil, PIPELINES, ?pipelines[0], nil, ?d.pipelines[0]) != vk.SUCCESS) { ret 0; }
 
     i = 0;
     for (i < FRAMES) {
         if (!frame(d, ?d.frames[i])) { ret 0; }
         i = i + 1;
     }
-    ret create(d, ?d.staging, STAGING * FRAMES::usize, vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT, 1);
+    if (!create(d, ?d.staging, STAGING * FRAMES::usize, vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT, 1)) { ret 0; }
+    ret planned(d);
+}
+
+# number of the pipeline that runs an entry over inputs of some storage
+fun variant(entry: u32, types: u32) u32 {
+    if (!ENTRIES[entry].typed) { ret entry * VARIANTS; }
+
+    val bits: u32 = L.TYPE_MASK | L.ALIASED;
+    val a:    u32 = (types >> (L.A * L.TYPE_WIDTH)) & bits;
+    val b:    u32 = (types >> (L.B * L.TYPE_WIDTH)) & bits;
+    if (((a | b) & L.TYPE_MASK) == L.SINGLE) { ret entry * VARIANTS + L.SINGLE; }
+    if (a != b || (a & L.ALIASED) != 0)      { ret entry * VARIANTS + L.MIXED; }
+    ret entry * VARIANTS + a;
+}
+
+# a pipeline by number, built when it is first used because a driver may take long over each
+fun pipeline(d: *Device, number: u32) vk.Pipeline {
+    if (d.pipelines[number] != nil) { ret d.pipelines[number]; }
+
+    val e:    *Entry = ?ENTRIES[number / VARIANTS];
+    var name: *u8    = e.name;
+    if (e.typed) { name = STORED[number % VARIANTS]; }
+    var info: vk.ComputePipelineCreateInfo = vk.ComputePipelineCreateInfo{
+        sType: vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, layout: d.layout,
+        stage: vk.PipelineShaderStageCreateInfo{sType: vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            stage: vk.SHADER_STAGE_COMPUTE_BIT::i32, module: d.modules[e.shader], pName: name}
+    };
+
+    # blocking fields are consecutive u32 constants
+    var constants: [SPECIALIZED]vk.SpecializationMapEntry;
+    var i:         u32 = 0;
+    for (i < SPECIALIZED) {
+        constants[i] = vk.SpecializationMapEntry{constantID: i, offset: i * $size_of(u32), size: $size_of(u32)};
+        i            = i + 1;
+    }
+    var special: vk.SpecializationInfo = vk.SpecializationInfo{mapEntryCount: SPECIALIZED, pMapEntries: ?constants[0],
+        dataSize: $size_of(L.Blocking), pData: e.blocking};
+    if (e.blocking != nil)                                                                                     { info.stage.pSpecializationInfo = ?special; }
+    if (d.commands.vkCreateComputePipelines(d.device, nil, 1, ?info, nil, ?d.pipelines[number]) != vk.SUCCESS) { ret nil; }
+    ret d.pipelines[number];
+}
+
+# plans of the sweeps each frame records, in host memory. a uniform buffer has the device read each once for a dispatch
+fun planned(d: *Device) u1 {
+    val grain: usize = d.limits.minUniformBufferOffsetAlignment;
+    d.stride = ceil($size_of(L.Sweep), grain) * grain;
+    if (!create(d, ?d.plans, d.stride * SUBMIT::usize * FRAMES::usize, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT, 1)) { ret 0; }
+
+    var size:        vk.DescriptorPoolSize       = vk.DescriptorPoolSize{type: vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, descriptorCount: 1};
+    var descriptors: vk.DescriptorPoolCreateInfo = vk.DescriptorPoolCreateInfo{
+        sType: vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, maxSets: 1, poolSizeCount: 1, pPoolSizes: ?size
+    };
+    if (d.commands.vkCreateDescriptorPool(d.device, ?descriptors, nil, ?d.plan_pool) != vk.SUCCESS) { ret 0; }
+
+    var alloc: vk.DescriptorSetAllocateInfo = vk.DescriptorSetAllocateInfo{
+        sType: vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, descriptorPool: d.plan_pool, descriptorSetCount: 1, pSetLayouts: ?d.plan_layout
+    };
+    if (d.commands.vkAllocateDescriptorSets(d.device, ?alloc, ?d.plan_set) != vk.SUCCESS) { ret 0; }
+
+    var buffer: vk.DescriptorBufferInfo = vk.DescriptorBufferInfo{buffer: d.plans.buffer, range: $size_of(L.Sweep)};
+    var write:  vk.WriteDescriptorSet   = vk.WriteDescriptorSet{sType: vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, dstSet: d.plan_set,
+        descriptorCount: 1, descriptorType: vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, pBufferInfo: ?buffer};
+    d.commands.vkUpdateDescriptorSets(d.device, 1, ?write, 0, nil);
+    ret 1;
 }
 
 fun frame(d: *Device, f: *Frame) u1 {
@@ -395,6 +460,7 @@ fun destroy(d: *Device) {
         d.commands.vkDeviceWaitIdle(d.device);
         free(d, ?d.staging);
         free(d, ?d.scratch);
+        free(d, ?d.plans);
         trim(d, 0);
 
         var i: u32 = 0;
@@ -406,12 +472,19 @@ fun destroy(d: *Device) {
             i = i + 1;
         }
         i = 0;
-        for (i < PIPELINES) {
+        for (i < SHADERS) {
+            if (d.modules[i] != nil) { d.commands.vkDestroyShaderModule(d.device, d.modules[i], nil); }
+            i = i + 1;
+        }
+        i = 0;
+        for (i < PIPELINES * VARIANTS) {
             if (d.pipelines[i] != nil) { d.commands.vkDestroyPipeline(d.device, d.pipelines[i], nil); }
             i = i + 1;
         }
-        if (d.layout != nil)     { d.commands.vkDestroyPipelineLayout(d.device, d.layout, nil); }
-        if (d.set_layout != nil) { d.commands.vkDestroyDescriptorSetLayout(d.device, d.set_layout, nil); }
+        if (d.layout != nil)      { d.commands.vkDestroyPipelineLayout(d.device, d.layout, nil); }
+        if (d.set_layout != nil)  { d.commands.vkDestroyDescriptorSetLayout(d.device, d.set_layout, nil); }
+        if (d.plan_layout != nil) { d.commands.vkDestroyDescriptorSetLayout(d.device, d.plan_layout, nil); }
+        if (d.plan_pool != nil)   { d.commands.vkDestroyDescriptorPool(d.device, d.plan_pool, nil); }
         d.commands.vkDestroyDevice(d.device, nil);
     }
     if (d.instance != nil && d.api.vkDestroyInstance != nil) { d.api.vkDestroyInstance(d.instance, nil); }
@@ -722,13 +795,23 @@ fun begin(d: *Device) u1 {
     f.recording  = 1;
     f.sets       = 0;
     f.dispatches = 0;
-    f.pipeline   = PIPELINES;
+    f.pipeline   = PIPELINES * VARIANTS;
     f.bound      = nil;
     f.staged     = 0;
+    f.work       = 0;
     f.hazards    = Hazards{};
     ret 1;
 }
 
+# begin a frame, or keep the current one while it has room for a dispatch of so many multiplications
+fun ready(d: *Device, work: usize) u1 {
+    if (!begin(d)) { ret 0; }
+    val f: *Frame = ?d.frames[d.current];
+    if (f.dispatches < SUBMIT && (f.work == 0 || f.work + work <= BUDGET)) { ret 1; }
+    ret flush(d) && begin(d);
+}
+
+# wait for a submitted frame
 fun wait(d: *Device, f: *Frame) u1 {
     if (d.commands.vkWaitForFences(d.device, 1, ?f.fence, 1, FOREVER) != vk.SUCCESS) { ret 0; }
     if (d.commands.vkResetFences(d.device, 1, ?f.fence) != vk.SUCCESS)               { ret 0; }
@@ -871,6 +954,7 @@ fun opcode(op: B.Operation) u32 {
     if (sel op.maximum)       { ret L.MAXIMUM; }
     if (sel op.gather)        { ret L.GATHER; }
     if (sel op.scatter)       { ret L.SCATTER; }
+    if (B.convolution(op))    { ret L.CONVOLVE; }
     ret INVALID;
 }
 
@@ -941,8 +1025,9 @@ fun record(d: *Device, entry: u32, s: *L.Shape, a: *Allocation, b: *Allocation, 
     if (x > d.limits.maxComputeWorkGroupCount[0] || rows > d.limits.maxComputeWorkGroupCount[1] ||
         z > d.limits.maxComputeWorkGroupCount[2]) { ret 0; }
 
-    if (!begin(d))                                                            { ret 0; }
-    if (d.frames[d.current].dispatches == SUBMIT && (!flush(d) || !begin(d))) { ret 0; }
+    val number: u32         = variant(entry, s.types);
+    val code:   vk.Pipeline = pipeline(d, number);
+    if (code == nil || !ready(d, 0)) { ret 0; }
     var set: vk.DescriptorSet = cached(?d.frames[d.current], a.buffer, b.buffer, y.buffer);
     if (set == nil) {
         set = describe(d, a, b, y);
@@ -951,9 +1036,9 @@ fun record(d: *Device, entry: u32, s: *L.Shape, a: *Allocation, b: *Allocation, 
 
     val f: *Frame = ?d.frames[d.current];
     order(d, f, a.buffer, b.buffer, y.buffer);
-    if (f.pipeline != entry) {
-        d.commands.vkCmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.pipelines[entry]);
-        f.pipeline = entry;
+    if (f.pipeline != number) {
+        d.commands.vkCmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, code);
+        f.pipeline = number;
     }
     if (f.bound != set) {
         d.commands.vkCmdBindDescriptorSets(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.layout, 0, 1, ?set, 0, nil);
@@ -1057,15 +1142,20 @@ fun split(d: *Device, c: *B.Command, s: *L.Shape, a: *Allocation, b: *Allocation
     first.ystep  = 1;
     if (!spread(d, GENERAL, ?first, a, b, ?d.scratch, count * chunks)) { ret 0; }
 
+    ret fold(d, s, y, count, chunks);
+}
+
+# add the partial sums of every output in scratch, chunks neighbours each, and store them as s says
+fun fold(d: *Device, s: *L.Shape, y: *Allocation, count: usize, chunks: usize) u1 {
     var second: L.Shape = @s;
-    if (s.op == L.PRODUCT) { second.op = L.SUM; }
+    if (s.op != L.MAXIMUM) { second.op = L.SUM; }
     second.types = retype(retype(s.types, L.A, L.SINGLE), L.B, L.SINGLE);
     second.inner = chunks::u32;
     second.a     = 0;
-    second.a0    = first.y0;
-    second.a1    = first.y1;
-    second.a2    = first.y2;
-    second.a3    = first.y3;
+    second.a3    = chunks::u32;
+    second.a2    = second.a3 * s.d3;
+    second.a1    = second.a2 * s.d2;
+    second.a0    = second.a1 * s.d1;
     second.astep = 1;
     if (chunks < GROUP_INNER) {
         second.mode = L.ELEMENT;
@@ -1074,6 +1164,59 @@ fun split(d: *Device, c: *B.Command, s: *L.Shape, a: *Allocation, b: *Allocation
     second.mode  = L.GROUPED;
     second.chunk = chunks::u32;
     ret spread(d, GENERAL, ?second, ?d.scratch, ?d.scratch, y, count);
+}
+
+# run a round of a sweep, in as many dispatches as the device and a submission allow
+fun swept(d: *Device, p: *S.Plan, s: *L.Shape, a: *Allocation, b: *Allocation, y: *Allocation) u1 {
+    var most: usize = BUDGET / p.cost;
+    if (most == 0)                                          { most = 1; }
+    if (most > d.limits.maxComputeWorkGroupCount[0]::usize) { most = d.limits.maxComputeWorkGroupCount[0]::usize; }
+
+    var first: usize = 0;
+    for (first < p.total) {
+        var n: usize = p.total - first;
+        if (n > most) { n = most; }
+
+        val work: usize = n * p.cost;
+        if (!ready(d, work)) { ret 0; }
+        val f:     *Frame = ?d.frames[d.current];
+        val at:    usize  = (d.current::usize * SUBMIT::usize + f.dispatches::usize) * d.stride;
+        val plans: *u8    = d.plans.mapped;
+        p.sweep.first = first::u32;
+        memory.raw_copy(?plans[at], ?p.sweep, $size_of(L.Sweep));
+        f.work = f.work + work;
+        val offset: u32 = at::u32;
+        d.commands.vkCmdBindDescriptorSets(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.layout, 1, 1, ?d.plan_set, 1, ?offset);
+        if (!record(d, SWEEP + p.kernel, s, a, b, y, n::u32, 1, 1)) { ret 0; }
+        first = first + n;
+    }
+    ret 1;
+}
+
+# run a convolution as the product it is, or as a sweep whose long contractions pass through scratch
+fun convolve(d: *Device, c: *B.Command, s: *L.Shape, a: *Allocation, b: *Allocation, y: *Allocation) u1 {
+    var product: B.Command;
+    if (S.product(c, ?product)) { ret dispatch(d, ?product); }
+
+    var p: S.Plan;
+    if (!S.plan(c, ?p)) { ret 0; }
+    val chunks: usize = p.sweep.chunks::usize;
+    if (chunks == 1 && p.rounds == 1) { ret swept(d, ?p, s, a, b, y); }
+
+    val count: usize = B.count(c);
+    if (!reserve(d, count * chunks * WORD)) { ret 0; }
+    var partial: L.Shape = @s;
+    partial.types = retype(s.types, L.Y, L.SINGLE);
+    partial.alpha = scale(1.0, s.number);
+    partial.beta  = 0;
+    var r: usize = 0;
+    for (r < p.rounds) {
+        if (!swept(d, ?p, ?partial, a, b, ?d.scratch)) { ret 0; }
+        partial.beta   = partial.alpha;
+        p.sweep.origin = p.sweep.origin + p.sweep.chunk * p.sweep.chunks;
+        r              = r + 1;
+    }
+    ret fold(d, s, y, count, chunks);
 }
 
 # whether the row a product reads from view v for any output starts at a whole lot
@@ -1153,6 +1296,8 @@ fun dispatch(context: ptr, command: *B.Command) u1 {
         s.chunk = c.epsilon::f32:~u32;
         ret spread(d, GENERAL, ?s, a, b, y, count);
     }
+
+    if (B.convolution(c.op)) { ret convolve(d, c, ?s, a, b, y); }
 
     # packed activations are contiguous along the contraction
     val packed: u1 = B.packed(c.op);

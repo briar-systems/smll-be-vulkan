@@ -1,0 +1,245 @@
+# convolutions tiled like products, one workgroup per block of maps and places
+#
+# a slab of filters and of the source elements they meet is staged at a time, so no patch is ever stored
+
+use L: smll_be_vk.layout;
+use smll_be_vk.operand.barrier;
+use smll_be_vk.operand.group;
+use smll_be_vk.operand.lane;
+use smll_be_vk.operand.store_real;
+use W: smll_be_vk.walk;
+
+#[gpu.spec(0)]
+var block_m:  u32 = 64;
+#[gpu.spec(1)]
+var block_n:  u32 = 128;
+#[gpu.spec(2)]
+var block_k:  u32 = 8;
+#[gpu.spec(3)]
+var thread_m: u32 = 8;
+#[gpu.spec(4)]
+var thread_n: u32 = 4;
+
+# whether neighbouring invocations stage neighbouring contracted elements of the source, or else neighbouring places
+#[gpu.spec(5)]
+var deep: u32 = 0;
+
+val LOADS:  u32 = 4;     # elements of each slab an invocation stages at most
+val PAD:    u32 = 4;     # keeps the lanes that read together in separate banks
+val PANELS: u32 = 2112;  # words of both slabs in the largest blocking, eight by 128 and 128 with their padding
+
+#[gpu.shared]
+var panels: [PANELS]u32;
+
+rec Slabs {
+    a: [LOADS]f32;
+    b: [LOADS]f32;
+}
+
+# the places an invocation stages of a slab along the contraction
+rec Seats {
+    base: [LOADS]u32;
+    y:    [LOADS]i32;
+    x:    [LOADS]i32;
+    live: [LOADS]u32;
+}
+
+# where the next slab of each operand is read
+rec Cursor {
+    k: u32;
+    t: W.Tap;
+}
+
+fun filters($code: u32, p: L.Sweep, b: W.Part, base: u32, maps: u32, by: W.Tap, c: *Cursor, into: *Slabs) {
+    val at: u32 = base + c.t.deep * p.filter.deep + c.t.v * p.y.every * p.y.filter + c.t.u * p.x.every * p.x.filter;
+    var i:  u32 = 0;
+    for (i < block_m * block_k / L.THREADS) {
+        val m: u32 = (lane + i * L.THREADS) / block_k;
+        var w: f32 = 0.0;
+        if (c.k < b.last && m < maps) { w = W.filter(code, at + m * p.filter.free); }
+        into.a[i] = w;
+        i         = i + 1;
+    }
+    c.k = c.k + block_k;
+    c.t = W.after(b, c.t, by);
+}
+
+fun pixels($code: u32, p: L.Sweep, b: W.Part, at: W.Seat, by: W.Tap, c: *Cursor, into: *Slabs) {
+    var i: u32 = 0;
+    for (i < block_k * block_n / L.THREADS) {
+        val y: u32 = (at.y + c.t.v:~i32 * p.y.hop):~u32;
+        val x: u32 = (at.x + c.t.u:~i32 * p.x.hop):~u32;
+        var w: f32 = 0.0;
+        if (at.live != 0 && c.k < b.last && y < p.y.extent && x < p.x.extent) {
+            w = W.source(code, at.base + c.t.deep * p.source.deep + y * p.y.source + x * p.x.source);
+        }
+        into.b[i] = w;
+        c.k       = c.k + (L.THREADS + block_n - 1) / block_n;
+        c.t       = W.after(b, c.t, by);
+        i         = i + 1;
+    }
+}
+
+# as pixels, for the same contracted element at several places
+fun column($code: u32, p: L.Sweep, b: W.Part, at: *Seats, by: W.Tap, c: *Cursor, into: *Slabs) {
+    val depth: u32 = c.t.deep * p.source.deep;
+    var i:     u32 = 0;
+    for (i < block_k * block_n / L.THREADS) {
+        val y: u32 = (at.y[i] + c.t.v:~i32 * p.y.hop):~u32;
+        val x: u32 = (at.x[i] + c.t.u:~i32 * p.x.hop):~u32;
+        var w: f32 = 0.0;
+        if (at.live[i] != 0 && c.k < b.last && y < p.y.extent && x < p.x.extent) {
+            w = W.source(code, at.base[i] + depth + y * p.y.source + x * p.x.source);
+        }
+        into.b[i] = w;
+        i         = i + 1;
+    }
+    c.k = c.k + block_k;
+    c.t = W.after(b, c.t, by);
+}
+
+fun stage(from: *Slabs) {
+    val across: u32 = block_m + PAD;
+    val along:  u32 = block_n + PAD;
+    var t:      u32 = 0;
+    for (t < block_m * block_k / L.THREADS) {
+        val n: u32 = lane + t * L.THREADS;
+        panels[n % block_k * across + n / block_k] = from.a[t]:~u32;
+        t                                          = t + 1;
+    }
+    t = 0;
+    for (t < block_k * block_n / L.THREADS) {
+        val n:  u32 = lane + t * L.THREADS;
+        var c:  u32 = n % block_n;
+        var kk: u32 = n / block_n;
+        if (deep != 0) {
+            c  = n / block_k;
+            kk = n % block_k;
+        }
+        panels[block_k * across + kk * along + c] = from.b[t]:~u32;
+        t                                         = t + 1;
+    }
+}
+
+fun sweep($code: u32) {
+    val p:    L.Sweep = W.plan;
+    val area: u32     = p.planes * p.y.places * p.x.places;
+    val wide: u32     = (area + block_n - 1) / block_n;
+    val tall: u32     = (p.maps + block_m - 1) / block_m;
+    val i:    u32     = group[0] + p.first;
+    val n:    u32     = i % wide * block_n;
+    val m:    u32     = i / wide % tall * block_m;
+    val b:    W.Part  = W.part(p, i / wide / tall);
+
+    val tx:  u32 = lane % (block_n / thread_n);
+    val ty:  u32 = lane / (block_n / thread_n);
+    var acc: [L.THREAD_M * L.THREAD_N]f32;
+    if (b.k < b.last) {
+        val at:    W.Seat = W.seat(p, b, n + lane % block_n);
+        val maps:  u32    = p.maps - m;
+        val base:  u32    = p.filter.offset + b.group * p.filter.group + m * p.filter.free + b.y.first * p.y.filter + b.x.first * p.x.filter;
+        val by_a:  W.Tap  = W.tap(b, block_k);
+        var turn:  u32    = (L.THREADS + block_n - 1) / block_n;
+        var kb:    u32    = b.k + lane / block_n;
+        var seats: Seats;
+        if (deep != 0) {
+            turn = block_k;
+            kb   = b.k + lane % block_k;
+            var i: u32 = 0;
+            for (i < block_k * block_n / L.THREADS) {
+                val seat: W.Seat = W.seat(p, b, n + lane / block_k + i * (L.THREADS / block_k));
+                seats.base[i] = seat.base;
+                seats.y[i]    = seat.y;
+                seats.x[i]    = seat.x;
+                seats.live[i] = seat.live;
+                i             = i + 1;
+            }
+        }
+        val by_b: W.Tap  = W.tap(b, turn);
+        var ca:   Cursor = Cursor{k: b.k + lane % block_k, t: W.tap(b, b.k + lane % block_k)};
+        var cb:   Cursor = Cursor{k: kb, t: W.tap(b, kb)};
+        var next: Slabs;
+        filters(code, p, b, base, maps, by_a, ?ca, ?next);
+        if (deep != 0) { column(code, p, b, ?seats, by_b, ?cb, ?next); }
+        or             { pixels(code, p, b, at, by_b, ?cb, ?next); }
+        val across: u32 = block_m + PAD;
+        val along:  u32 = block_n + PAD;
+        var k:      u32 = b.k;
+        for (k < b.last) {
+            stage(?next);
+            barrier();
+            if (k + block_k < b.last) {
+                filters(code, p, b, base, maps, by_a, ?ca, ?next);
+                if (deep != 0) { column(code, p, b, ?seats, by_b, ?cb, ?next); }
+                or             { pixels(code, p, b, at, by_b, ?cb, ?next); }
+            }
+
+            var kk: u32 = 0;
+            for (kk < block_k) {
+                var left:  [L.THREAD_M]f32;
+                var right: [L.THREAD_N]f32;
+                var r:     u32 = 0;
+                for (r < thread_m) {
+                    left[r] = panels[kk * across + ty + r * (block_m / thread_m)]:~f32;
+                    r       = r + 1;
+                }
+                var c: u32 = 0;
+                for (c < thread_n) {
+                    right[c] = panels[block_k * across + kk * along + tx + c * (block_n / thread_n)]:~f32;
+                    c        = c + 1;
+                }
+                r = 0;
+                for (r < thread_m) {
+                    c = 0;
+                    for (c < thread_n) {
+                        acc[r * thread_n + c] = acc[r * thread_n + c] + left[r] * right[c];
+                        c                     = c + 1;
+                    }
+                    r = r + 1;
+                }
+                kk = kk + 1;
+            }
+            barrier();
+            k = k + block_k;
+        }
+    }
+
+    var c: u32 = 0;
+    for (c < thread_n) {
+        val j:    u32    = n + tx + c * (block_n / thread_n);
+        val spot: W.Spot = W.spot(p, b, j);
+        if (spot.live != 0) {
+            var r: u32 = 0;
+            for (r < thread_m) {
+                val at: u32 = m + ty + r * (block_m / thread_m);
+                if (at < p.maps) { store_real(spot.base + at * p.target.free, acc[r * thread_n + c]); }
+                r = r + 1;
+            }
+        }
+        c = c + 1;
+    }
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun single() {
+    sweep(L.SINGLE);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun half() {
+    sweep(L.HALF);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun bfloat() {
+    sweep(L.BFLOAT);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun mixed() {
+    sweep(L.MIXED);
+}

@@ -9,6 +9,14 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+### Added
+
+- Convolutions run in kernels of their own instead of through a matrix of patches, for the output, the image and the filters, in every real precision and in any mix of them ([#7](https://github.com/briar-systems/smll-be-vulkan/issues/7)). This needs SMLL at or after [44ba168](https://github.com/briar-systems/smll/commit/44ba1683a763a75fe3ec7679b54d1887f4ebdcf3).
+
+### Changed
+
+- A pipeline is built when a command first needs it. Opening a device is quicker, and the first use of each kernel takes longer where the driver has no cached build of it.
+
 ## [0.1.1] - 2026-12-22
 
 Makes text generation with dense weights faster. It works with SMLL 0.1.0.
