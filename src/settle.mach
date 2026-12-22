@@ -1,7 +1,6 @@
 # outputs of a product from the sums its cooperative matrices left in scratch, in single and padded to whole blocks
 #
-# a pass of its own, because a shader's barriers do not order a matrix it stores with what other invocations load
-# (briar-systems/mirl#1476), and a barrier between commands does
+# a pass of its own, which took no longer than settling within the shader that multiplies and leaves that one to the matrices
 
 use L: smll_be_vk.layout;
 use smll_be_vk.operand.element;
@@ -62,7 +61,6 @@ fun settle() {
     val y:  u32 = s.y + i0 * s.y0 + i1 * s.y1 + r * s.y2 + c * s.y3;
 
     val row: u32 = (z * whole(s.d2, s.ystep) + padded(r, s.d2, s.ystep)) * whole(s.d3, s.bias);
-    # these round in integers, as a driver may cut a cast to f16 off (briar-systems/mirl#1475)
     if (s.mode == L.PAIR) { store_pair(y, total(a, b, row, c), total(a, b, row, c + 1)); }
     or                    { store_real(y, total(a, b, row, c)); }
 }
