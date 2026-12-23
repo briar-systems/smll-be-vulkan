@@ -9,6 +9,8 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
 ### Changed
 
 - **Breaking:** the backend needs Mach 8.24.0, which fixes wrong code in optimized builds, and moves to SMLL 0.5, mach-std 11 and mach-vk 0.14. A project that depends on them moves with it.
