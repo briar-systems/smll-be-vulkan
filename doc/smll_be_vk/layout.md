@@ -37,8 +37,10 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `LARGE_DEEP` | `Blocking` | `Blocking{...}` |  |
 | `BROAD_DEEP` | `Blocking` | `Blocking{...}` |  |
 | `NARROW_DEEP` | `Blocking` | `Blocking{...}` |  |
-| `SINGLY` | `Blocking` | `Blocking{...}` | maps of an untiled sweep's invocation, which uses no other field |
+| `SINGLY` | `Blocking` | `Blocking{...}` | maps of an untiled sweep's invocation, which uses no other field except deep for summing a tap's channels first |
 | `FEWER` | `Blocking` | `Blocking{...}` |  |
+| `SINGLY_DEEP` | `Blocking` | `Blocking{...}` |  |
+| `FEWER_DEEP` | `Blocking` | `Blocking{...}` |  |
 | `HELD` | `u32` | `16` | elements of a row an invocation of the softmax kernels holds |
 | `STRIP` | `u32` | `HELD * GROUP` | elements of a row a workgroup of them holds |
 | `SCORES` | `u32` | `0` | what a row of the softmax kernels is |

@@ -36,7 +36,9 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | `MAXIMA` | `u32` | `8` | untiled, windows without weights |
 | `MEASURED` | `u32` | `9` |  |
 | `GIVEN` | `u32` | `10` |  |
-| `KERNELS` | `u32` | `11` |  |
+| `FEWER_DEEP` | `u32` | `11` | untiled, few maps, channels of a tap summed first |
+| `SINGLY_DEEP` | `u32` | `12` | untiled, one map, channels of a tap summed first |
+| `KERNELS` | `u32` | `13` |  |
 | `HELD` | `usize` | `33554432` | words of scratch held at once at most, 128 MiB of them |
 
 ## Types
