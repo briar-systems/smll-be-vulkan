@@ -847,7 +847,7 @@ fun open_with(loader: vk.GetInstanceProcAddr, cache_data: *u8, cache_bytes: usiz
         ret 0;
     }
 
-    @device = B.Device{context: d, supports: supports, biases: biases, allocate: allocate, release: release,
+    @device = B.Device{context: d, supports: supports, allocate: allocate, release: release,
         transfer: transfer, dispatch: dispatch, synchronize: sync, close: close};
     ret 1;
 }
@@ -1342,18 +1342,26 @@ fun stored(dtype: B.DType) u1 {
     ret !sel dtype.double;
 }
 
-fun supports(context: ptr, op: B.Operation, dtype: B.DType) u1 {
-    if (sel op.adam) {
-        val d: *Device = context;
-        ret sel dtype.single && d.limits.maxPerStageDescriptorStorageBuffers >= ADAM_BINDINGS;
-    }
-    if (sel dtype.int32 && B.floating_only(op)) { ret 0; }
-    ret stored(dtype) && opcode(op) != INVALID;
+fun stored_opt(o: opt[B.DType]) u1 {
+    if (sel o.some) { ret stored(o.some); }
+    ret 1;
 }
 
-# a convolution adds the bias to its sums whichever kernels compute them
-fun biases(context: ptr, op: B.Operation, dtype: B.DType) u1 {
-    ret sel op.conv_output || sel op.conv_image;
+fun supports(context: ptr, q: *B.Query) u1 {
+    if (q == nil)                                                                        { ret 0; }
+    if (!sel q.y.some)                                                                   { ret 0; }
+    if (!stored_opt(q.y) || !stored_opt(q.a) || !stored_opt(q.b) || !stored_opt(q.bias)) { ret 0; }
+    var i: usize = 0;
+    for (i < B.MORE) {
+        if (!stored_opt(q.more[i])) { ret 0; }
+        i = i + 1;
+    }
+    if (sel q.bias.some && !(sel q.op.conv_output || sel q.op.conv_image)) { ret 0; }
+    if (sel q.op.adam) {
+        val d: *Device = context;
+        ret d != nil && sel q.y.some.single && d.limits.maxPerStageDescriptorStorageBuffers >= ADAM_BINDINGS;
+    }
+    ret opcode(q.op) != INVALID;
 }
 
 fun opcode(op: B.Operation) u32 {
@@ -2196,15 +2204,55 @@ fun count_barrier(cmd: vk.CommandBuffer, src: u32, dst: u32, flags: u32, mc: u32
 }
 
 test adam_support_and_encoding {
-    var d: Device;
+    var d:   Device;
+    var bd:  B.Device     = B.Device{context: ?d, supports: supports};
+    val s:   opt[B.DType] = opt[B.DType].some{B.DType.single{}};
+    val h:   opt[B.DType] = opt[B.DType].some{B.DType.half{}};
+    val bf:  opt[B.DType] = opt[B.DType].some{B.DType.bfloat{}};
+    val f64: opt[B.DType] = opt[B.DType].some{B.DType.double{}};
+    val i32: opt[B.DType] = opt[B.DType].some{B.DType.int32{}};
+    val no:  opt[B.DType] = opt[B.DType].none{};
+
+    var q_adam: B.Query = B.Query{op: B.Operation.adam{}, y: s, a: s, more: [B.MORE]opt[B.DType]{s, s, no}};
+    var q_fill: B.Query = B.Query{op: B.Operation.fill{}, y: s};
+    var q_add:  B.Query = B.Query{op: B.Operation.add{}, y: s, a: s, b: s};
+
     d.limits.maxPerStageDescriptorStorageBuffers = 4;
-    if (supports(?d, B.Operation.adam{}, B.DType.single{}))                                                        { ret 1; }
-    if (!supports(?d, B.Operation.fill{}, B.DType.single{}) || !supports(?d, B.Operation.add{}, B.DType.single{})) { ret 2; }
+    if (B.supports(?bd, ?q_adam))                              { ret 1; }
+    if (!B.supports(?bd, ?q_fill) || !B.supports(?bd, ?q_add)) { ret 2; }
 
     d.limits.maxPerStageDescriptorStorageBuffers = 5;
-    if (!supports(?d, B.Operation.adam{}, B.DType.single{})) { ret 3; }
-    if (supports(?d, B.Operation.adam{}, B.DType.half{}) || supports(?d, B.Operation.adam{}, B.DType.bfloat{}) ||
-        supports(?d, B.Operation.adam{}, B.DType.double{}) || supports(?d, B.Operation.adam{}, B.DType.int32{})) { ret 4; }
+    if (!B.supports(?bd, ?q_adam)) { ret 3; }
+
+    var q_bad: B.Query = B.Query{op: B.Operation.adam{}, y: h, a: h, more: [B.MORE]opt[B.DType]{h, h, no}};
+    if (B.supports(?bd, ?q_bad)) { ret 4; }
+    q_bad = B.Query{op: B.Operation.adam{}, y: bf, a: bf, more: [B.MORE]opt[B.DType]{bf, bf, no}};
+    if (B.supports(?bd, ?q_bad)) { ret 22; }
+    q_bad = B.Query{op: B.Operation.adam{}, y: f64, a: f64, more: [B.MORE]opt[B.DType]{f64, f64, no}};
+    if (B.supports(?bd, ?q_bad)) { ret 23; }
+    q_bad = B.Query{op: B.Operation.adam{}, y: i32, a: i32, more: [B.MORE]opt[B.DType]{i32, i32, no}};
+    if (B.supports(?bd, ?q_bad)) { ret 24; }
+
+    var q_ok: B.Query = B.Query{op: B.Operation.adam{}, y: s, a: h, more: [B.MORE]opt[B.DType]{s, s, i32}};
+    if (!B.supports(?bd, ?q_ok)) { ret 25; }
+    q_ok = B.Query{op: B.Operation.adam{}, y: s, a: bf, more: [B.MORE]opt[B.DType]{s, s, i32}};
+    if (!B.supports(?bd, ?q_ok)) { ret 26; }
+
+    var q_dbl: B.Query = B.Query{op: B.Operation.copy{}, y: f64, a: s};
+    if (B.supports(?bd, ?q_dbl)) { ret 27; }
+    q_dbl = B.Query{op: B.Operation.copy{}, y: s, a: f64};
+    if (B.supports(?bd, ?q_dbl)) { ret 28; }
+    q_dbl = B.Query{op: B.Operation.add{}, y: s, a: s, b: f64};
+    if (B.supports(?bd, ?q_dbl)) { ret 29; }
+    q_dbl = B.Query{op: B.Operation.conv_output{}, y: s, a: s, b: s, bias: f64};
+    if (B.supports(?bd, ?q_dbl)) { ret 30; }
+    q_dbl = B.Query{op: B.Operation.adam{}, y: s, a: s, more: [B.MORE]opt[B.DType]{f64, s, no}};
+    if (B.supports(?bd, ?q_dbl)) { ret 31; }
+    q_dbl = B.Query{op: B.Operation.adam{}, y: s, a: s, more: [B.MORE]opt[B.DType]{s, f64, no}};
+    if (B.supports(?bd, ?q_dbl)) { ret 32; }
+    q_dbl = B.Query{op: B.Operation.adam{}, y: s, a: s, more: [B.MORE]opt[B.DType]{s, s, f64}};
+    if (B.supports(?bd, ?q_dbl)) { ret 33; }
+
     if ($size_of(L.Adam) > $size_of(L.Sweep)) { ret 5; }
 
     var y_buf: B.Buffer = B.Buffer{dtype: B.DType.single{}};
