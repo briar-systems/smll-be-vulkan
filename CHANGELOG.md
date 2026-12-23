@@ -11,6 +11,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ### Changed
 
+- **Breaking:** the backend needs Mach 8.24.0, which fixes wrong code in optimized builds, and moves to SMLL 0.5, mach-std 11 and mach-vk 0.14. A project that depends on them moves with it.
 - Convolutions with few filters in each group read the channels of a tap together where they lie closer than neighbouring pixels and cover at least 32 bytes, as with channels last. On a Radeon 8060S, 16 groups of 32 inputs to 4 outputs over 16 images of 112 by 112 take 8.5 ms instead of 139 in `single` and 3.9 instead of 39 in `half`. On an RTX 2080 SUPER they take 8.0 ms instead of 29 and 5.4 instead of 29. Dense images, depthwise convolutions and filter gradients take as long as before ([#24](https://github.com/briar-systems/smll-be-vulkan/issues/24)).
 
 ## [0.4.0] - 2026-12-22
