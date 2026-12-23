@@ -152,9 +152,9 @@ version = "^11.0.0"
 pin = "e0f0c11ebc45d0d873631be79ccfefc2a09d21bf"
 
 [dep.smll]
-git = "https://github.com/eppingtj/smll"
+git = "https://github.com/briar-systems/smll"
 version = "^0.6.0"
-pin = "ac6893a0531089d4abfddae6ae9ca4d7639545fb"
+pin = "9f4d8e553fcc6bc6025b22a337c9653dedb2be4a"
 
 [dep.vk]
 git = "https://github.com/briar-systems/mach-vk"
