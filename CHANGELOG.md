@@ -9,13 +9,15 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
 ### Added
 
 - `Operation.adam` runs fused Adam and AdamW updates and check passes in a single compute shader (`src/adam.mach`) for `single` state with `single`, `half` or `bfloat` gradients on devices where `maxPerStageDescriptorStorageBuffers` is at least 5 ([#34](https://github.com/briar-systems/smll-be-vulkan/issues/34), [smll#49](https://github.com/briar-systems/smll/issues/49)). Devices with 4 storage buffers per stage keep using the existing separate commands. On a Radeon 8060S, SmolLM2-135M optimizer time drops from 75.2 ms to 28.5 ms in `single` unclipped (84.5 ms to 38.0 ms with `opt.clip`) and from 79.8 ms to 32.6 ms in `half` unclipped (94.2 ms to 42.5 ms with `opt.clip`), optimizer peak memory drops from 1,566 MiB to 1,134 MiB in `single` and from 2,133 MiB to 1,647 MiB in `half`, and the `demo/vulkan` MLP training step drops from 0.278 ms to 0.174 ms.
 
 ### Changed
 
-- SMLL `main` commit `b744456` (which adds `Command.more`, `Operation.adam` and `kernel.adam`) is pinned until the next SMLL release ([#34](https://github.com/briar-systems/smll-be-vulkan/issues/34)).
+- SMLL 0.4.0 or later is required, which adds `Command.more`, `Operation.adam` and `kernel.adam` ([#34](https://github.com/briar-systems/smll-be-vulkan/issues/34)).
 
 ## [0.3.0] - 2026-12-22
 
