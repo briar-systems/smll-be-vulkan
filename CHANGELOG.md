@@ -11,7 +11,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ### Changed
 
-- Untiled convolutions where input channels lie closer together than neighbouring horizontal pixels run in specialized pipelines (`FEWER_DEEP` and `SINGLY_DEEP`, reusing `Blocking.deep` at `spec(5)`) that sum the channels of each tap 8 at a time across the four pixels of an invocation, while dense, depthwise, and `conv_filter` sweeps stay on the existing `W.tap` loop ([#24](https://github.com/briar-systems/smll-be-vulkan/issues/24)). On a Radeon 8060S (`RADV STRIX_HALO`), 16 groups of 32 to 4 outputs over 16 images of 112 by 112 with 3 by 3 filters and stride 2 drop from 138.8 ms to 8.4 ms in `single` (16.5×) and from 38.9 ms to 3.9 ms in `half` (9.9×); stride 1 at 56 by 56 drops from 27.3 ms to 3.7 ms in `single` and from 13.0 ms to 2.7 ms in `half`; depthwise and dense timings are unchanged.
+- Convolutions with few filters in each group read the channels of a tap together where they lie closer than neighbouring pixels and cover at least 32 bytes, as with channels last. On a Radeon 8060S, 16 groups of 32 inputs to 4 outputs over 16 images of 112 by 112 take 8.5 ms instead of 139 in `single` and 3.9 instead of 39 in `half`. On an RTX 2080 SUPER they take 8.0 ms instead of 29 and 5.4 instead of 29. Dense images, depthwise convolutions and filter gradients take as long as before ([#24](https://github.com/briar-systems/smll-be-vulkan/issues/24)).
 
 ## [0.4.0] - 2026-12-22
 
