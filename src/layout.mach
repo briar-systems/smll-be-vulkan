@@ -42,9 +42,11 @@ pub val LARGE_DEEP:  Blocking = Blocking{m: 128, n: 128, k: 8, rows: 8, cols: 8,
 pub val BROAD_DEEP:  Blocking = Blocking{m: 64, n: 128, k: 8, rows: 8, cols: 4, deep: 1};
 pub val NARROW_DEEP: Blocking = Blocking{m: 32, n: 128, k: 8, rows: 4, cols: 4, deep: 1};
 
-# maps of an untiled sweep's invocation, which uses no other field
-pub val SINGLY: Blocking = Blocking{m: 1};
-pub val FEWER:  Blocking = Blocking{m: 4};
+# maps of an untiled sweep's invocation, which uses no other field except deep for summing a tap's channels first
+pub val SINGLY:      Blocking = Blocking{m: 1};
+pub val FEWER:       Blocking = Blocking{m: 4};
+pub val SINGLY_DEEP: Blocking = Blocking{m: 1, deep: 1};
+pub val FEWER_DEEP:  Blocking = Blocking{m: 4, deep: 1};
 
 pub val HELD:  u32 = 16;            # elements of a row an invocation of the softmax kernels holds
 pub val STRIP: u32 = HELD * GROUP;  # elements of a row a workgroup of them holds

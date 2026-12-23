@@ -169,7 +169,9 @@ val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
     Entry{shader: THIN_MODULE, blocking: ?L.SINGLY, typed: 1},
     Entry{shader: POOL_MODULE, blocking: ?L.WINDOW_MAXIMA, typed: 1},
     Entry{shader: POOL_MODULE, blocking: ?L.WINDOW_MEASURED, typed: 1},
-    Entry{shader: POOL_MODULE, blocking: ?L.WINDOW_GIVEN, typed: 1, joins: 1}
+    Entry{shader: POOL_MODULE, blocking: ?L.WINDOW_GIVEN, typed: 1, joins: 1},
+    Entry{shader: THIN_MODULE, blocking: ?L.FEWER_DEEP, typed: 1},
+    Entry{shader: THIN_MODULE, blocking: ?L.SINGLY_DEEP, typed: 1}
 };
 # entry points of the typed kernels by storage code, with none for integers alone
 val STORED: [STORAGES]*u8 = [STORAGES]*u8{"single", "mixed", "half", "bfloat", "mixed"};
