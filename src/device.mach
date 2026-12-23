@@ -1439,12 +1439,12 @@ fun whole(x: f64) u1 {
 
 # integer arithmetic reproduces the host exactly when every value read is int32 and the scales are integers.
 # operations with fractional host results truncate only once on store, so they need unit scale and no accumulation
-fun integer(c: *B.Command) u1 {
-    if (!sel c.y.buffer.dtype.int32)                   { ret 0; }
-    if (!sel c.op.fill && !sel c.a.buffer.dtype.int32) { ret 0; }
-    if (reads_b(c.op) && !sel c.b.buffer.dtype.int32)  { ret 0; }
-    if (!whole(c.alpha) || !whole(c.beta))             { ret 0; }
-    ret closed(c.op) || (c.alpha == 1.0 && c.beta == 0.0);
+fun integer(op: B.Operation, c: *B.Command) u1 {
+    if (!sel c.y.buffer.dtype.int32)                 { ret 0; }
+    if (!sel op.fill && !sel c.a.buffer.dtype.int32) { ret 0; }
+    if (reads_b(op) && !sel c.b.buffer.dtype.int32)  { ret 0; }
+    if (!whole(c.alpha) || !whole(c.beta))           { ret 0; }
+    ret closed(op) || (c.alpha == 1.0 && c.beta == 0.0);
 }
 
 # scale bits in the encoding of the chosen arithmetic
@@ -1453,14 +1453,14 @@ fun scale(x: f64, number: u32) u32 {
     ret x::f32:~u32;
 }
 
-fun shape(c: *B.Command, a: *B.View, b: *B.View) L.Shape {
+fun shape(c: *B.Command, op: B.Operation, a: *B.View, b: *B.View) L.Shape {
     var number: u32 = L.REAL;
-    if (integer(c)) { number = L.INTEGER; }
+    if (integer(op, c)) { number = L.INTEGER; }
 
     var types: u32 = (input(a, ?c.y) << (L.A * L.TYPE_WIDTH)) | (input(b, ?c.y) << (L.B * L.TYPE_WIDTH)) |
         (storage(c.y.buffer.dtype) << (L.Y * L.TYPE_WIDTH));
     if (c.bias.buffer != nil) { types = types | (input(?c.bias, ?c.y) << (L.BIAS * L.TYPE_WIDTH)); }
-    ret L.Shape{op: opcode(c.op), types: types, number: number,
+    ret L.Shape{op: opcode(op), types: types, number: number,
         inner:  c.inner::u32, d0: c.dims[0]::u32, d1: c.dims[1]::u32, d2: c.dims[2]::u32, d3: c.dims[3]::u32,
         chunks: 1, alpha: scale(c.alpha, number), beta: scale(c.beta, number),
         a:      c.a.offset::u32, a0: c.a.strides[0]::u32, a1: c.a.strides[1]::u32, a2: c.a.strides[2]::u32, a3: c.a.strides[3]::u32, astep: c.a.step::u32,
@@ -1470,9 +1470,8 @@ fun shape(c: *B.Command, a: *B.View, b: *B.View) L.Shape {
 }
 
 # encode a fused Adam/AdamW command into uniform block parameters
-fun encode_adam(c: *B.Command) L.Adam {
-    val p:     *B.Adam = c.adam;
-    var limit: u32     = 0x7f800000;
+fun encode_adam(c: *B.Command, p: *B.Adam) L.Adam {
+    var limit: u32 = 0x7f800000;
     if (sel p.round.half)   { limit = 0x477ff000; }
     or (sel p.round.bfloat) { limit = 0x7f7f8000; }
     ret L.Adam{
@@ -1763,15 +1762,22 @@ fun rows(d: *Device, kind: u32, s: *L.Shape, a: *Allocation, b: *Allocation, y: 
     ret spread(d, entry + L.MEASURE, s, a, b, ?d.scratch, count * parts) && spread(d, entry + L.SETTLE, s, a, b, y, count * parts);
 }
 
+fun convolve_mode(target: B.ConvolveTarget) S.Mode {
+    if (sel target.output) { ret S.Mode.conv_output{}; }
+    or (sel target.image)  { ret S.Mode.conv_image{}; }
+    or (sel target.filter) { ret S.Mode.conv_filter{}; }
+}
+
 # run a convolution as the product it is, or as a sweep whose long contractions pass through scratch
 #
 # the maxima of windows are always a sweep
-fun convolve(d: *Device, c: *B.Command, s: *L.Shape, a: *Allocation, b: *Allocation, y: *Allocation) u1 {
+fun convolve(d: *Device, c: *B.Command, mode: S.Mode, k: *B.Convolution, s: *L.Shape, a: *Allocation, b: *Allocation, y: *Allocation) u1 {
     var product: B.Command;
-    if (S.product(c, ?product) && tiled(d, ?product)) { ret dispatch(d, ?product); }
+    if (sel mode.conv_output && S.product(c, B.ConvolveTarget.output{}, k, ?product) && tiled(d, ?product)) { ret dispatch(d, ?product); }
+    if (sel mode.conv_image && S.product(c, B.ConvolveTarget.image{}, k, ?product) && tiled(d, ?product))   { ret dispatch(d, ?product); }
 
     var p: S.Plan;
-    if (!S.plan(c, 1, ?p)) { ret 0; }
+    if (!S.plan(c, mode, k, 1, ?p)) { ret 0; }
     val bias:   *Allocation = bias_of(c);
     val chunks: usize       = p.sweep.chunks::usize;
     s.ystep = c.bias.strides[1]::u32;
@@ -1802,22 +1808,20 @@ fun paired(dims: [B.RANK]usize, channels_last: u1) B.View {
 }
 
 # run the gradient of an image from that of its greatest pixels, in ranges whose pairs of words fit the scratch buffer
-fun pool_grad(d: *Device, c: *B.Command, s: *L.Shape, a: *Allocation, b: *Allocation, y: *Allocation) u1 {
-    val k:       *B.Convolution = c.shape;
-    val dims:    [B.RANK]usize  = B.output_dims(k);
-    val windows: usize          = dims[0] * dims[1] * dims[2] * dims[3];
+fun pool_grad(d: *Device, c: *B.Command, k: *B.Convolution, s: *L.Shape, a: *Allocation, b: *Allocation, y: *Allocation) u1 {
+    val dims:    [B.RANK]usize = B.output_dims(k);
+    val windows: usize         = dims[0] * dims[1] * dims[2] * dims[3];
     if (windows > S.HELD / PAIR) {
-        var shapes: [2]B.Convolution;
-        var parts:  [2]B.Command;
-        val more:   u1 = S.halve(c, ?shapes[0], ?parts[0]);
+        var parts: [2]B.Command;
+        val more:  u1 = S.halve(c, k, ?parts[0]);
         ret dispatch(d, ?parts[0]) && (!more || dispatch(d, ?parts[1]));
     }
 
     # the greatest value of every window and the share of its gradient a tap receives
     val channeled: u1        = S.channeled(?c.a);
-    var measure:   B.Command = B.Command{op: B.Operation.pool_max{}, a: c.a, b: c.b, y: paired(dims, channeled), dims: dims, shape: k};
+    var measure:   B.Command = B.Command{kind: B.Kind.pool{B.Pool{target: B.PoolTarget.output{}, shape: @k}}, a: c.a, b: c.b, y: paired(dims, channeled), dims: dims};
     var p:         S.Plan;
-    if (!S.plan(?measure, PAIR, ?p)) { ret 0; }
+    if (!S.plan(?measure, S.Mode.pool_output{}, k, PAIR, ?p)) { ret 0; }
     p.kernel = S.MEASURED;
     val parts: usize = p.sweep.chunks::usize;
     var last:  usize = 0;
@@ -1839,7 +1843,7 @@ fun pool_grad(d: *Device, c: *B.Command, s: *L.Shape, a: *Allocation, b: *Alloca
     give.a        = paired(dims, channeled && parts == 1);
     give.a.offset = last;
     give.b        = c.a;
-    if (!S.plan(?give, PAIR, ?p)) { ret 0; }
+    if (!S.plan(?give, S.Mode.pool_image{}, k, PAIR, ?p)) { ret 0; }
     var image: L.Shape = @s;
     image.types = alone(s.types);
     ret swept(d, ?p, ?image, a, a, nil, y);
@@ -1891,7 +1895,7 @@ fun share(d: *Device, entry: u32, c: *B.Command, s: *L.Shape, a: *Allocation, b:
 # a product with the matrix first is the same product with it second, so the operand an axis of outputs shares comes first
 fun oriented(command: *B.Command) B.Command {
     var c: B.Command = @command;
-    if (sel c.op.product && c.a.strides[3] != 0 && c.b.strides[3] == 0) {
+    if (sel c.kind.contract && sel c.kind.contract.product && c.a.strides[3] != 0 && c.b.strides[3] == 0) {
         c.a = command.b;
         c.b = command.a;
     }
@@ -1949,8 +1953,8 @@ fun matrices(d: *Device, c: *B.Command, s: *L.Shape, size: *C.Size, way: u32, a:
 }
 
 # record a fused Adam/AdamW update or overflow check using the dedicated five-buffer layout
-fun dispatch_adam(d: *Device, c: *B.Command, count: usize) u1 {
-    if (d.adam_layout == nil || c.adam == nil || c.y.buffer == nil || c.a.buffer == nil ||
+fun dispatch_adam(d: *Device, c: *B.Command, p: *B.Adam, count: usize) u1 {
+    if (d.adam_layout == nil || c.y.buffer == nil || c.a.buffer == nil ||
         c.more[0].buffer == nil || c.more[1].buffer == nil) { ret 0; }
     if (!sel c.y.buffer.dtype.single || !sel c.more[0].buffer.dtype.single || !sel c.more[1].buffer.dtype.single) { ret 0; }
     if (!(sel c.a.buffer.dtype.single || sel c.a.buffer.dtype.half || sel c.a.buffer.dtype.bfloat))               { ret 0; }
@@ -2005,7 +2009,7 @@ fun dispatch_adam(d: *Device, c: *B.Command, count: usize) u1 {
     writes[ADAM_BINDINGS].descriptorType = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
     d.commands.vkUpdateDescriptorSets(d.device, ADAM_SLOTS, ?writes[0], 0, nil);
 
-    var params: L.Adam = encode_adam(c);
+    var params: L.Adam = encode_adam(c, p);
     val plans:  *u8    = d.plans.mapped;
     memory.raw_copy(?plans[at], ?params, $size_of(L.Adam));
 
@@ -2038,7 +2042,7 @@ fun dispatch(context: ptr, command: *B.Command) u1 {
     val c:      *B.Command = ?turned;
     val count:  usize      = B.count(c);
     if (count > INVALID::usize) { ret 0; }
-    if (sel c.op.adam)          { ret dispatch_adam(d, c, count); }
+    if (sel c.kind.adam)        { ret dispatch_adam(d, c, ?c.kind.adam, count); }
 
     # unused inputs bind the output so every binding names a live buffer
     var va: *B.View = ?c.y;
@@ -2049,73 +2053,107 @@ fun dispatch(context: ptr, command: *B.Command) u1 {
     val a: *Allocation = va.buffer.handle;
     val b: *Allocation = vb.buffer.handle;
 
-    var s:     L.Shape = shape(c, va, vb);
-    val inner: usize   = c.inner;
-    if (sel c.op.adaptive)     { s.chunk = c.epsilon::f32:~u32; }
-    if (sel c.op.softmax_grad) { ret rows(d, L.GRADIENT, ?s, a, b, y, count); }
-    if (sel c.op.softmax) {
-        s.chunk  = c.softmax.scale::f32:~u32;
+    val op:    B.Operation = B.operation(?c.kind);
+    var s:     L.Shape     = shape(c, op, va, vb);
+    val inner: usize       = c.inner;
+    if (sel c.kind.adaptive) {
+        s.chunk = c.kind.adaptive.epsilon::f32:~u32;
+        s.mode  = L.ELEMENT;
+        ret spread(d, GENERAL, ?s, a, b, y, ceil(count, L.GROUP::usize));
+    }
+    or (sel c.kind.softmax_grad) {
+        ret rows(d, L.GRADIENT, ?s, a, b, y, count);
+    }
+    or (sel c.kind.softmax) {
+        s.chunk  = c.kind.softmax.scale::f32:~u32;
         s.chunks = c.inner::u32;
-        if (c.softmax.visible < inner) { s.chunks = c.softmax.visible::u32; }
-        if (c.b.buffer != nil)         { ret rows(d, L.BIASED, ?s, a, b, y, count); }
+        if (c.kind.softmax.visible < inner) { s.chunks = c.kind.softmax.visible::u32; }
+        if (c.b.buffer != nil)              { ret rows(d, L.BIASED, ?s, a, b, y, count); }
 
         # without terms the storage of the scores alone picks the kernel
         s.types = alone(s.types);
         ret rows(d, L.SCORES, ?s, a, b, y, count);
     }
-    if (B.rowwise(c.op)) {
+    or (sel c.kind.norm) {
         s.mode  = L.ROW;
-        s.chunk = c.epsilon::f32:~u32;
+        s.chunk = c.kind.norm.epsilon::f32:~u32;
         ret spread(d, GENERAL, ?s, a, b, y, count);
     }
-
-    if (B.convolution(c.op))    { ret convolve(d, c, ?s, a, b, y); }
-    if (sel c.op.pool_max_grad) { ret pool_grad(d, c, ?s, a, b, y); }
-    if (sel c.op.pool_max) {
+    or (sel c.kind.entropy) {
+        s.mode = L.ROW;
+        ret spread(d, GENERAL, ?s, a, b, y, count);
+    }
+    or (sel c.kind.convolve) {
+        val cv: *B.Convolve = ?c.kind.convolve;
+        ret convolve(d, c, convolve_mode(cv.target), ?cv.shape, ?s, a, b, y);
+    }
+    or (sel c.kind.pool) {
+        val pool: *B.Pool = ?c.kind.pool;
+        if (sel pool.target.image) { ret pool_grad(d, c, ?pool.shape, ?s, a, b, y); }
         s.types = alone(s.types);
-        ret convolve(d, c, ?s, a, b, y);
+        ret convolve(d, c, S.Mode.pool_output{}, ?pool.shape, ?s, a, b, y);
     }
-    if (sel c.op.affine) { ret spread(d, AFFINE, ?s, a, b, y, ceil(count, L.GROUP::usize)); }
+    or (sel c.kind.affine) {
+        ret spread(d, AFFINE, ?s, a, b, y, ceil(count, L.GROUP::usize));
+    }
+    or (sel c.kind.contract) {
+        val is_product: u1 = sel c.kind.contract.product;
+        val packed:     u1 = !is_product;
+        if (packed) { s.astep = 1; }
+        val tiles: u1 = tiled(d, c);
 
-    # packed activations are contiguous along the contraction
-    val packed: u1 = B.packed(c.op);
-    if (packed) { s.astep = 1; }
+        # long products with few outputs spread across workgroups
+        if (is_product && inner >= GROUP_INNER && (!tiles || count < FEW_OUTPUTS)) {
+            if (inner <= VECTOR_CHUNK || count * L.GROUP::usize >= SPREAD) {
+                val entry: u32 = vectored(c);
+                if (entry != GENERAL) { ret share(d, entry, c, ?s, a, b, y); }
+            }
+            if (inner > CHUNK && count < FEW_OUTPUTS) { ret split(d, c, ?s, a, b, y, count); }
 
-    val folds: u1 = s.op == L.PRODUCT || s.op == L.SUM || s.op == L.MAXIMUM;
-    val tiles: u1 = (packed || s.op == L.PRODUCT) && tiled(d, c);
-
-    # long folds with few outputs, or reductions too long for one invocation, spread across workgroups
-    if (folds && inner >= GROUP_INNER && (s.op != L.PRODUCT || !tiles || count < FEW_OUTPUTS)) {
-        if (s.op == L.PRODUCT && (inner <= VECTOR_CHUNK || count * L.GROUP::usize >= SPREAD)) {
-            val entry: u32 = vectored(c);
-            if (entry != GENERAL) { ret share(d, entry, c, ?s, a, b, y); }
+            s.mode  = L.GROUPED;
+            s.chunk = s.inner;
+            ret spread(d, GENERAL, ?s, a, b, y, count);
         }
-        if (inner > CHUNK && count < FEW_OUTPUTS) { ret split(d, c, ?s, a, b, y, count); }
+        if (packed && !tiles) { ret share(d, PACKED, c, ?s, a, b, y); }
+        if (tiles) {
+            if (is_product && c.bias.buffer == nil) {
+                val size: *C.Size = C.shared(?d.matrices, c);
+                val way:  u32     = C.way(c, size);
+                if (way != C.NONE) { ret matrices(d, c, ?s, size, way, a, b, y); }
+            }
 
-        s.mode  = L.GROUPED;
-        s.chunk = s.inner;
-        ret spread(d, GENERAL, ?s, a, b, y, count);
-    }
-    if (packed && !tiles) { ret share(d, PACKED, c, ?s, a, b, y); }
-    if (tiles) {
-        if (s.op == L.PRODUCT && c.bias.buffer == nil) {
-            val size: *C.Size = C.shared(?d.matrices, c);
-            val way:  u32     = C.way(c, size);
-            if (way != C.NONE) { ret matrices(d, c, ?s, size, way, a, b, y); }
+            val batches: usize = c.dims[0] * c.dims[1];
+            var entry:   u32   = LARGE;
+            if (blocks(c, ?L.LARGE) * batches < LARGE_BLOCKS) { entry = SMALL; }
+            val k: *L.Blocking = ENTRIES[entry].blocking;
+
+            # a bias has one term for each row
+            s.ystep = c.bias.strides[2]::u32;
+            ret record(d, entry, ?s, a, b, bias_of(c), y, ceil(c.dims[3], k.n::usize)::u32, ceil(c.dims[2], k.m::usize)::u32, batches::u32, 0);
         }
-
-        val batches: usize = c.dims[0] * c.dims[1];
-        var entry:   u32   = LARGE;
-        if (blocks(c, ?L.LARGE) * batches < LARGE_BLOCKS) { entry = SMALL; }
-        val k: *L.Blocking = ENTRIES[entry].blocking;
-
-        # a bias has one term for each row
-        s.ystep = c.bias.strides[2]::u32;
-        ret record(d, entry, ?s, a, b, bias_of(c), y, ceil(c.dims[3], k.n::usize)::u32, ceil(c.dims[2], k.m::usize)::u32, batches::u32, 0);
+        s.mode = L.ELEMENT;
+        ret spread(d, GENERAL, ?s, a, b, y, ceil(count, L.GROUP::usize));
     }
+    or (sel c.kind.reduce) {
+        if (inner >= GROUP_INNER) {
+            if (inner > CHUNK && count < FEW_OUTPUTS) { ret split(d, c, ?s, a, b, y, count); }
 
-    s.mode = L.ELEMENT;
-    ret spread(d, GENERAL, ?s, a, b, y, ceil(count, L.GROUP::usize));
+            s.mode  = L.GROUPED;
+            s.chunk = s.inner;
+            ret spread(d, GENERAL, ?s, a, b, y, count);
+        }
+        s.mode = L.ELEMENT;
+        ret spread(d, GENERAL, ?s, a, b, y, ceil(count, L.GROUP::usize));
+    }
+    or (sel c.kind.indexed) {
+        s.mode = L.ELEMENT;
+        ret spread(d, GENERAL, ?s, a, b, y, ceil(count, L.GROUP::usize));
+    }
+    or (sel c.kind.pointwise) {
+        s.mode = L.ELEMENT;
+        ret spread(d, GENERAL, ?s, a, b, y, ceil(count, L.GROUP::usize));
+    }
+    ret 0;
 }
 
 fun complete(c: *vk.DeviceDispatch) u1 {
@@ -2167,19 +2205,20 @@ fun complete(c: *vk.DeviceDispatch) u1 {
 }
 
 test shape__tells_where_the_bias_lies {
-    var x:     B.Buffer  = B.Buffer{dtype: B.DType.half{}};
-    var y:     B.Buffer  = B.Buffer{dtype: B.DType.half{}};
-    var c:     B.Command = B.Command{op: B.Operation.conv_output{}, alpha: 1.0, a: B.View{buffer: ?x}, b: B.View{buffer: ?x}, y: B.View{buffer: ?y}};
-    val shift: u32       = L.BIAS * L.TYPE_WIDTH;
-    if (shape(?c, ?c.a, ?c.b).types >> shift != 0) { ret 1; }
+    var x:     B.Buffer    = B.Buffer{dtype: B.DType.half{}};
+    var y:     B.Buffer    = B.Buffer{dtype: B.DType.half{}};
+    var c:     B.Command   = B.Command{kind: B.Kind.convolve{B.Convolve{target: B.ConvolveTarget.output{}}}, alpha: 1.0, a: B.View{buffer: ?x}, b: B.View{buffer: ?x}, y: B.View{buffer: ?y}};
+    val op:    B.Operation = B.operation(?c.kind);
+    val shift: u32         = L.BIAS * L.TYPE_WIDTH;
+    if (shape(?c, op, ?c.a, ?c.b).types >> shift != 0) { ret 1; }
 
     var w: B.Buffer = B.Buffer{dtype: B.DType.bfloat{}};
     c.bias = B.View{buffer: ?w, offset: 5};
-    if (shape(?c, ?c.a, ?c.b).types >> shift != L.BFLOAT || shape(?c, ?c.a, ?c.b).bias != 5) { ret 2; }
+    if (shape(?c, op, ?c.a, ?c.b).types >> shift != L.BFLOAT || shape(?c, op, ?c.a, ?c.b).bias != 5) { ret 2; }
 
     # in the buffer the command writes, its words are shared
     c.bias.buffer = ?y;
-    if (shape(?c, ?c.a, ?c.b).types >> shift != (L.HALF | L.ALIASED)) { ret 3; }
+    if (shape(?c, op, ?c.a, ?c.b).types >> shift != (L.HALF | L.ALIASED)) { ret 3; }
 }
 
 test variant__picks_the_kernel_of_one_input {
@@ -2264,7 +2303,7 @@ test adam_support_and_encoding {
         scale: 2.0, penalty: 0.1, keep: 0.99, beta1: 0.9, beta2: 0.999, step: 0.001, epsilon: 1e-8, round: B.DType.half{}
     };
     var c: B.Command = B.Command{
-        op:   B.Operation.adam{},
+        kind: B.Kind.adam{p},
         a:    B.View{buffer: ?g_buf, offset: 41, strides: [4]usize{120, 40, 10, 2}},
         y:    B.View{buffer: ?y_buf, offset: 11, strides: [4]usize{60, 20, 5, 1}},
         more: [B.MORE]B.View{
@@ -2272,11 +2311,10 @@ test adam_support_and_encoding {
             B.View{buffer: ?v_buf, offset: 31, strides: [4]usize{68, 22, 7, 1}},
             B.View{}
         },
-        dims: [4]usize{2, 3, 4, 5},
-        adam: ?p
+        dims: [4]usize{2, 3, 4, 5}
     };
 
-    var e: L.Adam = encode_adam(?c);
+    var e: L.Adam = encode_adam(?c, ?p);
     if (e.d0 != 2 || e.d1 != 3 || e.d2 != 4 || e.d3 != 5)                                           { ret 6; }
     if (e.y != 11 || e.y0 != 60 || e.y1 != 20 || e.y2 != 5 || e.y3 != 1)                            { ret 7; }
     if (e.m != 21 || e.m0 != 64 || e.m1 != 21 || e.m2 != 6 || e.m3 != 1)                            { ret 8; }
@@ -2289,20 +2327,25 @@ test adam_support_and_encoding {
     if (e.check != 0 || e.grad != L.SINGLE || e.limit != 0x477ff000)                                { ret 15; }
 
     c.more[2] = B.View{buffer: ?f_buf, offset: 7};
-    e         = encode_adam(?c);
+    e         = encode_adam(?c, ?p);
     if (e.check != 1 || e.flag != 7) { ret 16; }
 
+    # mutating the caller's Adam record does not mutate the command's by-value payload
     p.round = B.DType.bfloat{};
-    if (encode_adam(?c).limit != 0x7f7f8000) { ret 17; }
+    if (sel c.kind.adam) {
+        if (!sel c.kind.adam.round.half) { ret 34; }
+    }
+    or                                           { ret 35; }
+    if (encode_adam(?c, ?p).limit != 0x7f7f8000) { ret 17; }
     p.round = B.DType.single{};
-    if (encode_adam(?c).limit != 0x7f800000) { ret 18; }
+    if (encode_adam(?c, ?p).limit != 0x7f800000) { ret 18; }
     p.round = B.DType.double{};
-    if (encode_adam(?c).limit != 0x7f800000) { ret 19; }
+    if (encode_adam(?c, ?p).limit != 0x7f800000) { ret 19; }
 
     g_buf.dtype = B.DType.half{};
-    if (encode_adam(?c).grad != L.HALF) { ret 20; }
+    if (encode_adam(?c, ?p).grad != L.HALF) { ret 20; }
     g_buf.dtype = B.DType.bfloat{};
-    if (encode_adam(?c).grad != L.BFLOAT) { ret 21; }
+    if (encode_adam(?c, ?p).grad != L.BFLOAT) { ret 21; }
 }
 
 test order_many_tracks_multi_output_hazards {

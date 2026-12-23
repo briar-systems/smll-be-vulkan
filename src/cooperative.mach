@@ -348,7 +348,7 @@ test shared__is_the_format_of_both_operands {
 
 # a dense product of rows by inner times inner by cols, the second operand with its elements side by side along the contraction
 fun dense(a: *B.Buffer, b: *B.Buffer, y: *B.Buffer, rows: usize, inner: usize, cols: usize) B.Command {
-    ret B.Command{op: B.Operation.product{}, dims: [B.RANK]usize{1, 1, rows, cols}, inner: inner, alpha: 1.0,
+    ret B.Command{kind: B.Kind.contract{B.Contraction.product{}}, dims: [B.RANK]usize{1, 1, rows, cols}, inner: inner, alpha: 1.0,
         a: B.View{buffer: a, strides: [B.RANK]usize{0, 0, inner, 0}, step: 1},
         b: B.View{buffer: b, strides: [B.RANK]usize{0, 0, 0, inner}, step: 1},
         y: B.View{buffer: y, strides: [B.RANK]usize{0, 0, cols, 1}}};
