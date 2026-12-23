@@ -10,6 +10,7 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 
 | Type | | |
 | :--- | :--- | :--- |
+| [`Mode`](#mode) | `tag` | which convolution or pooling sweep a command lowers to |
 | [`Plan`](#plan) | `rec` | how a sweep is divided among workgroups |
 
 | Functions | |
@@ -42,6 +43,28 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | `HELD` | `usize` | `33554432` | words of scratch held at once at most, 128 MiB of them |
 
 ## Types
+
+### Mode
+
+```mach
+pub tag Mode: u8 {
+    conv_output;
+    conv_image;
+    conv_filter;
+    pool_output;
+    pool_image;
+}
+```
+
+which convolution or pooling sweep a command lowers to
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `conv_output` |  | output channels from an image in a and filters in b |
+| `conv_image` |  | gradient of the image from an output in a and filters in b |
+| `conv_filter` |  | gradient of the filters from an image in a and an output in b |
+| `pool_output` |  | greatest pixel of every window over an image in a |
+| `pool_image` |  | gradient of the image from that of its greatest pixels |
 
 ### Plan
 
@@ -82,7 +105,7 @@ whether the channels of a pixel lie closer together than its neighbours
 ### plan
 
 ```mach
-pub fun plan(c: *smll.backend.Command, wide: usize, p: *Plan) u1
+pub fun plan(c: *smll.backend.Command, mode: Mode, k: *smll.backend.Convolution, wide: usize, p: *Plan) u1
 ```
 
 divide a convolution command, or a pass of a pooling command, among workgroups
@@ -90,6 +113,8 @@ divide a convolution command, or a pass of a pooling command, among workgroups
 | Parameter | |
 | :--- | :--- |
 | `c` | validated command, a pooling command being a pass as lower takes it |
+| `mode` | sweep mode matching the command |
+| `k` | convolution or pooling shape of the command |
 | `wide` | words of scratch each partial result takes |
 | `p` | receives the plan on success |
 | **returns** | 1, or 0 when positions or workgroups cannot be counted in a word |
@@ -97,7 +122,7 @@ divide a convolution command, or a pass of a pooling command, among workgroups
 ### product
 
 ```mach
-pub fun product(c: *smll.backend.Command, p: *smll.backend.Command) u1
+pub fun product(c: *smll.backend.Command, target: smll.backend.ConvolveTarget, k: *smll.backend.Convolution, p: *smll.backend.Command) u1
 ```
 
 rewrite a convolution of single taps in place as the product it is, one for every group and batch
@@ -107,13 +132,15 @@ a product reads its operands more directly, but each covers the pixels of one im
 | Parameter | |
 | :--- | :--- |
 | `c` | validated convolution command |
+| `target` | operand the convolution writes |
+| `k` | convolution shape of the command |
 | `p` | receives the product |
 | **returns** | whether it was rewritten |
 
 ### halve
 
 ```mach
-pub fun halve(c: *smll.backend.Command, shapes: *smll.backend.Convolution, parts: *smll.backend.Command) u1
+pub fun halve(c: *smll.backend.Command, k: *smll.backend.Convolution, parts: *smll.backend.Command) u1
 ```
 
 divide the gradient of an image among two ranges of its windows, to run one after the other
@@ -123,8 +150,8 @@ keeps what the first left. it writes only the pixels its windows can reach, and 
 
 | Parameter | |
 | :--- | :--- |
-| `c` | validated pool_max_grad command of two windows or more |
-| `shapes` | pointer to two, receiving the windows of both ranges, which the commands refer to |
-| `parts` | pointer to two, receiving both commands |
+| `c` | validated pool_image command of two windows or more |
+| `k` | pooling shape of the command |
+| `parts` | pointer to two, receiving both commands with their shapes by value |
 | **returns** | whether there is a second one |
 

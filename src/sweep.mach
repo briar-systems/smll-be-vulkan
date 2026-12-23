@@ -49,6 +49,21 @@ val JOINS: usize = 256;
 # words of scratch held at once at most, 128 MiB of them
 pub val HELD: usize = 33554432;
 
+# which convolution or pooling sweep a command lowers to
+# ---
+# conv_output: output channels from an image in a and filters in b
+# conv_image:  gradient of the image from an output in a and filters in b
+# conv_filter: gradient of the filters from an image in a and an output in b
+# pool_output: greatest pixel of every window over an image in a
+# pool_image:  gradient of the image from that of its greatest pixels
+pub tag Mode: u8 {
+    conv_output;
+    conv_image;
+    conv_filter;
+    pool_output;
+    pool_image;
+}
+
 val INT32:  usize = 0x7fffffff;
 val UINT32: usize = 0xffffffff;
 
@@ -115,9 +130,14 @@ fun given(extent: usize, stride: usize, taps: usize, pitch: usize, before: usize
     ret a;
 }
 
-# whether the places of a command lie over the image, reading the windows or outputs that meet it
-fun returning(op: B.Operation) u1 {
-    ret sel op.conv_image || sel op.pool_max_grad;
+# whether the places of a sweep lie over the image, reading the windows or outputs that meet it
+fun returning(mode: Mode) u1 {
+    ret sel mode.conv_image || sel mode.pool_image;
+}
+
+# whether a sweep pools windows without weights
+fun pooling(mode: Mode) u1 {
+    ret sel mode.pool_output || sel mode.pool_image;
 }
 
 fun walk(v: *B.View, group: usize, free: usize, deep: usize) L.Walk {
@@ -125,17 +145,17 @@ fun walk(v: *B.View, group: usize, free: usize, deep: usize) L.Walk {
 }
 
 # point a sweep at the operand its command writes
-fun aim(s: *L.Sweep, c: *B.Command, y: *B.View) {
-    s.target   = target(c.op, c.shape, y);
+fun aim(s: *L.Sweep, mode: Mode, k: *B.Convolution, y: *B.View) {
+    s.target   = target(mode, k, y);
     s.y.target = y.strides[2]::u32;
     s.x.target = y.strides[3]::u32;
 }
 
-# walk of the operand a command writes
-fun target(op: B.Operation, k: *B.Convolution, y: *B.View) L.Walk {
+# walk of the operand a sweep writes
+fun target(mode: Mode, k: *B.Convolution, y: *B.View) L.Walk {
     val s: *usize = ?y.strides[0];
-    if (sel op.conv_filter) { ret walk(y, s[0] * k.outputs, s[0], s[1]); }
-    if (returning(op))      { ret walk(y, s[1] * k.inputs, s[1], s[0]); }
+    if (sel mode.conv_filter) { ret walk(y, s[0] * k.outputs, s[0], s[1]); }
+    if (returning(mode))      { ret walk(y, s[1] * k.inputs, s[1], s[0]); }
     ret walk(y, s[1] * k.outputs, s[1], s[0]);
 }
 
@@ -148,23 +168,21 @@ pub fun channeled(v: *B.View) u1 {
 #
 # the places and maps of a filter gradient share what they read, so there it pays only for groups of few channels, whose
 # maps one invocation settles
-fun woven(c: *B.Command) u1 {
-    val k: *B.Convolution = c.shape;
-    if (sel c.op.pool_max_grad) { ret channeled(?c.b); }
-    if (sel c.op.conv_filter)   { ret channeled(?c.a) && k.inputs < LINE && k.outputs <= L.FEWER.m::usize; }
+fun woven(c: *B.Command, mode: Mode, k: *B.Convolution) u1 {
+    if (sel mode.pool_image)  { ret channeled(?c.b); }
+    if (sel mode.conv_filter) { ret channeled(?c.a) && k.inputs < LINE && k.outputs <= L.FEWER.m::usize; }
     ret channeled(?c.a);
 }
 
 # the sweep a command describes, not yet divided among workgroups
 #
-# a pooling command here is one pass, whose second operand lies like the one it writes. pool_max reads an image in a.
-# pool_max_grad reads in a what the windows give, laid out as their outputs
-fun lower(c: *B.Command) L.Sweep {
-    val k: *B.Convolution = c.shape;
-    val a: *usize         = ?c.a.strides[0];
-    val b: *usize         = ?c.b.strides[0];
-    var s: L.Sweep        = L.Sweep{groups: k.groups::u32, chunks: 1};
-    if (sel c.op.conv_output || sel c.op.pool_max) {
+# a pooling command here is one pass, whose second operand lies like the one it writes. pool_output reads an image in a.
+# pool_image reads in a what the windows give, laid out as their outputs
+fun lower(c: *B.Command, mode: Mode, k: *B.Convolution) L.Sweep {
+    val a: *usize  = ?c.a.strides[0];
+    val b: *usize  = ?c.b.strides[0];
+    var s: L.Sweep = L.Sweep{groups: k.groups::u32, chunks: 1};
+    if (sel mode.conv_output || sel mode.pool_output) {
         s.maps   = k.outputs::u32;
         s.planes = k.batch::u32;
         s.depth  = k.inputs::u32;
@@ -173,7 +191,7 @@ fun lower(c: *B.Command) L.Sweep {
         s.source = walk(?c.a, a[1] * k.inputs, a[0], a[1]);
         s.filter = walk(?c.b, b[0] * k.outputs, b[0], b[1]);
     }
-    or (returning(c.op)) {
+    or (returning(mode)) {
         s.maps   = k.inputs::u32;
         s.planes = k.batch::u32;
         s.depth  = k.outputs::u32;
@@ -191,10 +209,10 @@ fun lower(c: *B.Command) L.Sweep {
         s.source = walk(?c.a, a[1] * k.inputs, a[1], a[0]);
         s.filter = walk(?c.b, b[1] * k.outputs, b[1], b[0]);
     }
-    if (B.pooling(c.op)) {
+    if (pooling(mode)) {
         s.filter = walk(?c.b, b[1], b[0], 0);
     }
-    if (sel c.op.pool_max_grad) {
+    if (sel mode.pool_image) {
         s.y = given(k.height, k.stride_y, k.taps_y, k.pitch_y, k.top, k.rows, c.a.strides[2]);
         s.x = given(k.width, k.stride_x, k.taps_x, k.pitch_x, k.left, k.cols, c.a.strides[3]);
     }
@@ -204,8 +222,8 @@ fun lower(c: *B.Command) L.Sweep {
     }
     s.y.filter = c.b.strides[2]::u32;
     s.x.filter = c.b.strides[3]::u32;
-    s.woven    = woven(c)::u32;
-    aim(?s, c, ?c.y);
+    s.woven    = woven(c, mode, k)::u32;
+    aim(?s, mode, k, ?c.y);
     ret s;
 }
 
@@ -231,8 +249,8 @@ fun fits(places: usize, step: usize, taps: usize, hop: usize, before: usize, ext
 #
 # partial maxima are all held at once, and where they would take too much an invocation reads a whole window. a pixel is
 # in few windows, or in windows so large that their maxima cost more, so its shares are never divided
-fun shares(c: *B.Command, inner: usize, parts: usize, wide: usize) usize {
-    if (sel c.op.pool_max_grad) { ret 1; }
+fun shares(c: *B.Command, mode: Mode, inner: usize, parts: usize, wide: usize) usize {
+    if (sel mode.pool_image) { ret 1; }
     var n: usize = least(parts, JOINS);
     if (ceil(inner, MOST) > n)               { n = ceil(inner, MOST); }
     if (n * wide + wide > HELD / B.count(c)) { ret 1; }
@@ -242,16 +260,17 @@ fun shares(c: *B.Command, inner: usize, parts: usize, wide: usize) usize {
 # divide a convolution command, or a pass of a pooling command, among workgroups
 # ---
 # c:    validated command, a pooling command being a pass as lower takes it
+# mode: sweep mode matching the command
+# k:    convolution or pooling shape of the command
 # wide: words of scratch each partial result takes
 # p:    receives the plan on success
 # ret:  1, or 0 when positions or workgroups cannot be counted in a word
-pub fun plan(c: *B.Command, wide: usize, p: *Plan) u1 {
-    val k: *B.Convolution = c.shape;
+pub fun plan(c: *B.Command, mode: Mode, k: *B.Convolution, wide: usize, p: *Plan) u1 {
     if (!fits(k.rows, k.stride_y, k.taps_y, k.pitch_y, k.top, k.height) || !fits(k.cols, k.stride_x, k.taps_x, k.pitch_x, k.left, k.width)) {
         ret 0;
     }
 
-    p.sweep  = lower(c);
+    p.sweep  = lower(c, mode, k);
     p.rounds = 1;
     val s: *L.Sweep = ?p.sweep;
 
@@ -276,7 +295,7 @@ pub fun plan(c: *B.Command, wide: usize, p: *Plan) u1 {
         }
 
         # the places of a filter are its few taps, so the source lies along the contraction
-        if (sel c.op.conv_filter) { p.kernel = p.kernel + LARGE_DEEP; }
+        if (sel mode.conv_filter) { p.kernel = p.kernel + LARGE_DEEP; }
         maps   = tile.m::usize;
         places = tile.n::usize;
         held   = 1;
@@ -286,8 +305,8 @@ pub fun plan(c: *B.Command, wide: usize, p: *Plan) u1 {
         p.kernel = FEWER;
         maps     = L.FEWER.m::usize;
     }
-    if (sel c.op.pool_max)      { p.kernel = MAXIMA; }
-    if (sel c.op.pool_max_grad) { p.kernel = GIVEN; }
+    if (sel mode.pool_output) { p.kernel = MAXIMA; }
+    if (sel mode.pool_image)  { p.kernel = GIVEN; }
 
     # channels closer than neighbouring positions, and enough of them, are read together
     if (s.depth > 1 && s.source.deep < s.x.source && s.depth::usize * s.source.deep::usize * B.size(c.a.buffer.dtype) >= REACH) {
@@ -303,7 +322,7 @@ pub fun plan(c: *B.Command, wide: usize, p: *Plan) u1 {
         val wanted: usize = least(ceil(BUSY * held, units), ceil(inner, worth));
         if (wanted > parts) { parts = wanted; }
     }
-    if (B.pooling(c.op)) { parts = shares(c, inner, parts, wide); }
+    if (pooling(mode)) { parts = shares(c, mode, inner, parts, wide); }
 
     # whole slabs, but for the last
     val slab:  usize = L.BLOCK_K::usize;
@@ -311,8 +330,8 @@ pub fun plan(c: *B.Command, wide: usize, p: *Plan) u1 {
     parts = ceil(inner, chunk);
     var chunks: usize = parts;
     if (parts > 1) {
-        if (!B.pooling(c.op)) { chunks = least(parts, HELD / B.count(c)); }
-        if (chunks == 0)      { chunks = 1; }
+        if (!pooling(mode)) { chunks = least(parts, HELD / B.count(c)); }
+        if (chunks == 0)    { chunks = 1; }
         p.rounds = ceil(parts, chunks);
 
         # partial results of one element are neighbours, for the pass that joins them
@@ -321,7 +340,7 @@ pub fun plan(c: *B.Command, wide: usize, p: *Plan) u1 {
         sums.strides[2] = sums.strides[3] * c.dims[3];
         sums.strides[1] = sums.strides[2] * c.dims[2];
         sums.strides[0] = sums.strides[1] * c.dims[1];
-        aim(s, c, ?sums);
+        aim(s, mode, k, ?sums);
         s.part = wide::u32;
     }
     if (units > UINT32 / chunks) { ret 0; }
@@ -336,12 +355,13 @@ pub fun plan(c: *B.Command, wide: usize, p: *Plan) u1 {
 #
 # a product reads its operands more directly, but each covers the pixels of one image, so small images stay a sweep
 # ---
-# c:   validated convolution command
-# p:   receives the product
-# ret: whether it was rewritten
-pub fun product(c: *B.Command, p: *B.Command) u1 {
-    val k: *B.Convolution = c.shape;
-    if (sel c.op.conv_filter || B.pooling(c.op))                                                  { ret 0; }
+# c:      validated convolution command
+# target: operand the convolution writes
+# k:      convolution shape of the command
+# p:      receives the product
+# ret:    whether it was rewritten
+pub fun product(c: *B.Command, target: B.ConvolveTarget, k: *B.Convolution, p: *B.Command) u1 {
+    if (sel target.filter)                                                                        { ret 0; }
     if (k.taps_y != 1 || k.taps_x != 1 || k.stride_y != 1 || k.stride_x != 1)                     { ret 0; }
     if (k.top != 0 || k.left != 0 || k.rows != k.height || k.cols != k.width)                     { ret 0; }
     if (c.a.strides[2] != c.a.strides[3] * k.width || c.y.strides[2] != c.y.strides[3] * k.width) { ret 0; }
@@ -351,7 +371,7 @@ pub fun product(c: *B.Command, p: *B.Command) u1 {
     var depth: usize  = k.inputs;
     var free:  usize  = f[0];
     var step:  usize  = f[1];
-    if (sel c.op.conv_image) {
+    if (sel target.image) {
         maps  = k.inputs;
         depth = k.outputs;
         free  = f[1];
@@ -361,8 +381,7 @@ pub fun product(c: *B.Command, p: *B.Command) u1 {
     if (maps <= L.NARROW.m::usize || pixels < PIXELS) { ret 0; }
 
     @p          = @c;
-    p.op        = B.Operation.product{};
-    p.shape     = nil;
+    p.kind      = B.Kind.contract{B.Contraction.product{}};
     p.dims      = [B.RANK]usize{k.groups, k.batch, maps, pixels};
     p.inner     = depth;
     p.a         = B.View{buffer: c.b.buffer, offset: c.b.offset, strides: [B.RANK]usize{f[0] * k.outputs, 0, free, 0}, step: step};
@@ -383,17 +402,16 @@ fun shift(v: *B.View, axis: usize, n: usize) {
 # ranges of images or channels write apart. ranges of rows or columns add to the pixels where they meet, so the second
 # keeps what the first left. it writes only the pixels its windows can reach, and there may be none
 # ---
-# c:      validated pool_max_grad command of two windows or more
-# shapes: pointer to two, receiving the windows of both ranges, which the commands refer to
-# parts:  pointer to two, receiving both commands
-# ret:    whether there is a second one
-pub fun halve(c: *B.Command, shapes: *B.Convolution, parts: *B.Command) u1 {
-    val k:      *B.Convolution = c.shape;
-    var first:  B.Convolution  = @k;
-    var second: B.Convolution  = @k;
-    var rest:   B.Command      = @c;
-    var axis:   usize          = 0;
-    var n:      usize          = k.batch / 2;
+# c:     validated pool_image command of two windows or more
+# k:     pooling shape of the command
+# parts: pointer to two, receiving both commands with their shapes by value
+# ret:   whether there is a second one
+pub fun halve(c: *B.Command, k: *B.Convolution, parts: *B.Command) u1 {
+    var first:  B.Convolution = @k;
+    var second: B.Convolution = @k;
+    var rest:   B.Command     = @c;
+    var axis:   usize         = 0;
+    var n:      usize         = k.batch / 2;
     if (k.batch > 1) {
         first.batch  = n;
         second.batch = k.batch - n;
@@ -435,14 +453,12 @@ pub fun halve(c: *B.Command, shapes: *B.Convolution, parts: *B.Command) u1 {
     shift(?rest.a, axis, cut);
     shift(?rest.y, axis, cut);
 
-    shapes[0]      = first;
-    shapes[1]      = second;
-    parts[0]       = @c;
-    parts[0].dims  = B.image_dims(?first);
-    parts[0].shape = ?shapes[0];
-    parts[1]       = rest;
-    parts[1].dims  = B.image_dims(?second);
-    parts[1].shape = ?shapes[1];
+    parts[0]      = @c;
+    parts[0].dims = B.image_dims(?first);
+    parts[0].kind = B.Kind.pool{B.Pool{target: B.PoolTarget.image{}, shape: first}};
+    parts[1]      = rest;
+    parts[1].dims = B.image_dims(?second);
+    parts[1].kind = B.Kind.pool{B.Pool{target: B.PoolTarget.image{}, shape: second}};
     ret some;
 }
 
@@ -528,7 +544,7 @@ fun sweep(s: *L.Sweep, g: usize, qy: usize, qx: usize, m: usize, out: *i64, writ
 
 # add to out what the definition of a convolution gives a command
 #[testing]
-fun define(op: B.Operation, k: *B.Convolution, out: *i64) {
+fun define(mode: Mode, k: *B.Convolution, out: *i64) {
     val is: [B.RANK]usize = B.image_dims(k);
     val fs: [B.RANK]usize = B.filter_dims(k);
     val os: [B.RANK]usize = B.output_dims(k);
@@ -554,23 +570,28 @@ fun define(op: B.Operation, k: *B.Convolution, out: *i64) {
             val image:  usize = element(is, b, m / k.outputs * k.inputs + d, y, x);
             val filter: usize = element(fs, m, d, v, u);
             val output: usize = element(os, b, m, r, c);
-            if (sel op.conv_output) { out[output] = out[output] + weigh(image, 13) * weigh(filter, 11); }
-            or (sel op.conv_image)  { out[image] = out[image] + weigh(output, 13) * weigh(filter, 11); }
-            or                      { out[filter] = out[filter] + weigh(image, 13) * weigh(output, 11); }
+            if (sel mode.conv_output) { out[output] = out[output] + weigh(image, 13) * weigh(filter, 11); }
+            or (sel mode.conv_image)  { out[image] = out[image] + weigh(output, 13) * weigh(filter, 11); }
+            or                        { out[filter] = out[filter] + weigh(image, 13) * weigh(output, 11); }
         }
         i = i + 1;
     }
 }
 
 #[testing]
-fun described(op: B.Operation, k: *B.Convolution) B.Command {
-    var c: B.Command = B.Command{op: op, shape: k, alpha: 1.0, a: dense(B.image_dims(k)), b: dense(B.filter_dims(k)), y: dense(B.output_dims(k)), dims: B.output_dims(k)};
-    if (sel op.conv_image) {
+fun described(mode: Mode, k: *B.Convolution) B.Command {
+    var kind: B.Kind = B.Kind.convolve{B.Convolve{target: B.ConvolveTarget.output{}, shape: @k}};
+    if (sel mode.conv_image)  { kind = B.Kind.convolve{B.Convolve{target: B.ConvolveTarget.image{}, shape: @k}}; }
+    or (sel mode.conv_filter) { kind = B.Kind.convolve{B.Convolve{target: B.ConvolveTarget.filter{}, shape: @k}}; }
+    or (sel mode.pool_output) { kind = B.Kind.pool{B.Pool{target: B.PoolTarget.output{}, shape: @k}}; }
+    or (sel mode.pool_image)  { kind = B.Kind.pool{B.Pool{target: B.PoolTarget.image{}, shape: @k}}; }
+    var c: B.Command = B.Command{kind: kind, alpha: 1.0, a: dense(B.image_dims(k)), b: dense(B.filter_dims(k)), y: dense(B.output_dims(k)), dims: B.output_dims(k)};
+    if (returning(mode)) {
         c.y    = c.a;
         c.a    = dense(B.output_dims(k));
         c.dims = B.image_dims(k);
     }
-    or (sel op.conv_filter) {
+    or (sel mode.conv_filter) {
         c.y    = c.b;
         c.b    = dense(B.output_dims(k));
         c.dims = B.filter_dims(k);
@@ -583,9 +604,9 @@ val ROOM: usize = 4096;
 
 # whether the sweep of a command writes every element once, and to what the definition gives
 #[testing]
-fun agrees(op: B.Operation, k: *B.Convolution) u1 {
-    var c:      B.Command = described(op, k);
-    var s:      L.Sweep   = lower(?c);
+fun agrees(mode: Mode, k: *B.Convolution) u1 {
+    var c:      B.Command = described(mode, k);
+    var s:      L.Sweep   = lower(?c, mode, k);
     var swept:  [ROOM]i64;
     var given:  [ROOM]i64;
     var writes: [ROOM]usize;
@@ -599,7 +620,7 @@ fun agrees(op: B.Operation, k: *B.Convolution) u1 {
         sweep(?s, part / s.y.phases::usize, part % s.y.phases::usize, rest % s.x.phases::usize, i % s.maps::usize, ?swept[0], ?writes[0]);
         i = i + 1;
     }
-    define(op, k, ?given[0]);
+    define(mode, k, ?given[0]);
 
     i = 0;
     for (i < B.count(?c)) {
@@ -627,19 +648,19 @@ test lower__sweeps_what_a_convolution_defines {
     var i: usize = 0;
     for (i < $length_of(SHAPES)) {
         var k: B.Convolution = SHAPES[i];
-        if (!agrees(B.Operation.conv_output{}, ?k)) { ret 1; }
-        if (!agrees(B.Operation.conv_image{}, ?k))  { ret 2; }
-        if (!agrees(B.Operation.conv_filter{}, ?k)) { ret 3; }
+        if (!agrees(Mode.conv_output{}, ?k)) { ret 1; }
+        if (!agrees(Mode.conv_image{}, ?k))  { ret 2; }
+        if (!agrees(Mode.conv_filter{}, ?k)) { ret 3; }
         i = i + 1;
     }
 }
 
 # whether the rounds of a plan cover a contraction once, within the bounds on chunks and partial sums
 #[testing]
-fun covers(op: B.Operation, k: *B.Convolution, inner: usize, kernel: u32) u1 {
-    var c: B.Command = described(op, k);
+fun covers(mode: Mode, k: *B.Convolution, inner: usize, kernel: u32) u1 {
+    var c: B.Command = described(mode, k);
     var p: Plan;
-    if (!plan(?c, 1, ?p) || p.kernel != kernel) { ret 0; }
+    if (!plan(?c, mode, k, 1, ?p) || p.kernel != kernel) { ret 0; }
 
     val round: usize = p.sweep.chunk::usize * p.sweep.chunks::usize;
     if (p.sweep.chunk::usize > MOST || p.rounds * round < inner)             { ret 0; }
@@ -651,73 +672,72 @@ fun covers(op: B.Operation, k: *B.Convolution, inner: usize, kernel: u32) u1 {
 test plan__divides_long_contractions {
     var k: B.Convolution = B.Convolution{batch: 16, groups: 1, inputs: 512, outputs: 512, height: 7, width: 7, taps_y: 3, taps_x: 3,
         rows: 7, cols: 7, stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 1, left: 1};
-    if (!covers(B.Operation.conv_output{}, ?k, 512 * 9, LARGE))      { ret 1; }
-    if (!covers(B.Operation.conv_image{}, ?k, 512 * 9, LARGE))       { ret 2; }
-    if (!covers(B.Operation.conv_filter{}, ?k, 16 * 49, LARGE_DEEP)) { ret 3; }
+    if (!covers(Mode.conv_output{}, ?k, 512 * 9, LARGE))      { ret 1; }
+    if (!covers(Mode.conv_image{}, ?k, 512 * 9, LARGE))       { ret 2; }
+    if (!covers(Mode.conv_filter{}, ?k, 16 * 49, LARGE_DEEP)) { ret 3; }
 
     # so many partial sums of these filters would not fit at once
     k.height = 1024;
     k.width  = 1024;
     k.rows   = 1024;
     k.cols   = 1024;
-    if (!covers(B.Operation.conv_filter{}, ?k, 16 * 1024 * 1024, LARGE_DEEP)) { ret 4; }
+    if (!covers(Mode.conv_filter{}, ?k, 16 * 1024 * 1024, LARGE_DEEP)) { ret 4; }
 
     # depthwise filters share nothing
     k.groups  = 512;
     k.inputs  = 1;
     k.outputs = 1;
-    if (!covers(B.Operation.conv_output{}, ?k, 9, SINGLY))                { ret 5; }
-    if (!covers(B.Operation.conv_filter{}, ?k, 16 * 1024 * 1024, SINGLY)) { ret 6; }
+    if (!covers(Mode.conv_output{}, ?k, 9, SINGLY))                { ret 5; }
+    if (!covers(Mode.conv_filter{}, ?k, 16 * 1024 * 1024, SINGLY)) { ret 6; }
 }
 
 test plan__refuses_positions_beyond_a_word {
     var k: B.Convolution = B.Convolution{batch: 1, groups: 1, inputs: 1, outputs: 1, height: 8, width: 8, taps_y: 2, taps_x: 1,
         rows: 2, cols: 8, stride_y: 1, stride_x: 1, pitch_y: INT32, pitch_x: 1};
-    var c: B.Command = described(B.Operation.conv_output{}, ?k);
+    var c: B.Command = described(Mode.conv_output{}, ?k);
     var p: Plan;
-    if (plan(?c, 1, ?p)) { ret 1; }
+    if (plan(?c, Mode.conv_output{}, ?k, 1, ?p)) { ret 1; }
     k.pitch_y = INT32 - 1;
-    if (!plan(?c, 1, ?p)) { ret 2; }
+    if (!plan(?c, Mode.conv_output{}, ?k, 1, ?p)) { ret 2; }
 }
 
 test product__takes_dense_images_of_enough_pixels {
     var k: B.Convolution = B.Convolution{batch: 3, groups: 2, inputs: 40, outputs: 50, height: 32, width: 16, taps_y: 1, taps_x: 1,
         rows: 32, cols: 16, stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1};
     var p: B.Command;
-    var c: B.Command = described(B.Operation.conv_output{}, ?k);
-    if (!product(?c, ?p) || p.inner != 40 || p.dims[2] != 50 || p.dims[3] != 512) { ret 1; }
-    c = described(B.Operation.conv_image{}, ?k);
-    if (!product(?c, ?p) || p.inner != 50 || p.dims[2] != 40) { ret 2; }
+    var c: B.Command = described(Mode.conv_output{}, ?k);
+    if (!product(?c, B.ConvolveTarget.output{}, ?k, ?p) || p.inner != 40 || p.dims[2] != 50 || p.dims[3] != 512) { ret 1; }
+    c = described(Mode.conv_image{}, ?k);
+    if (!product(?c, B.ConvolveTarget.image{}, ?k, ?p) || p.inner != 50 || p.dims[2] != 40) { ret 2; }
 
     # one term of the bias for each map of every group, whatever the batch and pixel
     c.bias = B.View{offset: 7, strides: [B.RANK]usize{0, 3, 0, 0}};
-    if (!product(?c, ?p) || p.bias.offset != 7 || p.bias.strides[0] != 120 || p.bias.strides[2] != 3) { ret 6; }
-    if (p.bias.strides[1] != 0 || p.bias.strides[3] != 0)                                             { ret 7; }
-    c = described(B.Operation.conv_filter{}, ?k);
-    if (product(?c, ?p)) { ret 3; }
+    if (!product(?c, B.ConvolveTarget.image{}, ?k, ?p) || p.bias.offset != 7 || p.bias.strides[0] != 120 || p.bias.strides[2] != 3) { ret 6; }
+    if (p.bias.strides[1] != 0 || p.bias.strides[3] != 0)                                                                           { ret 7; }
+    c = described(Mode.conv_filter{}, ?k);
+    if (product(?c, B.ConvolveTarget.filter{}, ?k, ?p)) { ret 3; }
 
     # rows apart in storage are no single axis
-    c              = described(B.Operation.conv_output{}, ?k);
+    c              = described(Mode.conv_output{}, ?k);
     c.a.strides[2] = 20;
-    if (product(?c, ?p)) { ret 4; }
+    if (product(?c, B.ConvolveTarget.output{}, ?k, ?p)) { ret 4; }
     k.top = 1;
-    c     = described(B.Operation.conv_output{}, ?k);
-    if (product(?c, ?p)) { ret 5; }
+    c     = described(Mode.conv_output{}, ?k);
+    if (product(?c, B.ConvolveTarget.output{}, ?k, ?p)) { ret 5; }
 }
 
 # run the gradient of an image on the CPU, whole or as two ranges of its windows
 #[testing]
 fun returned(k: *B.Convolution, halved: u1, a: *B.Buffer, b: *B.Buffer, y: *B.Buffer) u1 {
-    var c: B.Command = B.Command{op: B.Operation.pool_max_grad{}, shape: k, alpha: 0.5, beta: 2.0, a: dense(B.image_dims(k)), b: dense(B.output_dims(k)),
-        y: dense(B.image_dims(k)), dims: B.image_dims(k)};
+    var c: B.Command = B.Command{kind: B.Kind.pool{B.Pool{target: B.PoolTarget.image{}, shape: @k}}, alpha: 0.5, beta: 2.0,
+        a: dense(B.image_dims(k)), b: dense(B.output_dims(k)), y: dense(B.image_dims(k)), dims: B.image_dims(k)};
     c.a.buffer = a;
     c.b.buffer = b;
     c.y.buffer = y;
     if (!halved) { ret cpu.HOST.dispatch(nil, ?c); }
 
-    var shapes: [2]B.Convolution;
-    var parts:  [2]B.Command;
-    val more:   u1 = halve(?c, ?shapes[0], ?parts[0]);
+    var parts: [2]B.Command;
+    val more:  u1 = halve(?c, k, ?parts[0]);
     ret cpu.HOST.dispatch(nil, ?parts[0]) && (!more || cpu.HOST.dispatch(nil, ?parts[1]));
 }
 
@@ -767,19 +787,17 @@ test halve__leaves_the_gradient_whole {
 
 # a pass of a pooling command over the windows k, whose partial results take so many words
 #[testing]
-fun passed(op: B.Operation, k: *B.Convolution, wide: usize, p: *Plan) u1 {
-    var c: B.Command = described(B.Operation.conv_output{}, k);
-    if (sel op.pool_max_grad) { c = described(B.Operation.conv_image{}, k); }
-    c.op = op;
-    ret plan(?c, wide, p);
+fun passed(mode: Mode, k: *B.Convolution, wide: usize, p: *Plan) u1 {
+    var c: B.Command = described(mode, k);
+    ret plan(?c, mode, k, wide, p);
 }
 
 test plan__shares_long_windows {
     var k: B.Convolution = B.Convolution{batch: 16, groups: 64, inputs: 1, outputs: 1, height: 112, width: 112, taps_y: 3, taps_x: 3,
         rows: 56, cols: 56, stride_y: 2, stride_x: 2, pitch_y: 1, pitch_x: 1, top: 1, left: 1};
     var p: Plan;
-    if (!passed(B.Operation.pool_max{}, ?k, 1, ?p) || p.kernel != MAXIMA || p.sweep.chunks != 1)     { ret 1; }
-    if (!passed(B.Operation.pool_max_grad{}, ?k, 2, ?p) || p.kernel != GIVEN || p.sweep.chunks != 1) { ret 2; }
+    if (!passed(Mode.pool_output{}, ?k, 1, ?p) || p.kernel != MAXIMA || p.sweep.chunks != 1) { ret 1; }
+    if (!passed(Mode.pool_image{}, ?k, 2, ?p) || p.kernel != GIVEN || p.sweep.chunks != 1)   { ret 2; }
 
     # a pixel is in two windows of a row at most, fewer than there are
     if (p.sweep.x.phases != 2 || p.sweep.x.source == 0 || p.sweep.x.across != 0) { ret 6; }
@@ -791,32 +809,32 @@ test plan__shares_long_windows {
     k.cols   = 1;
     k.top    = 0;
     k.left   = 0;
-    if (!passed(B.Operation.pool_max{}, ?k, 2, ?p) || p.rounds != 1 || p.sweep.part != 2)             { ret 3; }
+    if (!passed(Mode.pool_output{}, ?k, 2, ?p) || p.rounds != 1 || p.sweep.part != 2)                 { ret 3; }
     if (p.sweep.chunks < 2 || p.sweep.chunks::usize * p.sweep.chunk::usize < 112 * 112)               { ret 4; }
-    if (!passed(B.Operation.pool_max_grad{}, ?k, 2, ?p) || p.sweep.chunks != 1 || p.sweep.part != 0)  { ret 5; }
+    if (!passed(Mode.pool_image{}, ?k, 2, ?p) || p.sweep.chunks != 1 || p.sweep.part != 0)            { ret 5; }
     if (p.sweep.x.taps != 1 || p.sweep.y.taps != 1 || p.sweep.x.source != 0 || p.sweep.x.across == 0) { ret 7; }
 }
 
 test lower__weaves_channels_last {
     var k: B.Convolution = B.Convolution{batch: 2, groups: 64, inputs: 1, outputs: 1, height: 9, width: 9, taps_y: 3, taps_x: 3, rows: 9, cols: 9,
         stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 1, left: 1};
-    var ops:  [3]B.Operation = [3]B.Operation{B.Operation.conv_output{}, B.Operation.conv_image{}, B.Operation.conv_filter{}};
-    val last: B.View         = B.View{strides: [B.RANK]usize{5184, 1, 576, 64}};
-    var i:    usize          = 0;
+    var modes: [3]Mode = [3]Mode{Mode.conv_output{}, Mode.conv_image{}, Mode.conv_filter{}};
+    val last:  B.View  = B.View{strides: [B.RANK]usize{5184, 1, 576, 64}};
+    var i:     usize   = 0;
     for (i < 3) {
-        var c: B.Command = described(ops[i], ?k);
-        if (lower(?c).woven != 0) { ret 1; }
+        var c: B.Command = described(modes[i], ?k);
+        if (lower(?c, modes[i], ?k).woven != 0) { ret 1; }
         c.a = last;
-        if (lower(?c).woven != 1) { ret 2; }
+        if (lower(?c, modes[i], ?k).woven != 1) { ret 2; }
         i = i + 1;
     }
 
     # eight maps of a filter gradient stay together
     k.groups  = 8;
     k.outputs = 8;
-    var c: B.Command = described(ops[2], ?k);
+    var c: B.Command = described(modes[2], ?k);
     c.a = last;
-    if (lower(?c).woven != 0) { ret 3; }
+    if (lower(?c, modes[2], ?k).woven != 0) { ret 3; }
 }
 
 test plan__sums_channels_first_for_wide_channels_last {
@@ -824,38 +842,38 @@ test plan__sums_channels_first_for_wide_channels_last {
         stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 1, left: 1};
     var stored: B.Buffer  = B.Buffer{dtype: B.DType.single{}};
     val c_wide: B.View    = B.View{buffer: ?stored, strides: [B.RANK]usize{9 * 9 * 16 * 32, 1, 9 * 16 * 32, 16 * 32}};
-    var c:      B.Command = described(B.Operation.conv_output{}, ?k);
+    var c:      B.Command = described(Mode.conv_output{}, ?k);
     var p:      Plan;
-    if (!plan(?c, 1, ?p) || p.kernel != FEWER) { ret 1; }
+    if (!plan(?c, Mode.conv_output{}, ?k, 1, ?p) || p.kernel != FEWER) { ret 1; }
     c.a = c_wide;
-    if (!plan(?c, 1, ?p) || p.kernel != FEWER_DEEP) { ret 2; }
+    if (!plan(?c, Mode.conv_output{}, ?k, 1, ?p) || p.kernel != FEWER_DEEP) { ret 2; }
 
     k.outputs = 1;
-    c         = described(B.Operation.conv_output{}, ?k);
+    c         = described(Mode.conv_output{}, ?k);
     c.a       = c_wide;
-    if (!plan(?c, 1, ?p) || p.kernel != SINGLY_DEEP) { ret 3; }
+    if (!plan(?c, Mode.conv_output{}, ?k, 1, ?p) || p.kernel != SINGLY_DEEP) { ret 3; }
 
     # 8 channels are enough in single and too few in half
     k.inputs = 8;
-    c        = described(B.Operation.conv_output{}, ?k);
+    c        = described(Mode.conv_output{}, ?k);
     c.a      = B.View{buffer: ?stored, strides: [B.RANK]usize{9 * 9 * 16 * 8, 1, 9 * 16 * 8, 16 * 8}};
-    if (!plan(?c, 1, ?p) || p.kernel != SINGLY_DEEP) { ret 6; }
+    if (!plan(?c, Mode.conv_output{}, ?k, 1, ?p) || p.kernel != SINGLY_DEEP) { ret 6; }
     stored.dtype = B.DType.half{};
-    if (!plan(?c, 1, ?p) || p.kernel != SINGLY) { ret 7; }
+    if (!plan(?c, Mode.conv_output{}, ?k, 1, ?p) || p.kernel != SINGLY) { ret 7; }
 
     # depthwise channels-last has depth 1
     k.groups  = 64;
     k.inputs  = 1;
     k.outputs = 1;
-    c         = described(B.Operation.conv_output{}, ?k);
+    c         = described(Mode.conv_output{}, ?k);
     c.a       = B.View{strides: [B.RANK]usize{9 * 9 * 64, 1, 9 * 64, 64}};
-    if (!plan(?c, 1, ?p) || p.kernel != SINGLY) { ret 4; }
+    if (!plan(?c, Mode.conv_output{}, ?k, 1, ?p) || p.kernel != SINGLY) { ret 4; }
 
     # filter gradient source.deep is the batch stride, not the channel stride
     k.groups  = 16;
     k.inputs  = 8;
     k.outputs = 4;
-    c         = described(B.Operation.conv_filter{}, ?k);
+    c         = described(Mode.conv_filter{}, ?k);
     c.a       = B.View{strides: [B.RANK]usize{9 * 9 * 16 * 8, 1, 9 * 16 * 8, 16 * 8}};
-    if (!plan(?c, 1, ?p) || p.kernel != FEWER) { ret 5; }
+    if (!plan(?c, Mode.conv_filter{}, ?k, 1, ?p) || p.kernel != FEWER) { ret 5; }
 }
