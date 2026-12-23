@@ -9,9 +9,15 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-23
+
 ### Added
 
 - Compiled pipelines can be kept between runs through `Config`, `configured` and `cache` ([#33](https://github.com/briar-systems/smll-be-vulkan/issues/33)). Bytes from another device, driver or release, or a damaged file, are ignored, and the backend does no file I/O itself. Every device now has a pipeline cache, which also lets NVIDIA's own disk cache work: the first answer of SmolLM2-1.7B in a new process starts after 138 ms instead of 1133 ms on an RTX 2080 SUPER, or after 126 ms with bytes from an earlier run.
+
+### Changed
+
+- The backend moves to SMLL 0.6.
 
 ## [0.5.0] - 2026-12-23
 
