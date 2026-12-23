@@ -17,7 +17,9 @@ pub val SINGLY:      u32 = 7;  # untiled, one map
 pub val MAXIMA:      u32 = 8;  # untiled, windows without weights
 pub val MEASURED:    u32 = 9;
 pub val GIVEN:       u32 = 10;
-pub val KERNELS:     u32 = 11;
+pub val FEWER_DEEP:  u32 = 11;  # untiled, few maps, channels of a tap summed first
+pub val SINGLY_DEEP: u32 = 12;  # untiled, one map, channels of a tap summed first
+pub val KERNELS:     u32 = 13;
 
 # most maps, or places, that are not worth a tile
 val FEW: usize = 8;
@@ -37,6 +39,9 @@ val PIXELS: usize = 512;
 
 # channels of a group that fill a line of the cache, 64 bytes in single
 val LINE: usize = 16;
+
+# bytes the channels of a tap cover at least for reading them together, which is slower for fewer
+val REACH: usize = 32;
 
 # invocations that share a window at most where one could read it all, as one other joins what they leave
 val JOINS: usize = 256;
@@ -283,6 +288,12 @@ pub fun plan(c: *B.Command, wide: usize, p: *Plan) u1 {
     }
     if (sel c.op.pool_max)      { p.kernel = MAXIMA; }
     if (sel c.op.pool_max_grad) { p.kernel = GIVEN; }
+
+    # channels closer than neighbouring positions, and enough of them, are read together
+    if (s.depth > 1 && s.source.deep < s.x.source && s.depth::usize * s.source.deep::usize * B.size(c.a.buffer.dtype) >= REACH) {
+        if (p.kernel == FEWER)  { p.kernel = FEWER_DEEP; }
+        if (p.kernel == SINGLY) { p.kernel = SINGLY_DEEP; }
+    }
     val units: usize = apart * ceil(s.maps::usize, maps) * ceil(area, places);
 
     # phases meet different numbers of taps, the first of them the most
@@ -806,4 +817,45 @@ test lower__weaves_channels_last {
     var c: B.Command = described(ops[2], ?k);
     c.a = last;
     if (lower(?c).woven != 0) { ret 3; }
+}
+
+test plan__sums_channels_first_for_wide_channels_last {
+    var k: B.Convolution = B.Convolution{batch: 2, groups: 16, inputs: 32, outputs: 4, height: 9, width: 9, taps_y: 3, taps_x: 3, rows: 9, cols: 9,
+        stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 1, left: 1};
+    var stored: B.Buffer  = B.Buffer{dtype: B.DType.single{}};
+    val c_wide: B.View    = B.View{buffer: ?stored, strides: [B.RANK]usize{9 * 9 * 16 * 32, 1, 9 * 16 * 32, 16 * 32}};
+    var c:      B.Command = described(B.Operation.conv_output{}, ?k);
+    var p:      Plan;
+    if (!plan(?c, 1, ?p) || p.kernel != FEWER) { ret 1; }
+    c.a = c_wide;
+    if (!plan(?c, 1, ?p) || p.kernel != FEWER_DEEP) { ret 2; }
+
+    k.outputs = 1;
+    c         = described(B.Operation.conv_output{}, ?k);
+    c.a       = c_wide;
+    if (!plan(?c, 1, ?p) || p.kernel != SINGLY_DEEP) { ret 3; }
+
+    # 8 channels are enough in single and too few in half
+    k.inputs = 8;
+    c        = described(B.Operation.conv_output{}, ?k);
+    c.a      = B.View{buffer: ?stored, strides: [B.RANK]usize{9 * 9 * 16 * 8, 1, 9 * 16 * 8, 16 * 8}};
+    if (!plan(?c, 1, ?p) || p.kernel != SINGLY_DEEP) { ret 6; }
+    stored.dtype = B.DType.half{};
+    if (!plan(?c, 1, ?p) || p.kernel != SINGLY) { ret 7; }
+
+    # depthwise channels-last has depth 1
+    k.groups  = 64;
+    k.inputs  = 1;
+    k.outputs = 1;
+    c         = described(B.Operation.conv_output{}, ?k);
+    c.a       = B.View{strides: [B.RANK]usize{9 * 9 * 64, 1, 9 * 64, 64}};
+    if (!plan(?c, 1, ?p) || p.kernel != SINGLY) { ret 4; }
+
+    # filter gradient source.deep is the batch stride, not the channel stride
+    k.groups  = 16;
+    k.inputs  = 8;
+    k.outputs = 4;
+    c         = described(B.Operation.conv_filter{}, ?k);
+    c.a       = B.View{strides: [B.RANK]usize{9 * 9 * 16 * 8, 1, 9 * 16 * 8, 16 * 8}};
+    if (!plan(?c, 1, ?p) || p.kernel != FEWER) { ret 5; }
 }

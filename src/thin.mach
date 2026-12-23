@@ -1,6 +1,6 @@
 # convolutions with few filters for each source plane, one invocation for a map or four and a few places
 #
-# nothing is staged, as few filters would share what is read
+# nothing is staged, as few filters would share what is read; when by_tap is set, channels of a tap are summed first
 
 use smll_be_vk.bias.biased;
 use smll_be_vk.bias.term;
@@ -12,9 +12,21 @@ use W: smll_be_vk.walk;
 #[gpu.spec(0)]
 var block_m: u32 = 4;
 
+# whether channels of a tap are summed first, for channels-last sweeps
+#[gpu.spec(5)]
+var by_tap: u32 = 0;
+
 #[relax("float-contract")]
 fun four(x: f32) f32x4 {
     ret f32x4{x, x, x, x};
+}
+
+# accumulate eight consecutive input channels of one pixel stream against shared filter weights
+#[relax("float-contract")]
+fun dot8($code: u32, p: L.Sweep, d: u32, f0: f32x4, f1: f32x4, f2: f32x4, f3: f32x4, f4: f32x4, f5: f32x4, f6: f32x4, f7: f32x4, acc: f32x4) f32x4 {
+    val s: u32 = p.source.deep;
+    ret acc + f0 * four(W.source(code, d)) + f1 * four(W.source(code, d + s)) + f2 * four(W.source(code, d + 2 * s)) + f3 * four(W.source(code, d + 3 * s)) +
+        f4 * four(W.source(code, d + 4 * s)) + f5 * four(W.source(code, d + 5 * s)) + f6 * four(W.source(code, d + 6 * s)) + f7 * four(W.source(code, d + 7 * s));
 }
 
 #[relax("float-contract")]
@@ -83,36 +95,117 @@ fun thin($code: u32) {
         val s1: W.Seat = W.seat(p, b, j + turn);
         val s2: W.Seat = W.seat(p, b, j + 2 * turn);
         val s3: W.Seat = W.seat(p, b, j + 3 * turn);
-        var t:  W.Tap  = W.tap(b, b.k);
-        var k:  u32    = b.k;
-        for (k < b.last) {
-            val deep: u32   = t.deep * p.source.deep;
-            val down: i32   = t.v:~i32 * p.y.hop;
-            val r0:   W.Row = W.row(p, s0, deep, down);
-            val r1:   W.Row = W.row(p, s1, deep, down);
-            val r2:   W.Row = W.row(p, s2, deep, down);
-            val r3:   W.Row = W.row(p, s3, deep, down);
-            var w:    u32   = filter + t.deep * p.filter.deep + t.v * p.y.every * p.y.filter + t.u * along;
-            var x:    i32   = t.u:~i32 * p.x.hop;
-            var o:    u32   = x:~u32 * p.x.source;
-            var u:    u32   = t.u;
-            for (u < b.x.count && k < b.last) {
-                val f: f32x4 = weights(code, p, w, p.maps - m);
-                a0 = a0 + f * four(load(code, p, r0, x, o));
-                a1 = a1 + f * four(load(code, p, r1, x, o));
-                a2 = a2 + f * four(load(code, p, r2, x, o));
-                a3 = a3 + f * four(load(code, p, r3, x, o));
-                w  = w + along;
-                x  = x + p.x.hop;
-                o  = o + onward;
-                u  = u + 1;
-                k  = k + 1;
+        # specialized per pipeline via spec(5) so dense, depthwise, and conv_filter keep the original W.tap loop.
+        # keeping the runtime guard alongside spec(5) still eliminates this branch when by_tap == 0 and avoids a
+        # 2.5-3.8x RADV ACO scheduling cliff on f32 when by_tap == 1. decode b.k..b.last in (v, u, deep) order so
+        # split contractions still partition [0, depth * taps) cleanly
+        if (by_tap != 0 && p.depth > 1 && p.source.deep < p.x.source) {
+            val maps:  u32 = p.maps - m;
+            var row_i: u32 = b.k / p.depth;
+            var deep:  u32 = b.k - row_i * p.depth;
+            var v:     u32 = row_i / b.x.count;
+            var u:     u32 = row_i - v * b.x.count;
+            var k:     u32 = b.k;
+            for (k < b.last) {
+                val down: i32   = v:~i32 * p.y.hop;
+                val r0:   W.Row = W.row(p, s0, 0, down);
+                val r1:   W.Row = W.row(p, s1, 0, down);
+                val r2:   W.Row = W.row(p, s2, 0, down);
+                val r3:   W.Row = W.row(p, s3, 0, down);
+                val vy:   u32   = filter + v * p.y.every * p.y.filter;
+                var x:    i32   = u:~i32 * p.x.hop;
+                var o:    u32   = x:~u32 * p.x.source;
+                for (u < b.x.count && k < b.last) {
+                    var span: u32 = p.depth - deep;
+                    if (span > b.last - k) { span = b.last - k; }
+                    val ok0: u1 = r0.live != 0 && (r0.x + x):~u32 < p.x.extent;
+                    val ok1: u1 = r1.live != 0 && (r1.x + x):~u32 < p.x.extent;
+                    val ok2: u1 = r2.live != 0 && (r2.x + x):~u32 < p.x.extent;
+                    val ok3: u1 = r3.live != 0 && (r3.x + x):~u32 < p.x.extent;
+                    if (ok0 || ok1 || ok2 || ok3) {
+                        var w:  u32 = vy + u * along + deep * p.filter.deep;
+                        var d0: u32 = r0.base + o + deep * p.source.deep;
+                        var d1: u32 = r1.base + o + deep * p.source.deep;
+                        var d2: u32 = r2.base + o + deep * p.source.deep;
+                        var d3: u32 = r3.base + o + deep * p.source.deep;
+                        var c:  u32 = 0;
+                        for (c + 7 < span) {
+                            val fs: u32   = p.filter.deep;
+                            val f0: f32x4 = weights(code, p, w, maps);
+                            val f1: f32x4 = weights(code, p, w + fs, maps);
+                            val f2: f32x4 = weights(code, p, w + 2 * fs, maps);
+                            val f3: f32x4 = weights(code, p, w + 3 * fs, maps);
+                            val f4: f32x4 = weights(code, p, w + 4 * fs, maps);
+                            val f5: f32x4 = weights(code, p, w + 5 * fs, maps);
+                            val f6: f32x4 = weights(code, p, w + 6 * fs, maps);
+                            val f7: f32x4 = weights(code, p, w + 7 * fs, maps);
+                            if (ok0) { a0 = dot8(code, p, d0, f0, f1, f2, f3, f4, f5, f6, f7, a0); }
+                            if (ok1) { a1 = dot8(code, p, d1, f0, f1, f2, f3, f4, f5, f6, f7, a1); }
+                            if (ok2) { a2 = dot8(code, p, d2, f0, f1, f2, f3, f4, f5, f6, f7, a2); }
+                            if (ok3) { a3 = dot8(code, p, d3, f0, f1, f2, f3, f4, f5, f6, f7, a3); }
+                            w  = w + 8 * p.filter.deep;
+                            d0 = d0 + 8 * p.source.deep;
+                            d1 = d1 + 8 * p.source.deep;
+                            d2 = d2 + 8 * p.source.deep;
+                            d3 = d3 + 8 * p.source.deep;
+                            c  = c + 8;
+                        }
+                        for (c < span) {
+                            val f: f32x4 = weights(code, p, w, maps);
+                            if (ok0) { a0 = a0 + f * four(W.source(code, d0)); }
+                            if (ok1) { a1 = a1 + f * four(W.source(code, d1)); }
+                            if (ok2) { a2 = a2 + f * four(W.source(code, d2)); }
+                            if (ok3) { a3 = a3 + f * four(W.source(code, d3)); }
+                            w  = w + p.filter.deep;
+                            d0 = d0 + p.source.deep;
+                            d1 = d1 + p.source.deep;
+                            d2 = d2 + p.source.deep;
+                            d3 = d3 + p.source.deep;
+                            c  = c + 1;
+                        }
+                    }
+                    k    = k + span;
+                    deep = 0;
+                    u    = u + 1;
+                    x    = x + p.x.hop;
+                    o    = o + onward;
+                }
+                u = 0;
+                v = v + 1;
             }
-            t.u = 0;
-            t.v = t.v + 1;
-            if (t.v == b.y.count) {
-                t.v    = 0;
-                t.deep = t.deep + 1;
+        }
+        or {
+            var t: W.Tap = W.tap(b, b.k);
+            var k: u32   = b.k;
+            for (k < b.last) {
+                val deep: u32   = t.deep * p.source.deep;
+                val down: i32   = t.v:~i32 * p.y.hop;
+                val r0:   W.Row = W.row(p, s0, deep, down);
+                val r1:   W.Row = W.row(p, s1, deep, down);
+                val r2:   W.Row = W.row(p, s2, deep, down);
+                val r3:   W.Row = W.row(p, s3, deep, down);
+                var w:    u32   = filter + t.deep * p.filter.deep + t.v * p.y.every * p.y.filter + t.u * along;
+                var x:    i32   = t.u:~i32 * p.x.hop;
+                var o:    u32   = x:~u32 * p.x.source;
+                var u:    u32   = t.u;
+                for (u < b.x.count && k < b.last) {
+                    val f: f32x4 = weights(code, p, w, p.maps - m);
+                    a0 = a0 + f * four(load(code, p, r0, x, o));
+                    a1 = a1 + f * four(load(code, p, r1, x, o));
+                    a2 = a2 + f * four(load(code, p, r2, x, o));
+                    a3 = a3 + f * four(load(code, p, r3, x, o));
+                    w  = w + along;
+                    x  = x + p.x.hop;
+                    o  = o + onward;
+                    u  = u + 1;
+                    k  = k + 1;
+                }
+                t.u = 0;
+                t.v = t.v + 1;
+                if (t.v == b.y.count) {
+                    t.v    = 0;
+                    t.deep = t.deep + 1;
+                }
             }
         }
     }
