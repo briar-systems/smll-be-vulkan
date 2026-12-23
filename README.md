@@ -36,7 +36,7 @@ The maxima of windows and their gradient are sweeps too, whose filters are windo
 
 On devices that allow at least five storage buffers per stage (`maxPerStageDescriptorStorageBuffers >= 5`), Adam and AdamW updates and overflow checks run in a single fused kernel over `single` parameters and moments with `single`, `half` or `bfloat` gradients. Devices with only four storage buffers fall back to the separate operations.
 
-A driver compiles the kernels once for each storage format, and again for a bias, when a command first needs them.
+A driver compiles the kernels once for each storage format, and again for a bias, when a command first needs them. To avoid recompiling them on later runs, a caller can pass cached bytes back through `Config` and `configured` and read the updated bytes out with `cache`; the backend does no file I/O of its own.
 
 Tiled products, products read a vector at a time, convolutions and the scale and shift compute in `f32` and permit a multiplication and the addition that follows to round once, as a fused operation. Their results can therefore differ from the CPU's in the last place, besides what a different order of the sum changes. They are equal where every product and partial sum is exact in `f32`. No other kernel permits it. How cooperative matrices round their sums is up to the device: some, such as a Radeon 8060S under RADV, are off by a few units in the last place of `f32` even where every product and partial sum is exact in `f32`, so a `half` output can hold a tiny subnormal value in place of zero.
 

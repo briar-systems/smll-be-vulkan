@@ -9,6 +9,10 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+### Added
+
+- Optional Vulkan pipeline cache persistence via `Config`, `configured`, and `cache` ([#33](https://github.com/briar-systems/smll-be-vulkan/issues/33)). The backend validates a 40-byte little-endian envelope (`SMLLVKPC` magic, format version, `driverVersion`, FNV-1a shader hash, FNV-1a payload hash, payload size) plus the inner `VkPipelineCacheHeaderVersionOne` header, falls back to an empty cache (or `nil` if creation fails) without error, and does no file I/O itself. On an RTX 2080 SUPER, cold first-turn compilation drops from 1154 ms to 125 ms on SmolLM2-1.7B and from 532 ms to 32 ms on SmolLM2-135M. On a Radeon 8060S with Mesa's shader cache disabled, SmolLM2-1.7B drops from ~242–263 ms (Turn 1 − Turn 2) plus ~114–124 ms load to ~0.5 ms when cached.
+
 ## [0.5.0] - 2026-12-23
 
 ### Changed
