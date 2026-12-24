@@ -38,6 +38,8 @@ On devices that allow at least five storage buffers per stage (`maxPerStageDescr
 
 A driver compiles the kernels once for each storage format, and again for a bias, when a command first needs them. To avoid recompiling them on later runs, a caller can pass cached bytes back through `Config` and `configured` and read the updated bytes out with `cache`; the backend does no file I/O of its own.
 
+Callers can also compile custom Mach SPIR-V compute shaders through `Program` and `compile`, reusing the device's pipeline cache and attaching to the device until released with `release_kernel`. Embedded `[_]u8` bytecode must carry `#[align(4)]` so `Program.code` is 4-byte aligned, start with the SPIR-V magic `0x07230203`, and target Vulkan 1.1 with no optional device features to match how the device is opened. Bindings map to consecutive storage buffer descriptors in set 0, and parameters map to a single compute push-constant range at offset 0.
+
 Tiled products, products read a vector at a time, convolutions and the scale and shift compute in `f32` and permit a multiplication and the addition that follows to round once, as a fused operation. Their results can therefore differ from the CPU's in the last place, besides what a different order of the sum changes. They are equal where every product and partial sum is exact in `f32`. No other kernel permits it. How cooperative matrices round their sums is up to the device: some, such as a Radeon 8060S under RADV, are off by a few units in the last place of `f32` even where every product and partial sum is exact in `f32`, so a `half` output can hold a tiny subnormal value in place of zero.
 
 ## Work on it

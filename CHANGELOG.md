@@ -9,6 +9,10 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+### Added
+
+- Custom SPIR-V compute kernels can be compiled through `Program` and `compile` and dispatched with `Operation.custom`, reusing the device pipeline cache and ordering buffer hazards alongside built-in commands ([#43](https://github.com/briar-systems/smll-be-vulkan/issues/43)).
+
 ## [0.6.0] - 2026-12-23
 
 ### Added

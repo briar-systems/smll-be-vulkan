@@ -9,12 +9,14 @@ Source: [`src/device.mach`](../../src/device.mach)
 | Type | | |
 | :--- | :--- | :--- |
 | [`Config`](#config) | `rec` | options for Vulkan devices opened through a driver |
+| [`Program`](#program) | `rec` | compiled custom compute shader program description |
 
 | Functions | |
 | :--- | :--- |
 | [`driver`](#driver) | expose the Vulkan adapters accessible through the supplied loader |
 | [`configured`](#configured) | expose the Vulkan adapters accessible through the supplied options |
 | [`cache`](#cache) | serialize the device's Vulkan pipeline cache into out |
+| [`compile`](#compile) | compile a custom SPIR-V compute pipeline on d, reusing its pipeline cache |
 
 ---
 
@@ -42,6 +44,35 @@ damaged file is ignored without error.
 | `loader` | `vk.lib.vk.GetInstanceProcAddr` | platform vkGetInstanceProcAddr function value |
 | `cache` | `*u8` | cached pipeline bytes from an earlier run, nil for none |
 | `bytes` | `usize` | length of cache in bytes, zero for none |
+
+### Program
+
+```mach
+pub rec Program {
+    code:      *u8;
+    bytes:     usize;
+    entry:     *u8;
+    bindings:  usize;
+    param_len: usize;
+}
+```
+
+compiled custom compute shader program description
+
+code must be 4-byte aligned (use #[align(4)] on embedded [_]u8), start with
+SPIR-V magic 0x07230203, and have a non-zero byte length that is a multiple of
+four. shaders must target Vulkan 1.1 with no optional device features,
+matching how the device is opened. bindings maps to consecutive STORAGE_BUFFER
+descriptors 0..bindings-1 in set 0, and param_len maps to a single COMPUTE_BIT
+push-constant range at offset 0.
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `code` | `*u8` | 4-byte aligned SPIR-V bytecode bytes |
+| `bytes` | `usize` | byte length of code, non-zero multiple of 4 |
+| `entry` | `*u8` | NUL-terminated compute entry point name |
+| `bindings` | `usize` | number of consecutive storage buffer bindings in descriptor set 0 |
+| `param_len` | `usize` | push-constant block length in bytes, multiple of 4 |
 
 ## Functions
 
@@ -93,4 +124,22 @@ another backend, or one whose driver refused to create a pipeline cache.
 | `d` | Vulkan device opened through driver or configured |
 | `out` | byte vector receiving the cache envelope and payload |
 | **returns** | one when the serialized cache was appended, zero otherwise |
+
+### compile
+
+```mach
+pub fun compile(d: *smll.backend.Device, program: *Program, out: *smll.backend.Kernel) u1
+```
+
+compile a custom SPIR-V compute pipeline on d, reusing its pipeline cache
+
+attaches to d via B.attach so B.close stays blocked until B.release_kernel
+releases the returned kernel. leaves @out untouched on error.
+
+| Parameter | |
+| :--- | :--- |
+| `d` | Vulkan device opened through driver or configured |
+| `program` | SPIR-V bytecode, entry point, binding count and push-constant length |
+| `out` | receives the compiled kernel on success |
+| **returns** | one on success, zero otherwise |
 
