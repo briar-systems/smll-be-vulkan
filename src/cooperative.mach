@@ -259,7 +259,7 @@ pub fun shared(o: *Offer, c: *B.Command) *Size {
 # c:    product without a bias, its operands shared across the outputs of a tile
 # size: matrices of the device in the format of its operands, or nil
 pub fun way(c: *B.Command, size: *Size) u32 {
-    if (size == nil || sel c.y.buffer.dtype.int32) { ret NONE; }
+    if (size == nil || !B.real(c.y.buffer.dtype)) { ret NONE; }
 
     # other kernels read words an output shares with an operand atomically
     if (c.a.buffer == c.y.buffer || c.b.buffer == c.y.buffer)                                       { ret NONE; }

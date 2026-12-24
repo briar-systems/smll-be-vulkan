@@ -1337,9 +1337,9 @@ fun transfer(context: ptr, buffer: *B.Buffer, offset: usize, host: ptr, size: us
     ret 1;
 }
 
-# 16-bit elements are packed into words, so every representation but binary64 needs no device feature
+# 16-bit elements are packed into words; only single, half, bfloat and int32 are stored
 fun stored(dtype: B.DType) u1 {
-    ret !sel dtype.double;
+    ret sel dtype.single || sel dtype.half || sel dtype.bfloat || sel dtype.int32;
 }
 
 fun stored_opt(o: opt[B.DType]) u1 {
@@ -2346,6 +2346,42 @@ test adam_support_and_encoding {
     if (encode_adam(?c, ?p).grad != L.HALF) { ret 20; }
     g_buf.dtype = B.DType.bfloat{};
     if (encode_adam(?c, ?p).grad != L.BFLOAT) { ret 21; }
+}
+
+test refuses_byte_dtypes {
+    var d: Device;
+    d.limits.maxStorageBufferRange = 1024;
+    var bd:    B.Device     = B.Device{context: ?d, supports: supports};
+    val s:     opt[B.DType] = opt[B.DType].some{B.DType.single{}};
+    val i32:   opt[B.DType] = opt[B.DType].some{B.DType.int32{}};
+    val no:    opt[B.DType] = opt[B.DType].none{};
+    val bytes: [2]B.DType   = [2]B.DType{B.DType.int8{}, B.DType.uint8{}};
+
+    var i: usize = 0;
+    for (i < $length_of(bytes)) {
+        val bad:   opt[B.DType] = opt[B.DType].some{bytes[i]};
+        var cases: [11]B.Query  = [11]B.Query{
+            B.Query{op: B.Operation.fill{}, y: bad, a: no, b: no},
+            B.Query{op: B.Operation.copy{}, y: bad, a: s, b: no},
+            B.Query{op: B.Operation.copy{}, y: s, a: bad, b: no},
+            B.Query{op: B.Operation.gather{}, y: bad, a: s, b: i32},
+            B.Query{op: B.Operation.gather{}, y: s, a: bad, b: i32},
+            B.Query{op: B.Operation.add{}, y: bad, a: s, b: s},
+            B.Query{op: B.Operation.add{}, y: s, a: bad, b: s},
+            B.Query{op: B.Operation.add{}, y: s, a: s, b: bad},
+            B.Query{op: B.Operation.product{}, y: bad, a: s, b: s},
+            B.Query{op: B.Operation.product{}, y: s, a: bad, b: s},
+            B.Query{op: B.Operation.product{}, y: s, a: s, b: bad}
+        };
+        var j: usize = 0;
+        for (j < $length_of(cases)) {
+            if (B.supports(?bd, ?cases[j])) { ret (i * 20 + j + 1)::i32; }
+            j = j + 1;
+        }
+        var buf: B.Buffer = B.Buffer{dtype: bytes[i], bytes: 16};
+        if (allocate(?d, nil, ?buf)) { ret (i + 50)::i32; }
+        i = i + 1;
+    }
 }
 
 test order_many_tracks_multi_output_hazards {

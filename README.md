@@ -22,7 +22,7 @@ SMLL's demos use this backend for chat, training, images and speech.
 
 ## What it does
 
-The backend requires Vulkan 1.1 and no optional device feature. It uses cooperative matrices where a device has them. It stores `single`, `half`, `bfloat` and `int32` tensors, and no `double`. Commands whose operands are all `int32` compute in exact 32-bit integers, and the 16-bit precisions pack two elements per word and compute in `single`. One device runs one command stream at a time.
+The backend requires Vulkan 1.1 and no optional device feature. It uses cooperative matrices where a device has them. It stores `single`, `half`, `bfloat` and `int32` tensors, and no `double`, `int8` or `uint8`. Commands whose operands are all `int32` compute in exact 32-bit integers, and the 16-bit precisions pack two elements per word and compute in `single`. One device runs one command stream at a time.
 
 Tensors live in device-local memory, or in mapped memory on devices that share it with the host. Commands, zero fills and uploads are recorded into a ring of frames, each with its own command buffer, descriptor pool, staging range and fence, so a training step queues without host round trips until something is read back. Each frame tracks the buffers it has read and written and places a barrier only where a command depends on an earlier one. Buffers are bound to regions of shared 64 MiB memory blocks, so allocating a tensor rarely reaches the driver, and emptied blocks are kept up to a fixed budget.
 
