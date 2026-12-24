@@ -169,10 +169,16 @@ fun codes(at: u32) u32x4 {
     ret u32x4{right.values[at], right.values[at + 1], right.values[at + 2], right.values[at + 3]};
 }
 
+# unscaled code dot products and activation sums for one packed block
+rec Sums {
+    dots: f32x4;
+    acts: f32x4;
+}
+
 # activations from position at, a multiple of a lot's length, through the packed block at word block, unscaled. four-bit
 # weights hold the block's first half in the low bits of each byte and its last half in the high bits
 #[relax("float-contract")]
-fun multiply_block($code: u32, at: u32, block: u32) f32x4 {
+fun multiply_block($code: u32, at: u32, block: u32) Sums {
     val a0: Stored = load_lot(L.A, code, at);
     val a1: Stored = load_lot(L.A, code, at + L.LOT);
     val a2: Stored = load_lot(L.A, code, at + 2 * L.LOT);
@@ -185,33 +191,51 @@ fun multiply_block($code: u32, at: u32, block: u32) f32x4 {
     val v: u32x4 = codes(block + 1);
     if (s.op == L.Q4) {
         val w: u32x4 = v >> P.NIBBLE;
-        ret multiply_codes(x0, v[0], v[1], P.LOW, P.Q4_ZERO) + multiply_codes(x1, v[2], v[3], P.LOW, P.Q4_ZERO) +
-            multiply_codes(x2, w[0], w[1], P.LOW, P.Q4_ZERO) + multiply_codes(x3, w[2], w[3], P.LOW, P.Q4_ZERO);
+        ret Sums{
+            dots: multiply_codes(x0, v[0], v[1], P.LOW, P.Q4_ZERO) + multiply_codes(x1, v[2], v[3], P.LOW, P.Q4_ZERO) +
+                multiply_codes(x2, w[0], w[1], P.LOW, P.Q4_ZERO) + multiply_codes(x3, w[2], w[3], P.LOW, P.Q4_ZERO)
+        };
+    }
+    if (s.op == L.Q4_MIN) {
+        val w:    u32x4 = v >> P.NIBBLE;
+        val dots: f32x4 = multiply_codes(x0, v[0], v[1], P.LOW, 0) + multiply_codes(x1, v[2], v[3], P.LOW, 0) +
+            multiply_codes(x2, w[0], w[1], P.LOW, 0) + multiply_codes(x3, w[2], w[3], P.LOW, 0);
+        val acts: f32x4 = (x0.low + x0.high) + (x1.low + x1.high) + (x2.low + x2.high) + (x3.low + x3.high);
+        ret Sums{dots: dots, acts: acts};
     }
     val w: u32x4 = codes(block + 5);
-    ret multiply_codes(x0, v[0], v[1], P.FULL, P.Q8_ZERO) + multiply_codes(x1, v[2], v[3], P.FULL, P.Q8_ZERO) +
-        multiply_codes(x2, w[0], w[1], P.FULL, P.Q8_ZERO) + multiply_codes(x3, w[2], w[3], P.FULL, P.Q8_ZERO);
+    ret Sums{
+        dots: multiply_codes(x0, v[0], v[1], P.FULL, P.Q8_ZERO) + multiply_codes(x1, v[2], v[3], P.FULL, P.Q8_ZERO) +
+            multiply_codes(x2, w[0], w[1], P.FULL, P.Q8_ZERO) + multiply_codes(x3, w[2], w[3], P.FULL, P.Q8_ZERO)
+    };
 }
 
 # the same for a block that ends early or whose activations do not start a lot, from activation k of the row at start
 #[relax("float-contract")]
-fun gather_block(start: u32, k: u32, block: u32) f32x4 {
-    var sum: f32x4 = splat(0.0);
-    var i:   u32   = 0;
+fun gather_block(start: u32, k: u32, block: u32) Sums {
+    var dots: f32x4 = splat(0.0);
+    var acts: f32x4 = splat(0.0);
+    var i:    u32   = 0;
     for (i < P.GROUP / L.LOT && k + i * L.LOT < s.inner) {
         val x: Lot = gather_lot(start, k + i * L.LOT);
         if (s.op == L.Q4) {
             val at:    u32 = block + 1 + i % 2 * 2;
             val shift: u32 = i / 2 * P.NIBBLE;
-            sum = sum + multiply_codes(x, right.values[at] >> shift, right.values[at + 1] >> shift, P.LOW, P.Q4_ZERO);
+            dots = dots + multiply_codes(x, right.values[at] >> shift, right.values[at + 1] >> shift, P.LOW, P.Q4_ZERO);
+        }
+        or (s.op == L.Q4_MIN) {
+            val at:    u32 = block + 1 + i % 2 * 2;
+            val shift: u32 = i / 2 * P.NIBBLE;
+            dots = dots + multiply_codes(x, right.values[at] >> shift, right.values[at + 1] >> shift, P.LOW, 0);
+            acts = acts + (x.low + x.high);
         }
         or {
             val at: u32 = block + 1 + i * 2;
-            sum = sum + multiply_codes(x, right.values[at], right.values[at + 1], P.FULL, P.Q8_ZERO);
+            dots = dots + multiply_codes(x, right.values[at], right.values[at + 1], P.FULL, P.Q8_ZERO);
         }
         i = i + 1;
     }
-    ret sum;
+    ret Sums{dots: dots, acts: acts};
 }
 
 # contraction of the packed row at p over the blocks from first with the given stride
@@ -221,20 +245,26 @@ fun contract_blocks(p: Place, first: u32, stride: u32) f32 {
     val code:  u32 = storage(L.A);
     val whole: u1  = p.a % L.LOT == 0 && code != L.INT32 && bits(L.A) == code;
     var words: u32 = P.Q8_WORDS;
-    if (s.op == L.Q4) { words = P.Q4_WORDS; }
+    if (s.op == L.Q4 || s.op == L.Q4_MIN) { words = P.Q4_WORDS; }
 
     var out: f32 = 0.0;
     var g:   u32 = first;
     for (g * P.GROUP < s.inner) {
-        val k:     u32   = g * P.GROUP;
-        val block: u32   = p.b + g * words;
-        var sum:   f32x4 = splat(0.0);
+        val k:     u32 = g * P.GROUP;
+        val block: u32 = p.b + g * words;
+        var sum:   Sums;
         if (!whole || k + P.GROUP > s.inner) { sum = gather_block(p.a, k, block); }
         or (code == L.SINGLE)                { sum = multiply_block(L.SINGLE, p.a + k, block); }
         or (code == L.HALF)                  { sum = multiply_block(L.HALF, p.a + k, block); }
         or                                   { sum = multiply_block(L.BFLOAT, p.a + k, block); }
-        out = out + right.values[block]:~f32 * total(sum);
-        g   = g + stride;
+        if (s.op == L.Q4_MIN) {
+            val head: u32 = right.values[block];
+            out = out + (head << P.BFLOAT_SHIFT):~f32 * total(sum.dots) + (head & P.BFLOAT_MASK):~f32 * total(sum.acts);
+        }
+        or {
+            out = out + right.values[block]:~f32 * total(sum.dots);
+        }
+        g = g + stride;
     }
     ret out;
 }

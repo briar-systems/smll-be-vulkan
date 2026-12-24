@@ -150,6 +150,8 @@ pub val POOL_MAX_GRAD: u32 = 39;  # gradient of the image from that of its great
 
 pub val TOTAL: u32 = 40;  # sum over the inner axis with a term of the second input
 
+pub val Q4_MIN: u32 = 41;  # product with packed asymmetric four-bit weights (scale and min)
+
 pub val ELEMENT: u32 = 0;  # one invocation per output element
 pub val GROUPED: u32 = 1;  # one workgroup per output and inner chunk
 pub val ROW:     u32 = 2;  # one workgroup per dense row
