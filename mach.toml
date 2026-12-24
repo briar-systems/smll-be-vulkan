@@ -153,8 +153,8 @@ pin = "e0f0c11ebc45d0d873631be79ccfefc2a09d21bf"
 
 [dep.smll]
 git = "https://github.com/briar-systems/smll"
-version = "^0.6.0"
-pin = "9f4d8e553fcc6bc6025b22a337c9653dedb2be4a"
+ref = "commit/7bd3f40928c77bcf03a384769be86bd83590d3c4"
+pin = "7bd3f40928c77bcf03a384769be86bd83590d3c4"
 
 [dep.vk]
 git = "https://github.com/briar-systems/mach-vk"
