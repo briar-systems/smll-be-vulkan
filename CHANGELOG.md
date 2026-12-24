@@ -9,9 +9,16 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-24
+
 ### Added
 
-- Custom SPIR-V compute kernels can be compiled through `Program` and `compile` and dispatched with `Operation.custom`, reusing the device pipeline cache and ordering buffer hazards alongside built-in commands ([#43](https://github.com/briar-systems/smll-be-vulkan/issues/43)).
+- `compile` makes a `backend.Kernel` of a SPIR-V compute module that a `Program` describes, for `kernel.custom` of SMLL. A custom kernel runs in order with the built-in commands and without a manual sync. The module targets Vulkan 1.1 without optional features, and code or limits that do not fit the device are refused before the driver sees them ([#43](https://github.com/briar-systems/smll-be-vulkan/issues/43)).
+
+### Changed
+
+- **Breaking:** the backend moves to SMLL 0.7 and answers its `backend.Query` and `backend.Kind`. A project that depends on both moves with it ([smll#124](https://github.com/briar-systems/smll/issues/124)).
+- Tensors in `int8` and `uint8`, which are new in SMLL 0.7, are refused. Only the CPU stores them for now ([#56](https://github.com/briar-systems/smll-be-vulkan/issues/56)).
 
 ## [0.6.0] - 2026-12-23
 
