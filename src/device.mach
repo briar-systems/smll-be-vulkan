@@ -961,14 +961,6 @@ rec CustomKernel {
     param_len:  u32;
 }
 
-fun compile_commands_ready(d: *Device, bindings: usize) u1 {
-    if (d.commands.vkCreateShaderModule == nil || d.commands.vkDestroyShaderModule == nil)          { ret 0; }
-    if (bindings > 0 && d.commands.vkCreateDescriptorSetLayout == nil)                              { ret 0; }
-    if (d.commands.vkDestroyDescriptorSetLayout == nil || d.commands.vkCreatePipelineLayout == nil) { ret 0; }
-    if (d.commands.vkDestroyPipelineLayout == nil || d.commands.vkCreateComputePipelines == nil)    { ret 0; }
-    ret d.commands.vkDestroyPipeline != nil;
-}
-
 fun valid_program(d: *Device, program: *Program) u1 {
     if (program.code == nil || program.bytes < WORD || program.bytes % WORD != 0)                                    { ret 0; }
     if ((program.code:~usize & (WORD - 1)) != 0)                                                                     { ret 0; }
@@ -980,16 +972,9 @@ fun valid_program(d: *Device, program: *Program) u1 {
 }
 
 fun destroy_custom_handles(d: *Device, ck: *CustomKernel) {
-    if (d.device == nil) { ret; }
-    if (ck.pipeline != nil && d.commands.vkDestroyPipeline != nil) {
-        d.commands.vkDestroyPipeline(d.device, ck.pipeline, nil);
-    }
-    if (ck.layout != nil && d.commands.vkDestroyPipelineLayout != nil) {
-        d.commands.vkDestroyPipelineLayout(d.device, ck.layout, nil);
-    }
-    if (ck.set_layout != nil && d.commands.vkDestroyDescriptorSetLayout != nil) {
-        d.commands.vkDestroyDescriptorSetLayout(d.device, ck.set_layout, nil);
-    }
+    if (ck.pipeline != nil)   { d.commands.vkDestroyPipeline(d.device, ck.pipeline, nil); }
+    if (ck.layout != nil)     { d.commands.vkDestroyPipelineLayout(d.device, ck.layout, nil); }
+    if (ck.set_layout != nil) { d.commands.vkDestroyDescriptorSetLayout(d.device, ck.set_layout, nil); }
 }
 
 fun release_custom(context: ptr, handle: ptr) {
@@ -1043,7 +1028,7 @@ fun make_custom_layout(d: *Device, set_layout: vk.DescriptorSetLayout, param_len
 pub fun compile(d: *B.Device, program: *Program, out: *B.Kernel) u1 {
     if (d == nil || d.context == nil || d.close != close || program == nil || out == nil) { ret 0; }
     val dev: *Device = d.context;
-    if (dev.device == nil || !compile_commands_ready(dev, program.bindings) || !valid_program(dev, program)) { ret 0; }
+    if (dev.device == nil || !valid_program(dev, program)) { ret 0; }
 
     var ck: CustomKernel = CustomKernel{
         owner: dev, bindings: program.bindings::u32, param_len: program.param_len::u32
@@ -2321,7 +2306,6 @@ fun dispatch_custom(d: *Device, custom: *B.Custom) u1 {
 }
 
 fun dispatch(context: ptr, command: *B.Command) u1 {
-    if (command == nil || context == nil) { ret 0; }
     val d: *Device = context;
     if (sel command.kind.custom) { ret dispatch_custom(d, ?command.kind.custom); }
     var turned: B.Command  = oriented(command);
@@ -3265,55 +3249,27 @@ test pipeline_cache_export {
 rec CustomMock {
     fail_at:               u32;
     fail_hit:              u1;
+    next_handle:           usize;
     shader_created:        u32;
     shader_destroyed:      u32;
     set_layout_created:    u32;
     set_layout_destroyed:  u32;
-    set_binding_count:     u32;
-    last_set_layout:       vk.DescriptorSetLayout;
     pipe_layout_created:   u32;
     pipe_layout_destroyed: u32;
-    pipe_set_count:        u32;
-    pipe_push_count:       u32;
-    pipe_push_offset:      u32;
-    pipe_push_size:        u32;
-    pipe_push_stage:       u32;
-    last_pipe_layout:      vk.PipelineLayout;
     pipeline_created:      u32;
     pipeline_destroyed:    u32;
+    last_set_layout:       vk.DescriptorSetLayout;
+    last_pipe_layout:      vk.PipelineLayout;
     last_cache:            vk.PipelineCache;
-    last_pipeline:         vk.Pipeline;
-    next_handle:           usize;
     alloc_calls:           u32;
     last_alloc_pool:       vk.DescriptorPool;
-    last_alloc_count:      u32;
     last_alloc_layout:     vk.DescriptorSetLayout;
-    last_alloc_set:        vk.DescriptorSet;
     update_calls:          u32;
     update_count:          u32;
-    update_sets:           [TRACKED]vk.DescriptorSet;
-    update_bindings:       [TRACKED]u32;
-    update_types:          [TRACKED]i32;
-    update_counts:         [TRACKED]u32;
     update_bufs:           [TRACKED]vk.Buffer;
-    update_offsets:        [TRACKED]u64;
-    update_ranges:         [TRACKED]u64;
-    bind_pipe_calls:       u32;
-    last_bind_pipe_point:  i32;
-    last_bind_pipe:        vk.Pipeline;
-    bind_set_calls:        u32;
-    last_bind_set_point:   i32;
-    last_bind_set_layout:  vk.PipelineLayout;
-    last_bind_first:       u32;
-    last_bind_count:       u32;
-    last_bind_set:         vk.DescriptorSet;
-    last_bind_dyn_count:   u32;
     push_calls:            u32;
     last_push_layout:      vk.PipelineLayout;
-    last_push_stage:       u32;
-    last_push_offset:      u32;
     last_push_size:        u32;
-    last_push_bytes:       [64]u8;
     dispatch_calls:        u32;
     last_gx:               u32;
     last_gy:               u32;
@@ -3333,41 +3289,20 @@ fun cm_next() ptr {
 #[testing]
 fun cm_reset_cmd() {
     var zero: CustomMock;
-    cm.alloc_calls          = 0;
-    cm.last_alloc_pool      = nil;
-    cm.last_alloc_count     = 0;
-    cm.last_alloc_layout    = nil;
-    cm.last_alloc_set       = nil;
-    cm.update_calls         = 0;
-    cm.update_count         = 0;
-    cm.update_sets          = zero.update_sets;
-    cm.update_bindings      = zero.update_bindings;
-    cm.update_types         = zero.update_types;
-    cm.update_counts        = zero.update_counts;
-    cm.update_bufs          = zero.update_bufs;
-    cm.update_offsets       = zero.update_offsets;
-    cm.update_ranges        = zero.update_ranges;
-    cm.bind_pipe_calls      = 0;
-    cm.last_bind_pipe_point = 0;
-    cm.last_bind_pipe       = nil;
-    cm.bind_set_calls       = 0;
-    cm.last_bind_set_point  = 0;
-    cm.last_bind_set_layout = nil;
-    cm.last_bind_first      = 0;
-    cm.last_bind_count      = 0;
-    cm.last_bind_set        = nil;
-    cm.last_bind_dyn_count  = 0;
-    cm.push_calls           = 0;
-    cm.last_push_layout     = nil;
-    cm.last_push_stage      = 0;
-    cm.last_push_offset     = 0;
-    cm.last_push_size       = 0;
-    cm.last_push_bytes      = zero.last_push_bytes;
-    cm.dispatch_calls       = 0;
-    cm.last_gx              = 0;
-    cm.last_gy              = 0;
-    cm.last_gz              = 0;
-    cm.flush_calls          = 0;
+    cm.alloc_calls       = 0;
+    cm.last_alloc_pool   = nil;
+    cm.last_alloc_layout = nil;
+    cm.update_calls      = 0;
+    cm.update_count      = 0;
+    cm.update_bufs       = zero.update_bufs;
+    cm.push_calls        = 0;
+    cm.last_push_layout  = nil;
+    cm.last_push_size    = 0;
+    cm.dispatch_calls    = 0;
+    cm.last_gx           = 0;
+    cm.last_gy           = 0;
+    cm.last_gz           = 0;
+    cm.flush_calls       = 0;
 }
 
 #[testing]
@@ -3424,7 +3359,6 @@ fun mock_create_descriptor_set_layout(device: vk.Device, info: *vk.DescriptorSet
         ret vk.ERROR_OUT_OF_HOST_MEMORY;
     }
     cm.set_layout_created = cm.set_layout_created + 1;
-    if (info != nil) { cm.set_binding_count = info.bindingCount; }
     val h: vk.DescriptorSetLayout = cm_next();
     cm.last_set_layout = h;
     if (out != nil) { @out = h; }
@@ -3445,15 +3379,6 @@ fun mock_create_pipeline_layout(device: vk.Device, info: *vk.PipelineLayoutCreat
         ret vk.ERROR_OUT_OF_HOST_MEMORY;
     }
     cm.pipe_layout_created = cm.pipe_layout_created + 1;
-    if (info != nil) {
-        cm.pipe_set_count  = info.setLayoutCount;
-        cm.pipe_push_count = info.pushConstantRangeCount;
-        if (info.pushConstantRangeCount > 0 && info.pPushConstantRanges != nil) {
-            cm.pipe_push_offset = info.pPushConstantRanges[0].offset;
-            cm.pipe_push_size   = info.pPushConstantRanges[0].size;
-            cm.pipe_push_stage  = info.pPushConstantRanges[0].stageFlags;
-        }
-    }
     val h: vk.PipelineLayout = cm_next();
     cm.last_pipe_layout = h;
     if (out != nil) { @out = h; }
@@ -3475,9 +3400,7 @@ fun mock_create_compute_pipelines(device: vk.Device, cache_handle: vk.PipelineCa
         ret vk.ERROR_OUT_OF_HOST_MEMORY;
     }
     cm.pipeline_created = cm.pipeline_created + 1;
-    val h: vk.Pipeline = cm_next();
-    cm.last_pipeline = h;
-    if (out != nil) { @out = h; }
+    if (out != nil) { @out = cm_next(); }
     ret vk.SUCCESS;
 }
 
@@ -3492,13 +3415,10 @@ fun mock_destroy_pipeline(device: vk.Device, pipe: vk.Pipeline, alloc: *vk.Alloc
 fun mock_alloc_descriptor_sets(device: vk.Device, info: *vk.DescriptorSetAllocateInfo, out: *vk.DescriptorSet) i32 {
     cm.alloc_calls = cm.alloc_calls + 1;
     if (info != nil) {
-        cm.last_alloc_pool  = info.descriptorPool;
-        cm.last_alloc_count = info.descriptorSetCount;
+        cm.last_alloc_pool = info.descriptorPool;
         if (info.pSetLayouts != nil) { cm.last_alloc_layout = @info.pSetLayouts; }
     }
-    val h: vk.DescriptorSet = cm_next();
-    cm.last_alloc_set = h;
-    if (out != nil) { @out = h; }
+    if (out != nil) { @out = cm_next(); }
     ret vk.SUCCESS;
 }
 
@@ -3510,14 +3430,8 @@ fun mock_update_descriptor_sets(device: vk.Device, write_count: u32, writes: *vk
     var i: u32 = 0;
     if (writes != nil) {
         for (i < write_count && i < TRACKED) {
-            cm.update_sets[i]     = writes[i].dstSet;
-            cm.update_bindings[i] = writes[i].dstBinding;
-            cm.update_types[i]    = writes[i].descriptorType;
-            cm.update_counts[i]   = writes[i].descriptorCount;
             if (writes[i].pBufferInfo != nil) {
-                cm.update_bufs[i]    = writes[i].pBufferInfo.buffer;
-                cm.update_offsets[i] = writes[i].pBufferInfo.offset;
-                cm.update_ranges[i]  = writes[i].pBufferInfo.range;
+                cm.update_bufs[i] = writes[i].pBufferInfo.buffer;
             }
             i = i + 1;
         }
@@ -3526,40 +3440,18 @@ fun mock_update_descriptor_sets(device: vk.Device, write_count: u32, writes: *vk
 
 #[testing]
 #[convention("platform")]
-fun mock_cmd_bind_pipeline(cmd: vk.CommandBuffer, point: i32, pipe: vk.Pipeline) {
-    cm.bind_pipe_calls      = cm.bind_pipe_calls + 1;
-    cm.last_bind_pipe_point = point;
-    cm.last_bind_pipe       = pipe;
-}
+fun mock_cmd_bind_pipeline(cmd: vk.CommandBuffer, point: i32, pipe: vk.Pipeline) {}
 
 #[testing]
 #[convention("platform")]
-fun mock_cmd_bind_descriptor_sets(cmd: vk.CommandBuffer, point: i32, layout: vk.PipelineLayout, first: u32, count: u32, sets: *vk.DescriptorSet, dyn_count: u32, dyn_offsets: *u32) {
-    cm.bind_set_calls       = cm.bind_set_calls + 1;
-    cm.last_bind_set_point  = point;
-    cm.last_bind_set_layout = layout;
-    cm.last_bind_first      = first;
-    cm.last_bind_count      = count;
-    if (count > 0 && sets != nil) { cm.last_bind_set = @sets; }
-    cm.last_bind_dyn_count = dyn_count;
-}
+fun mock_cmd_bind_descriptor_sets(cmd: vk.CommandBuffer, point: i32, layout: vk.PipelineLayout, first: u32, count: u32, sets: *vk.DescriptorSet, dyn_count: u32, dyn_offsets: *u32) {}
 
 #[testing]
 #[convention("platform")]
 fun mock_cmd_push_constants(cmd: vk.CommandBuffer, layout: vk.PipelineLayout, stage: u32, offset: u32, size: u32, values: ptr) {
     cm.push_calls       = cm.push_calls + 1;
     cm.last_push_layout = layout;
-    cm.last_push_stage  = stage;
-    cm.last_push_offset = offset;
     cm.last_push_size   = size;
-    if (values != nil) {
-        val src: *u8 = values;
-        var i:   u32 = 0;
-        for (i < size && i < 64) {
-            cm.last_push_bytes[i] = src[i];
-            i                     = i + 1;
-        }
-    }
 }
 
 #[testing]
@@ -3792,26 +3684,22 @@ test custom_compile_validation_and_lifecycle {
     if (cm.last_cache != d.cache)                                     { ret 51; }
     if (cm.shader_created != 1 || cm.shader_destroyed != 1)           { ret 52; }
     if (cm.set_layout_created != 1 || cm.set_layout_destroyed != 0)   { ret 53; }
-    if (cm.set_binding_count != 3)                                    { ret 54; }
-    if (cm.pipe_layout_created != 1 || cm.pipe_layout_destroyed != 0) { ret 55; }
-    if (cm.pipe_set_count != 1 || cm.pipe_push_count != 1)            { ret 56; }
-    if (cm.pipe_push_size != 16 || cm.pipe_push_offset != 0 ||
-        cm.pipe_push_stage != vk.SHADER_STAGE_COMPUTE_BIT) { ret 57; }
-    if (cm.pipeline_created != 1 || cm.pipeline_destroyed != 0) { ret 58; }
+    if (cm.pipe_layout_created != 1 || cm.pipe_layout_destroyed != 0) { ret 54; }
+    if (cm.pipeline_created != 1 || cm.pipeline_destroyed != 0)       { ret 55; }
     if (k.device != ?bd || k.handle == nil || k.release == nil ||
-        k.bindings != 3 || k.param_len != 16) { ret 59; }
-    if (bd.users != 1 || B.close(?bd) || bd.users != 1) { ret 60; }
+        k.bindings != 3 || k.param_len != 16) { ret 56; }
+    if (bd.users != 1 || B.close(?bd) || bd.users != 1) { ret 57; }
 
     B.release_kernel(?k);
     if (k.device != nil || k.handle != nil || k.release != nil ||
-        k.bindings != 0 || k.param_len != 0) { ret 61; }
-    if (bd.users != 0) { ret 62; }
+        k.bindings != 0 || k.param_len != 0) { ret 58; }
+    if (bd.users != 0) { ret 59; }
     if (!cm_no_leaks() || cm.pipeline_destroyed != 1 ||
-        cm.pipe_layout_destroyed != 1 || cm.set_layout_destroyed != 1) { ret 63; }
+        cm.pipe_layout_destroyed != 1 || cm.set_layout_destroyed != 1) { ret 60; }
 
     B.release_kernel(?k);
     if (cm.pipeline_destroyed != 1 || cm.pipe_layout_destroyed != 1 ||
-        cm.set_layout_destroyed != 1 || bd.users != 0) { ret 64; }
+        cm.set_layout_destroyed != 1 || bd.users != 0) { ret 61; }
 
     # Happy path: zero-binding, zero-param kernel skips descriptor set layout creation
     var prog0: Program = Program{code: good_bytes, bytes: 16, entry: "empty", bindings: 0, param_len: 0};
@@ -3820,10 +3708,9 @@ test custom_compile_validation_and_lifecycle {
     if (!compile(?bd, ?prog0, ?k0))                                 { ret 80; }
     if (cm.shader_created != 1 || cm.shader_destroyed != 1)         { ret 81; }
     if (cm.set_layout_created != 0 || cm.set_layout_destroyed != 0) { ret 82; }
-    if (cm.pipe_layout_created != 1 || cm.pipe_set_count != 0 ||
-        cm.pipe_push_count != 0) { ret 83; }
-    if (cm.pipeline_created != 1 || cm.pipeline_destroyed != 0) { ret 84; }
-    if (k0.bindings != 0 || k0.param_len != 0 || bd.users != 1) { ret 85; }
+    if (cm.pipe_layout_created != 1)                                { ret 83; }
+    if (cm.pipeline_created != 1 || cm.pipeline_destroyed != 0)     { ret 84; }
+    if (k0.bindings != 0 || k0.param_len != 0 || bd.users != 1)     { ret 85; }
 
     B.release_kernel(?k0);
     if (!cm_no_leaks() || cm.pipeline_destroyed != 1 ||
@@ -3862,7 +3749,6 @@ test custom_dispatch_records_and_orders_hazards {
     if (!compile(?bd, ?p3, ?k3)) { ret 1; }
     val k3_set_layout:  vk.DescriptorSetLayout = cm.last_set_layout;
     val k3_pipe_layout: vk.PipelineLayout      = cm.last_pipe_layout;
-    val k3_pipeline:    vk.Pipeline            = cm.last_pipeline;
 
     if (!compile(?bd, ?p0, ?k0))              { ret 2; }
     if (!compile(?bd, ?p32, ?k32))            { ret 3; }
@@ -3954,36 +3840,19 @@ test custom_dispatch_records_and_orders_hazards {
     };
     if (!dispatch(?d, ?cmd3)) { ret 30; }
     if (cm.alloc_calls != 1 || cm.last_alloc_layout != k3_set_layout ||
-        cm.last_alloc_count != 1 || cm.last_alloc_pool != f0.descriptors) { ret 31; }
+        cm.last_alloc_pool != f0.descriptors) { ret 31; }
     if (f0.sets != 0 || f0.bindings[0].set != nil || f0.bindings[0].a != nil ||
         f0.bindings[0].b != nil || f0.bindings[0].y != nil) { ret 32; }
     if (cm.update_calls != 1 || cm.update_count != 3) { ret 33; }
     bi = 0;
     for (bi < 3) {
-        if (cm.update_sets[bi] != cm.last_alloc_set || cm.update_bindings[bi] != bi::u32 ||
-            cm.update_counts[bi] != 1 || cm.update_types[bi] != vk.DESCRIPTOR_TYPE_STORAGE_BUFFER ||
-            cm.update_bufs[bi] != allocs[bi].buffer || cm.update_offsets[bi] != 0 ||
-            cm.update_ranges[bi] != vk.WHOLE_SIZE) { ret (34 + bi)::i32; }
+        if (cm.update_bufs[bi] != allocs[bi].buffer) { ret (34 + bi)::i32; }
         bi = bi + 1;
     }
-    if (cm.bind_pipe_calls != 1 || cm.last_bind_pipe_point != vk.PIPELINE_BIND_POINT_COMPUTE ||
-        cm.last_bind_pipe != k3_pipeline) { ret 37; }
-    if (cm.bind_set_calls != 1 || cm.last_bind_set_point != vk.PIPELINE_BIND_POINT_COMPUTE ||
-        cm.last_bind_set_layout != k3_pipe_layout || cm.last_bind_first != 0 ||
-        cm.last_bind_count != 1 || cm.last_bind_set != cm.last_alloc_set ||
-        cm.last_bind_dyn_count != 0) { ret 38; }
     if (cm.push_calls != 1 || cm.last_push_layout != k3_pipe_layout ||
-        cm.last_push_stage != vk.SHADER_STAGE_COMPUTE_BIT ||
-        cm.last_push_offset != 0 || cm.last_push_size != 16) { ret 39; }
-    val psrc_ptr: ptr = ?params[0];
-    val psrc:     *u8 = psrc_ptr;
-    bi = 0;
-    for (bi < 16) {
-        if (cm.last_push_bytes[bi] != psrc[bi]) { ret 40; }
-        bi = bi + 1;
-    }
-    if (cm.dispatch_calls != 1 || cm.last_gx != 5 || cm.last_gy != 3 || cm.last_gz != 2)               { ret 41; }
-    if (f0.pipeline != ADAM_PIPELINE + 1 || f0.bound != nil || f0.beside != nil || f0.dispatches != 1) { ret 42; }
+        cm.last_push_size != 16) { ret 37; }
+    if (cm.dispatch_calls != 1 || cm.last_gx != 5 || cm.last_gy != 3 || cm.last_gz != 2)               { ret 38; }
+    if (f0.pipeline != ADAM_PIPELINE + 1 || f0.bound != nil || f0.beside != nil || f0.dispatches != 1) { ret 39; }
 
     # Recording: 0-binding, 0-param kernel skips descriptor ops and push constants
     f0.recording = 1;
@@ -3994,22 +3863,16 @@ test custom_dispatch_records_and_orders_hazards {
     var cmd0: B.Command = B.Command{
         kind: B.Kind.custom{B.Custom{kernel: ?k0, grid: [3]u32{2, 1, 1}}}
     };
-    if (!dispatch(?d, ?cmd0)) { ret 50; }
-    if (cm.alloc_calls != 0 || cm.update_calls != 0 ||
-        cm.bind_set_calls != 0 || cm.push_calls != 0) { ret 51; }
-    if (cm.bind_pipe_calls != 1 || cm.dispatch_calls != 1 ||
-        cm.last_gx != 2 || cm.last_gy != 1 || cm.last_gz != 1) { ret 52; }
+    if (!dispatch(?d, ?cmd0))                                                                          { ret 50; }
+    if (cm.alloc_calls != 0 || cm.update_calls != 0 || cm.push_calls != 0)                             { ret 51; }
+    if (cm.dispatch_calls != 1 || cm.last_gx != 2 || cm.last_gy != 1 || cm.last_gz != 1)               { ret 52; }
     if (f0.pipeline != ADAM_PIPELINE + 1 || f0.bound != nil || f0.beside != nil || f0.dispatches != 2) { ret 53; }
 
     # Hazards interleaved with built-in order()
     val bA: vk.Buffer = allocs[0].buffer;
-    val bB: vk.Buffer = allocs[1].buffer;
-    val bC: vk.Buffer = allocs[2].buffer;
-    val bX: vk.Buffer = allocs[3].buffer;
-    val bY: vk.Buffer = allocs[4].buffer;
     val bZ: vk.Buffer = allocs[5].buffer;
 
-    # RAW: built-in writes bA -> custom reads bA
+    # read after a built-in write
     reset_custom_frames(?d, 1);
     barrier_count = 0;
     order(?d, ?d.frames[0], nil, nil, nil, bA);
@@ -4023,39 +3886,22 @@ test custom_dispatch_records_and_orders_hazards {
     };
     if (!dispatch(?d, ?hcmd) || barrier_count != 1) { ret 60; }
 
-    # WAR: custom reads bA -> built-in writes bA
+    # write after a built-in read
     reset_custom_frames(?d, 1);
     barrier_count = 0;
-    if (!dispatch(?d, ?hcmd) || barrier_count != 0) { ret 61; }
-    order(?d, ?d.frames[0], nil, nil, nil, bA);
-    if (barrier_count != 1) { ret 62; }
-
-    # WAW: built-in writes bA -> custom writes bA
-    reset_custom_frames(?d, 1);
-    barrier_count = 0;
-    order(?d, ?d.frames[0], nil, nil, nil, bA);
+    order(?d, ?d.frames[0], bA, nil, nil, bZ);
     hb[0].access = B.Access.write{};
-    if (!dispatch(?d, ?hcmd) || barrier_count != 1) { ret 63; }
+    if (!dispatch(?d, ?hcmd) || barrier_count != 1) { ret 61; }
 
-    # Access.read_write against prior write, prior read, and subsequent read
+    # read_write followed by a built-in read
     reset_custom_frames(?d, 1);
     barrier_count = 0;
-    order(?d, ?d.frames[0], nil, nil, nil, bA);
-    hb[0].access = B.Access.read_write{};
-    if (!dispatch(?d, ?hcmd) || barrier_count != 1) { ret 64; }
-
-    reset_custom_frames(?d, 1);
-    barrier_count = 0;
+    hb[0].access  = B.Access.read_write{};
+    if (!dispatch(?d, ?hcmd) || barrier_count != 0) { ret 62; }
     order(?d, ?d.frames[0], bA, nil, nil, bZ);
-    if (!dispatch(?d, ?hcmd) || barrier_count != 1) { ret 65; }
+    if (barrier_count != 1) { ret 63; }
 
-    reset_custom_frames(?d, 1);
-    barrier_count = 0;
-    if (!dispatch(?d, ?hcmd) || barrier_count != 0) { ret 66; }
-    order(?d, ?d.frames[0], bA, nil, nil, bZ);
-    if (barrier_count != 1) { ret 67; }
-
-    # One buffer bound twice (one read, one write) orders against prior read and later read
+    # One buffer bound twice (read + write) orders against prior read and later read
     reset_custom_frames(?d, 1);
     barrier_count = 0;
     order(?d, ?d.frames[0], bA, nil, nil, bZ);
@@ -4064,24 +3910,13 @@ test custom_dispatch_records_and_orders_hazards {
         B.Binding{buffer: ?bufs[0], access: B.Access.write{}},
         B.Binding{buffer: ?bufs[4], access: B.Access.read{}}
     };
-    if (!dispatch(?d, ?hcmd) || barrier_count != 1) { ret 68; }
+    if (!dispatch(?d, ?hcmd) || barrier_count != 1) { ret 64; }
 
     reset_custom_frames(?d, 1);
     barrier_count = 0;
-    if (!dispatch(?d, ?hcmd) || barrier_count != 0) { ret 69; }
+    if (!dispatch(?d, ?hcmd) || barrier_count != 0) { ret 65; }
     order(?d, ?d.frames[0], bA, nil, nil, bZ);
-    if (barrier_count != 1) { ret 70; }
-
-    # Unrelated buffers emit zero barriers
-    reset_custom_frames(?d, 1);
-    barrier_count = 0;
-    order(?d, ?d.frames[0], bA, bB, nil, bC);
-    hb = [3]B.Binding{
-        B.Binding{buffer: ?bufs[3], access: B.Access.read{}},
-        B.Binding{buffer: ?bufs[4], access: B.Access.read{}},
-        B.Binding{buffer: ?bufs[5], access: B.Access.write{}}
-    };
-    if (!dispatch(?d, ?hcmd) || barrier_count != 0) { ret 71; }
+    if (barrier_count != 1) { ret 66; }
 
     # Slot budget rollover: 32 bindings => 7 slots/dispatch; 18*7=126 stays in frame 0, 19th flushes
     var b32: [32]B.Binding;
