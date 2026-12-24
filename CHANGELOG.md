@@ -9,6 +9,16 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-24
+
+### Added
+
+- The device multiplies by weights in four bits with a scale and a min, `quant.Format.int4_min` of SMLL, so GGUF files of type `Q4_K` and `Q4_1` run in 20 bytes for 32 weights instead of 36. It is as fast as `int4` ([#49](https://github.com/briar-systems/smll-be-vulkan/issues/49)).
+
+### Changed
+
+- The backend moves to SMLL 0.9.
+
 ## [0.8.0] - 2026-12-24
 
 ### Added
