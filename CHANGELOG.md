@@ -9,6 +9,16 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-24
+
+### Added
+
+- The device times its commands and transfers through `backend.profile_start`, `backend.profile_label` and `backend.profile_stop` of SMLL when its queue has timestamps. A sample does not hold the wait for the commands before it. With kernels of about 5 us it costs 7 to 9% on a Radeon 8060S, and nothing is recorded when it is off ([#44](https://github.com/briar-systems/smll-be-vulkan/issues/44)).
+
+### Changed
+
+- The backend moves to SMLL 0.8, with which reading a tensor waits for the device once instead of twice ([smll#181](https://github.com/briar-systems/smll/issues/181)).
+
 ## [0.7.0] - 2026-12-24
 
 ### Added
