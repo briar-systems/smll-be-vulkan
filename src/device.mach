@@ -56,6 +56,10 @@ val FNV_OFFSET:      u64   = 0xcbf29ce484222325;
 val FNV_PRIME:       u64   = 0x100000001b3;
 val CACHE_MAGIC:     [8]u8 = "SMLLVKPC";
 val SPIRV_MAGIC:     u32   = 0x07230203;
+val QUERY_PAIRS:     u32   = SUBMIT;
+val QUERIES:         u32   = 2 * QUERY_PAIRS;
+val UNHARVESTED:     u64   = ~(0::u64);
+val UNWRAP_ORIGIN:   u64   = 1u64 << 62;
 
 # reductions and products at least this long reduce across a workgroup
 val GROUP_INNER: usize = 64;
@@ -261,6 +265,46 @@ rec Binding {
     set: vk.DescriptorSet;
 }
 
+# one timestamp pair recorded in a frame's query pool for a caller sample
+# ---
+# sample:      index into the caller's sample array
+# group_start: whether the start timestamp used the compute/transfer stage after a barrier or frame start
+rec QuerySlot {
+    sample:      usize;
+    group_start: u1;
+}
+
+# backend-owned state of an active profiling run
+# ---
+# active:        whether profiling is collecting timestamps
+# failed:        whether any error invalidated the current run
+# in_item:       whether a top-level dispatch or staged transfer is executing
+# item_recorded: whether the active item issued at least one GPU op
+# has_ref:       whether ref_raw and ref_unwrapped hold an anchor tick
+# ref_raw:       masked raw timestamp of the latest unwrapped tick
+# ref_unwrapped: unwrapped tick value corresponding to ref_raw
+# samples:       caller-owned sample array kept alive until profile_stop or close
+# capacity:      number of entries in samples
+# seen:          total commands and transfers accepted during this run
+# label:         current caller-owned label, nil for none
+# item_index:    sample index assigned to the active item
+# item_timed:    metadata of the active item, written on its first GPU op
+rec Profile {
+    active:        u1;
+    failed:        u1;
+    in_item:       u1;
+    item_recorded: u1;
+    has_ref:       u1;
+    ref_raw:       u64;
+    ref_unwrapped: u64;
+    samples:       *B.Sample;
+    capacity:      usize;
+    seen:          usize;
+    label:         *u8;
+    item_index:    usize;
+    item_timed:    B.Timed;
+}
+
 # one command buffer recorded while earlier ones execute, with its own descriptors and staging range
 # ---
 # pool:        command memory reset when the frame is reused
@@ -278,6 +322,10 @@ rec Binding {
 # hazards:     accesses not yet ordered by a barrier
 # recording:   commands are being recorded
 # pending:     submitted and not yet waited on
+# queries:     timestamp query pool created lazily on first profile_start
+# query_pairs: query pairs recorded in query_slots
+# fresh_group: whether the next timed op starts a new barrier-ordered group
+# query_slots: metadata for each recorded timestamp pair
 rec Frame {
     pool:        vk.CommandPool;
     cmd:         vk.CommandBuffer;
@@ -295,6 +343,10 @@ rec Frame {
     hazards:     Hazards;
     recording:   u1;
     pending:     u1;
+    queries:     vk.QueryPool;
+    query_pairs: u32;
+    fresh_group: u1;
+    query_slots: [QUERY_PAIRS]QuerySlot;
 }
 
 rec Device {
@@ -307,6 +359,7 @@ rec Device {
     queue:           vk.Queue;
     family:          u32;
     shared:          u1;
+    timestamp_bits:  u32;
     vendor_id:       u32;
     device_id:       u32;
     driver_version:  u32;
@@ -335,6 +388,7 @@ rec Device {
     scratch:         Allocation;
     capacity:        usize;
     blocks:          *Block;
+    profile:         Profile;
 }
 
 fun instance(d: *Device, loader: vk.GetInstanceProcAddr) u1 {
@@ -586,7 +640,8 @@ fun open_device(d: *Device, loader: vk.GetInstanceProcAddr, index: usize) u1 {
     if (d.api.vkCreateDevice(d.physical, ?device, nil, ?d.device) != vk.SUCCESS)         { ret 0; }
     if (vk.load_device_into(?d.commands, gdpa, d.device) <= 0 || !complete(?d.commands)) { ret 0; }
     d.commands.vkGetDeviceQueue(d.device, family, 0, ?d.queue);
-    d.family = family;
+    d.family         = family;
+    d.timestamp_bits = queues[family].timestampValidBits;
     ret 1;
 }
 
@@ -798,6 +853,7 @@ fun destroy(d: *Device) {
             if (f.pool != nil)        { d.commands.vkDestroyCommandPool(d.device, f.pool, nil); }
             if (f.descriptors != nil) { d.commands.vkDestroyDescriptorPool(d.device, f.descriptors, nil); }
             if (f.fence != nil)       { d.commands.vkDestroyFence(d.device, f.fence, nil); }
+            if (f.queries != nil)     { d.commands.vkDestroyQueryPool(d.device, f.queries, nil); }
             i = i + 1;
         }
         i = 0;
@@ -848,8 +904,12 @@ fun open_with(loader: vk.GetInstanceProcAddr, cache_data: *u8, cache_bytes: usiz
         ret 0;
     }
 
+    var profiler: B.Profiler;
+    if (can_profile(d)) {
+        profiler = B.Profiler{start: profile_start, label: profile_label, stop: profile_stop};
+    }
     @device = B.Device{context: d, supports: supports, allocate: allocate, release: release,
-        transfer: transfer, dispatch: dispatch, synchronize: sync, close: close};
+        transfer: transfer, dispatch: dispatch, synchronize: sync, close: close, profiler: profiler};
     ret 1;
 }
 
@@ -1356,7 +1416,8 @@ fun barrier(d: *Device, f: *Frame) {
             vk.ACCESS_TRANSFER_WRITE_BIT | vk.ACCESS_HOST_READ_BIT
     };
     d.commands.vkCmdPipelineBarrier(f.cmd, stages, stages | vk.PIPELINE_STAGE_HOST_BIT, 0, 1, ?b, 0, nil, 0, nil);
-    f.hazards = Hazards{};
+    f.hazards     = Hazards{};
+    f.fresh_group = 1;
 }
 
 # start recording into the current frame, first waiting for its previous submission
@@ -1373,16 +1434,21 @@ fun begin(d: *Device) u1 {
     };
     if (d.commands.vkBeginCommandBuffer(f.cmd, ?info) != vk.SUCCESS) { ret 0; }
 
-    f.recording  = 1;
-    f.sets       = 0;
-    f.dispatches = 0;
-    f.pipeline   = ADAM_PIPELINE + 1;
-    f.bound      = nil;
-    f.beside     = nil;
-    f.plan       = 0;
-    f.staged     = 0;
-    f.work       = 0;
-    f.hazards    = Hazards{};
+    f.recording   = 1;
+    f.sets        = 0;
+    f.dispatches  = 0;
+    f.pipeline    = ADAM_PIPELINE + 1;
+    f.bound       = nil;
+    f.beside      = nil;
+    f.plan        = 0;
+    f.staged      = 0;
+    f.work        = 0;
+    f.hazards     = Hazards{};
+    f.query_pairs = 0;
+    f.fresh_group = 1;
+    if (d.profile.active && f.queries != nil) {
+        d.commands.vkCmdResetQueryPool(f.cmd, f.queries, 0, QUERIES);
+    }
     ret 1;
 }
 
@@ -1390,7 +1456,7 @@ fun begin(d: *Device) u1 {
 fun ready(d: *Device, work: usize) u1 {
     if (!begin(d)) { ret 0; }
     val f: *Frame = ?d.frames[d.current];
-    if (f.dispatches < SUBMIT && (f.work == 0 || f.work + work <= BUDGET)) { ret 1; }
+    if (f.dispatches < SUBMIT && !needs_query_flush(d, f) && (f.work == 0 || f.work + work <= BUDGET)) { ret 1; }
     ret flush(d) && begin(d);
 }
 
@@ -1399,6 +1465,7 @@ fun wait(d: *Device, f: *Frame) u1 {
     if (d.commands.vkWaitForFences(d.device, 1, ?f.fence, 1, FOREVER) != vk.SUCCESS) { ret 0; }
     if (d.commands.vkResetFences(d.device, 1, ?f.fence) != vk.SUCCESS)               { ret 0; }
     f.pending = 0;
+    harvest(d, f);
     ret 1;
 }
 
@@ -1424,11 +1491,11 @@ fun flush(d: *Device) u1 {
 fun settle(d: *Device) u1 {
     if (!flush(d)) { ret 0; }
 
-    var i: u32 = 0;
-    for (i < FRAMES) {
-        val f: *Frame = ?d.frames[i];
+    var k: u32 = 0;
+    for (k < FRAMES) {
+        val f: *Frame = ?d.frames[(d.current + k) % FRAMES];
         if (f.pending && !wait(d, f)) { ret 0; }
-        i = i + 1;
+        k = k + 1;
     }
     ret 1;
 }
@@ -1437,10 +1504,256 @@ fun sync(context: ptr) u1 {
     ret settle(context);
 }
 
+# whether the queue exposes valid timestamps
+fun can_profile(d: *Device) u1 {
+    ret d.timestamp_bits > 0;
+}
+
+fun timestamp_mask(bits: u32) u64 {
+    if (bits >= 64) { ret ~(0::u64); }
+    ret (1u64 << bits::u64) - 1;
+}
+
+fun timestamp_half(bits: u32) u64 {
+    if (bits >= 64) { ret 1u64 << 63; }
+    ret 1u64 << (bits - 1)::u64;
+}
+
+fun unwrap_tick(d: *Device, raw: u64) u64 {
+    val mask: u64 = timestamp_mask(d.timestamp_bits);
+    val v:    u64 = raw & mask;
+    if (!d.profile.has_ref) {
+        d.profile.has_ref       = 1;
+        d.profile.ref_raw       = v;
+        d.profile.ref_unwrapped = UNWRAP_ORIGIN;
+        ret UNWRAP_ORIGIN;
+    }
+    val half: u64 = timestamp_half(d.timestamp_bits);
+    val fwd:  u64 = (v - d.profile.ref_raw) & mask;
+    var out:  u64 = 0;
+    if (fwd < half) { out = d.profile.ref_unwrapped + fwd; }
+    or              { out = d.profile.ref_unwrapped - ((d.profile.ref_raw - v) & mask); }
+    if (out > d.profile.ref_unwrapped) {
+        d.profile.ref_raw       = v;
+        d.profile.ref_unwrapped = out;
+    }
+    ret out;
+}
+
+fun ticks_to_ns(ticks: u64, period: f32) u64 {
+    if (period == 1.0f32) { ret ticks; }
+    ret (ticks::f64 * period::f64 + 0.5)::u64;
+}
+
+# lazily allocate one timestamp query pool per frame on first profile_start
+fun ensure_queries(d: *Device) u1 {
+    if (d.frames[0].queries != nil) { ret 1; }
+    var info: vk.QueryPoolCreateInfo = vk.QueryPoolCreateInfo{
+        sType:      vk.STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        queryType:  vk.QUERY_TYPE_TIMESTAMP,
+        queryCount: QUERIES
+    };
+    var i: u32 = 0;
+    for (i < FRAMES) {
+        if (d.commands.vkCreateQueryPool(d.device, ?info, nil, ?d.frames[i].queries) != vk.SUCCESS ||
+            d.frames[i].queries == nil) {
+            var j: u32 = 0;
+            for (j < i) {
+                d.commands.vkDestroyQueryPool(d.device, d.frames[j].queries, nil);
+                d.frames[j].queries = nil;
+                j                   = j + 1;
+            }
+            d.frames[i].queries = nil;
+            ret 0;
+        }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# read completed timestamp queries for f into the caller's sample array in FIFO order
+fun harvest(d: *Device, f: *Frame) {
+    val pairs: u32 = f.query_pairs;
+    if (pairs == 0) { ret; }
+    f.query_pairs = 0;
+    if (!d.profile.active || f.queries == nil) { ret; }
+    val count: u32 = 2 * pairs;
+
+    var raw: [QUERIES]u64;
+    val got: i32 = d.commands.vkGetQueryPoolResults(
+        d.device, f.queries, 0, count, count::u64 * $size_of(u64), ?raw[0], $size_of(u64),
+        vk.QUERY_RESULT_64_BIT | vk.QUERY_RESULT_WAIT_BIT);
+    if (got != vk.SUCCESS) {
+        d.profile.failed = 1;
+        ret;
+    }
+
+    var group_start_tick: u64 = 0;
+    var has_group:        u1  = 0;
+    var i:                u32 = 0;
+    for (i < pairs) {
+        val slot: *QuerySlot = ?f.query_slots[i];
+        var u_s:  u64        = unwrap_tick(d, raw[2 * i]);
+        if (slot.group_start) {
+            group_start_tick = u_s;
+            has_group        = 1;
+        }
+        or (has_group && u_s < group_start_tick) {
+            u_s = group_start_tick;
+        }
+        var u_e: u64 = unwrap_tick(d, raw[2 * i + 1]);
+        if (u_e < u_s) { u_e = u_s; }
+
+        if (slot.sample < d.profile.capacity) {
+            val dst: *B.Sample = ?d.profile.samples[slot.sample];
+            if (dst.start_ns == UNHARVESTED) {
+                dst.start_ns    = u_s;
+                dst.duration_ns = u_e;
+            }
+            or {
+                if (u_s < dst.start_ns)    { dst.start_ns = u_s; }
+                if (u_e > dst.duration_ns) { dst.duration_ns = u_e; }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fun needs_query_flush(d: *Device, f: *Frame) u1 {
+    ret d.profile.active && d.profile.in_item && d.profile.item_index < d.profile.capacity &&
+        f.query_pairs >= QUERY_PAIRS;
+}
+
+fun profile_start(context: ptr, samples: *B.Sample, capacity: usize) u1 {
+    val d: *Device = context;
+    if (d.profile.active)                           { ret 0; }
+    if (!ensure_queries(d))                         { ret 0; }
+    if (d.frames[d.current].recording && !flush(d)) { ret 0; }
+    d.profile = Profile{active: 1, samples: samples, capacity: capacity};
+    ret 1;
+}
+
+fun profile_label(context: ptr, label: *u8) {
+    val d: *Device = context;
+    if (!d.profile.active) { ret; }
+    d.profile.label = label;
+}
+
+fun profile_stop(context: ptr, seen: *usize) u1 {
+    val d: *Device = context;
+    if (!d.profile.active) {
+        if (seen != nil) { @seen = 0; }
+        ret 0;
+    }
+    var recorded: usize = d.profile.seen;
+    if (recorded > d.profile.capacity) { recorded = d.profile.capacity; }
+
+    var min_start: u64   = UNHARVESTED;
+    var i:         usize = 0;
+    for (i < recorded) {
+        val st: u64 = d.profile.samples[i].start_ns;
+        if (st != UNHARVESTED && st < min_start) { min_start = st; }
+        i = i + 1;
+    }
+    val period: f32 = d.limits.timestampPeriod;
+    i = 0;
+    for (i < recorded) {
+        val s: *B.Sample = ?d.profile.samples[i];
+        if (s.start_ns == UNHARVESTED) {
+            d.profile.failed = 1;
+            s.start_ns       = 0;
+            s.duration_ns    = 0;
+        }
+        or {
+            val start_tick: u64 = s.start_ns;
+            val end_tick:   u64 = s.duration_ns;
+            s.start_ns    = ticks_to_ns(start_tick - min_start, period);
+            s.duration_ns = ticks_to_ns(end_tick - start_tick, period);
+        }
+        i = i + 1;
+    }
+
+    val ok:    u1    = !d.profile.failed;
+    val total: usize = d.profile.seen;
+    var k:     u32   = 0;
+    for (k < FRAMES) {
+        d.frames[k].query_pairs = 0;
+        k                       = k + 1;
+    }
+    d.profile = Profile{};
+    if (seen != nil) { @seen = total; }
+    ret ok;
+}
+
+fun work_of(command: *B.Command) B.Work {
+    if (sel command.kind.custom) {
+        val cu: *B.Custom = ?command.kind.custom;
+        ret B.Work{
+            query: B.query(command),
+            dims:  [B.RANK]usize{cu.grid[0]::usize, cu.grid[1]::usize, cu.grid[2]::usize, 1},
+            inner: 0
+        };
+    }
+    ret B.Work{query: B.query(command), dims: command.dims, inner: command.inner};
+}
+
+fun profile_begin_item(d: *Device, timed: B.Timed) {
+    if (!d.profile.active) { ret; }
+    d.profile.in_item       = 1;
+    d.profile.item_recorded = 0;
+    d.profile.item_index    = d.profile.seen;
+    d.profile.item_timed    = timed;
+}
+
+# write a start timestamp and reserve the next query pair slot
+#
+# after frame start or a barrier, the start uses stage to exclude earlier waits;
+# unbarriered ops use TOP_OF_PIPE_BIT, clamped in harvest() to the group's start.
+# profile_after() always writes the end timestamp at stage.
+fun profile_before(d: *Device, f: *Frame, stage: i32) u1 {
+    if (!d.profile.active || !d.profile.in_item) { ret 0; }
+    if (!d.profile.item_recorded) {
+        d.profile.item_recorded = 1;
+        if (d.profile.item_index < d.profile.capacity) {
+            d.profile.samples[d.profile.item_index] = B.Sample{
+                label:       d.profile.label,
+                timed:       d.profile.item_timed,
+                start_ns:    UNHARVESTED,
+                duration_ns: 0
+            };
+        }
+    }
+    if (d.profile.item_index >= d.profile.capacity || f.queries == nil || f.query_pairs >= QUERY_PAIRS) { ret 0; }
+
+    val is_group: u1 = f.fresh_group;
+    f.fresh_group = 0;
+    var st: i32 = vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT::i32;
+    if (is_group) { st = stage; }
+    f.query_slots[f.query_pairs] = QuerySlot{sample: d.profile.item_index, group_start: is_group};
+    d.commands.vkCmdWriteTimestamp(f.cmd, st, f.queries, 2 * f.query_pairs);
+    ret 1;
+}
+
+fun profile_after(d: *Device, f: *Frame, timed: u1, stage: i32) {
+    if (!timed) { ret; }
+    d.commands.vkCmdWriteTimestamp(f.cmd, stage, f.queries, 2 * f.query_pairs + 1);
+    f.query_pairs = f.query_pairs + 1;
+}
+
+fun profile_finish_item(d: *Device, ok: u1) {
+    if (!d.profile.active || !d.profile.in_item) { ret; }
+    if (d.profile.item_recorded) {
+        if (ok) { d.profile.seen = d.profile.seen + 1; }
+        or      { d.profile.failed = 1; }
+    }
+    d.profile.in_item       = 0;
+    d.profile.item_recorded = 0;
+}
+
 # reserve n bytes of the current frame's staging range, moving to a fresh frame when it is full
 fun stage(d: *Device, n: usize) usize {
     if (!begin(d)) { ret INVALID::usize; }
-    if (d.frames[d.current].staged + n > STAGING) {
+    if (d.frames[d.current].staged + n > STAGING || needs_query_flush(d, ?d.frames[d.current])) {
         if (!flush(d) || !begin(d)) { ret INVALID::usize; }
     }
 
@@ -1450,19 +1763,7 @@ fun stage(d: *Device, n: usize) usize {
     ret offset;
 }
 
-fun transfer(context: ptr, buffer: *B.Buffer, offset: usize, host: ptr, size: usize, upload: u1) u1 {
-    val d:    *Device     = context;
-    val w:    *Allocation = buffer.handle;
-    val data: *u8         = host;
-    if (w.mapped != nil) {
-        if (!settle(d)) { ret 0; }
-
-        val mapped: *u8 = w.mapped;
-        if (upload) { memory.raw_copy(?mapped[offset], host, size); }
-        or          { memory.raw_copy(host, ?mapped[offset], size); }
-        ret 1;
-    }
-
+fun transfer_staged(d: *Device, w: *Allocation, offset: usize, data: *u8, size: usize, upload: u1) u1 {
     val staging: *u8   = d.staging.mapped;
     var done:    usize = 0;
     for (done < size) {
@@ -1477,18 +1778,42 @@ fun transfer(context: ptr, buffer: *B.Buffer, offset: usize, host: ptr, size: us
             memory.raw_copy(?staging[at], ?data[done], n);
             var region: vk.BufferCopy = vk.BufferCopy{srcOffset: at, dstOffset: offset + done, size: n};
             order(d, f, d.staging.buffer, nil, nil, w.buffer);
+            val timed: u1 = profile_before(d, f, vk.PIPELINE_STAGE_TRANSFER_BIT::i32);
             d.commands.vkCmdCopyBuffer(f.cmd, d.staging.buffer, w.buffer, 1, ?region);
+            profile_after(d, f, timed, vk.PIPELINE_STAGE_TRANSFER_BIT::i32);
         }
         or {
             var region: vk.BufferCopy = vk.BufferCopy{srcOffset: offset + done, dstOffset: at, size: n};
             order(d, f, w.buffer, nil, nil, d.staging.buffer);
+            val timed: u1 = profile_before(d, f, vk.PIPELINE_STAGE_TRANSFER_BIT::i32);
             d.commands.vkCmdCopyBuffer(f.cmd, w.buffer, d.staging.buffer, 1, ?region);
+            profile_after(d, f, timed, vk.PIPELINE_STAGE_TRANSFER_BIT::i32);
             if (!settle(d)) { ret 0; }
             memory.raw_copy(?data[done], ?staging[at], n);
         }
         done = done + n;
     }
     ret 1;
+}
+
+fun transfer(context: ptr, buffer: *B.Buffer, offset: usize, host: ptr, size: usize, upload: u1) u1 {
+    val d:    *Device     = context;
+    val w:    *Allocation = buffer.handle;
+    val data: *u8         = host;
+    if (w.mapped != nil) {
+        if (!settle(d)) { ret 0; }
+
+        val mapped: *u8 = w.mapped;
+        if (upload) { memory.raw_copy(?mapped[offset], host, size); }
+        or          { memory.raw_copy(host, ?mapped[offset], size); }
+        ret 1;
+    }
+    if (size == 0) { ret 1; }
+
+    profile_begin_item(d, B.Timed.transfer{size});
+    val ok: u1 = transfer_staged(d, w, offset, data, size, upload);
+    profile_finish_item(d, ok);
+    ret ok;
 }
 
 # 16-bit elements are packed into words; only single, half, bfloat and int32 are stored
@@ -1724,7 +2049,9 @@ fun record(d: *Device, entry: u32, s: *L.Shape, a: *Allocation, b: *Allocation, 
         f.plan   = plan;
     }
     d.commands.vkCmdPushConstants(f.cmd, d.layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, $size_of(L.Shape), s);
+    val timed: u1 = profile_before(d, f, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
     d.commands.vkCmdDispatch(f.cmd, x, rows, z);
+    profile_after(d, f, timed, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
     f.dispatches = f.dispatches + 1;
     ret 1;
 }
@@ -1936,8 +2263,8 @@ fun convolve_mode(target: B.ConvolveTarget) S.Mode {
 # the maxima of windows are always a sweep
 fun convolve(d: *Device, c: *B.Command, mode: S.Mode, k: *B.Convolution, s: *L.Shape, a: *Allocation, b: *Allocation, y: *Allocation) u1 {
     var product: B.Command;
-    if (sel mode.conv_output && S.product(c, B.ConvolveTarget.output{}, k, ?product) && tiled(d, ?product)) { ret dispatch(d, ?product); }
-    if (sel mode.conv_image && S.product(c, B.ConvolveTarget.image{}, k, ?product) && tiled(d, ?product))   { ret dispatch(d, ?product); }
+    if (sel mode.conv_output && S.product(c, B.ConvolveTarget.output{}, k, ?product) && tiled(d, ?product)) { ret dispatch_inner(d, ?product); }
+    if (sel mode.conv_image && S.product(c, B.ConvolveTarget.image{}, k, ?product) && tiled(d, ?product))   { ret dispatch_inner(d, ?product); }
 
     var p: S.Plan;
     if (!S.plan(c, mode, k, 1, ?p)) { ret 0; }
@@ -1977,7 +2304,7 @@ fun pool_grad(d: *Device, c: *B.Command, k: *B.Convolution, s: *L.Shape, a: *All
     if (windows > S.HELD / PAIR) {
         var parts: [2]B.Command;
         val more:  u1 = S.halve(c, k, ?parts[0]);
-        ret dispatch(d, ?parts[0]) && (!more || dispatch(d, ?parts[1]));
+        ret dispatch_inner(d, ?parts[0]) && (!more || dispatch_inner(d, ?parts[1]));
     }
 
     # the greatest value of every window and the share of its gradient a tap receives
@@ -2086,7 +2413,7 @@ fun matrices(d: *Device, c: *B.Command, s: *L.Shape, size: *C.Size, way: u32, a:
             if (part.dims[2] > most) { part.dims[2] = most; }
             part.a.offset = c.a.offset + first * c.a.strides[2];
             part.y.offset = c.y.offset + first * c.y.strides[2];
-            if (!dispatch(d, ?part)) { ret 0; }
+            if (!dispatch_inner(d, ?part)) { ret 0; }
             first = first + most;
         }
         ret 1;
@@ -2192,7 +2519,9 @@ fun dispatch_adam(d: *Device, c: *B.Command, p: *B.Adam, count: usize) u1 {
     }
     val offset: u32 = at::u32;
     d.commands.vkCmdBindDescriptorSets(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.adam_layout, 0, 1, ?set, 1, ?offset);
+    val timed: u1 = profile_before(d, f, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
     d.commands.vkCmdDispatch(f.cmd, x::u32, rows::u32, 1);
+    profile_after(d, f, timed, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
     f.bound      = nil;
     f.beside     = nil;
     f.dispatches = f.dispatches + 1;
@@ -2281,7 +2610,7 @@ fun dispatch_custom(d: *Device, custom: *B.Custom) u1 {
     var slots: u32 = 1;
     if (custom.count > 0) { slots = (custom.count::u32 + ADAM_BINDINGS - 1) / ADAM_BINDINGS; }
     if (!begin(d))        { ret 0; }
-    if (d.frames[d.current].dispatches + slots > SUBMIT) {
+    if (d.frames[d.current].dispatches + slots > SUBMIT || needs_query_flush(d, ?d.frames[d.current])) {
         if (!flush(d) || !begin(d)) { ret 0; }
     }
 
@@ -2297,7 +2626,9 @@ fun dispatch_custom(d: *Device, custom: *B.Custom) u1 {
     if (custom.param_len > 0) {
         d.commands.vkCmdPushConstants(f.cmd, ck.layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, custom.param_len::u32, custom.params);
     }
+    val timed: u1 = profile_before(d, f, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
     d.commands.vkCmdDispatch(f.cmd, custom.grid[0], custom.grid[1], custom.grid[2]);
+    profile_after(d, f, timed, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
     f.pipeline   = ADAM_PIPELINE + 1;
     f.bound      = nil;
     f.beside     = nil;
@@ -2307,6 +2638,14 @@ fun dispatch_custom(d: *Device, custom: *B.Custom) u1 {
 
 fun dispatch(context: ptr, command: *B.Command) u1 {
     val d: *Device = context;
+    if (!d.profile.active) { ret dispatch_inner(d, command); }
+    profile_begin_item(d, B.Timed.command{work_of(command)});
+    val ok: u1 = dispatch_inner(d, command);
+    profile_finish_item(d, ok);
+    ret ok;
+}
+
+fun dispatch_inner(d: *Device, command: *B.Command) u1 {
     if (sel command.kind.custom) { ret dispatch_custom(d, ?command.kind.custom); }
     var turned: B.Command  = oriented(command);
     val c:      *B.Command = ?turned;
@@ -2470,6 +2809,11 @@ fun complete(c: *vk.DeviceDispatch) u1 {
         c.vkCmdPipelineBarrier != nil &&
         c.vkCmdFillBuffer != nil &&
         c.vkCmdCopyBuffer != nil &&
+        c.vkCreateQueryPool != nil &&
+        c.vkDestroyQueryPool != nil &&
+        c.vkCmdResetQueryPool != nil &&
+        c.vkCmdWriteTimestamp != nil &&
+        c.vkGetQueryPoolResults != nil &&
         c.vkEndCommandBuffer != nil &&
         c.vkQueueSubmit != nil;
 }
@@ -3938,4 +4282,512 @@ test custom_dispatch_records_and_orders_hazards {
     if (cm.flush_calls != 0 || d.current != 0 || d.frames[0].dispatches != 126) { ret 81; }
     if (!dispatch(?d, ?cmd32))                                                  { ret 82; }
     if (cm.flush_calls != 1 || d.current != 1 || d.frames[1].dispatches != 7)   { ret 83; }
+}
+
+#[testing]
+rec ProfMock {
+    create_calls:   u32;
+    destroy_calls:  u32;
+    fail_create_at: u32;
+    reset_calls:    u32;
+    write_calls:    u32;
+    get_calls:      u32;
+    get_result:     i32;
+    wait_result:    i32;
+    next_pool:      usize;
+    last_stage:     i32;
+    stages:         [QUERIES * 4]i32;
+    stage_count:    u32;
+    pool_raw:       [FRAMES][QUERIES]u64;
+    auto_ticks:     u1;
+    tick_cursor:    u64;
+    harvest_order:  [FRAMES * 4]usize;
+    harvest_count:  u32;
+    copy_calls:     u32;
+}
+
+#[testing]
+var pm: ProfMock;
+
+#[testing]
+fun pm_reset() {
+    pm             = ProfMock{};
+    pm.get_result  = vk.SUCCESS;
+    pm.wait_result = vk.SUCCESS;
+    pm.next_pool   = 0x900;
+}
+
+#[testing]
+fun pm_frame_of_pool(pool: vk.QueryPool) usize {
+    val id: usize = pool:~usize;
+    if (id >= 0x900 && id < 0x900 + FRAMES::usize) { ret id - 0x900; }
+    ret 0;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_create_query_pool(device: vk.Device, info: *vk.QueryPoolCreateInfo, alloc: *vk.AllocationCallbacks, out: *vk.QueryPool) i32 {
+    pm.create_calls = pm.create_calls + 1;
+    if (pm.fail_create_at != 0 && pm.create_calls == pm.fail_create_at) {
+        @out = nil;
+        ret -1;
+    }
+    @out         = pm.next_pool:~ptr;
+    pm.next_pool = pm.next_pool + 1;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_destroy_query_pool(device: vk.Device, pool: vk.QueryPool, alloc: *vk.AllocationCallbacks) {
+    pm.destroy_calls = pm.destroy_calls + 1;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_cmd_reset_query_pool(cmd: vk.CommandBuffer, pool: vk.QueryPool, first: u32, count: u32) {
+    pm.reset_calls = pm.reset_calls + 1;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_cmd_write_timestamp(cmd: vk.CommandBuffer, stage: i32, pool: vk.QueryPool, query: u32) {
+    pm.write_calls = pm.write_calls + 1;
+    pm.last_stage  = stage;
+    if (pm.stage_count < QUERIES * 4) {
+        pm.stages[pm.stage_count] = stage;
+        pm.stage_count            = pm.stage_count + 1;
+    }
+    if (pm.auto_ticks) {
+        val fi: usize = pm_frame_of_pool(pool);
+        pm.pool_raw[fi][query] = pm.tick_cursor;
+        pm.tick_cursor         = pm.tick_cursor + 10;
+    }
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_get_query_pool_results(device: vk.Device, pool: vk.QueryPool, first: u32, count: u32, data_size: u64, data: ptr, stride: u64, flags: u32) i32 {
+    pm.get_calls = pm.get_calls + 1;
+    val fi: usize = pm_frame_of_pool(pool);
+    if (pm.harvest_count < FRAMES * 4) {
+        pm.harvest_order[pm.harvest_count] = fi;
+        pm.harvest_count                   = pm.harvest_count + 1;
+    }
+    if (pm.get_result != vk.SUCCESS) { ret pm.get_result; }
+    val dst: *u64 = data;
+    var i:   u32  = 0;
+    for (i < count) {
+        dst[i] = pm.pool_raw[fi][first + i];
+        i      = i + 1;
+    }
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_wait_fences(device: vk.Device, count: u32, fences: *vk.Fence, wait_all: u32, timeout: u64) i32 {
+    ret pm.wait_result;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_cmd_copy_buffer(cmd: vk.CommandBuffer, src: vk.Buffer, dst: vk.Buffer, count: u32, regions: *vk.BufferCopy) {
+    pm.copy_calls = pm.copy_calls + 1;
+}
+
+#[testing]
+fun wire_prof_mock(d: *Device) {
+    wire_custom_mock(d);
+    d.timestamp_bits                 = 64;
+    d.limits.timestampPeriod         = 1.0f32;
+    d.commands.vkCreateQueryPool     = pm_create_query_pool;
+    d.commands.vkDestroyQueryPool    = pm_destroy_query_pool;
+    d.commands.vkCmdResetQueryPool   = pm_cmd_reset_query_pool;
+    d.commands.vkCmdWriteTimestamp   = pm_cmd_write_timestamp;
+    d.commands.vkGetQueryPoolResults = pm_get_query_pool_results;
+    d.commands.vkWaitForFences       = pm_wait_fences;
+    d.commands.vkCmdCopyBuffer       = pm_cmd_copy_buffer;
+}
+
+#[testing]
+fun str_eq(a: *u8, b: *u8) u1 {
+    if (a == nil || b == nil) { ret a == b; }
+    var i: usize = 0;
+    for {
+        if (a[i] != b[i]) { ret 0; }
+        if (a[i] == 0)    { ret 1; }
+        i = i + 1;
+    }
+}
+
+test profiler__overflow_capacity_zero_and_failure {
+    pm_reset();
+    var a:     A.Allocator;
+    val ready: err[A.Error] = page.make(?a);
+    if (sel ready.err) { ret 1; }
+
+    var d: Device;
+    d.allocator = a;
+    wire_prof_mock(?d);
+    reset_custom_frames(?d, 0);
+
+    # capability gating: valid bits 0 vs non-zero
+    d.timestamp_bits = 0;
+    if (can_profile(?d)) { ret 2; }
+    d.timestamp_bits = 64;
+    if (!can_profile(?d)) { ret 3; }
+
+    var bd: B.Device = B.Device{
+        context:     ?d,
+        supports:    supports,
+        dispatch:    dispatch,
+        synchronize: sync,
+        close:       close,
+        profiler:    B.Profiler{start: profile_start, label: profile_label, stop: profile_stop}
+    };
+    var seen: usize = 99;
+    if (B.profile_stop(?bd, ?seen) || seen != 0) { ret 4; }
+
+    # partial vkCreateQueryPool failure destroys created pools and leaves queries nil
+    pm.fail_create_at = 2;
+    var samples: [2]B.Sample;
+    if (B.profile_start(?bd, ?samples[0], 2))                                                   { ret 5; }
+    if (pm.create_calls != 2 || pm.destroy_calls != 1)                                          { ret 6; }
+    if (d.frames[0].queries != nil || d.frames[1].queries != nil || d.frames[2].queries != nil) { ret 7; }
+
+    # compile one empty custom kernel for dispatch checks
+    pm_reset();
+    pm.auto_ticks = 1;
+    var good_words: [4]u32  = [4]u32{0x07230203, 0x00010000, 0, 1};
+    val good_ptr:   ptr     = ?good_words[0];
+    var prog:       Program = Program{code: good_ptr, bytes: 16, entry: "empty", bindings: 0, param_len: 0};
+    var k:          B.Kernel;
+    cm = CustomMock{next_handle: 0x500};
+    if (!compile(?bd, ?prog, ?k)) { ret 8; }
+    fin { B.release_kernel(?k); }
+
+    var cmd: B.Command = B.Command{kind: B.Kind.custom{B.Custom{kernel: ?k, grid: [3]u32{1, 1, 1}}}};
+
+    # capacity == 0 with nil array counts work and writes zero timestamps
+    if (!B.profile_start(?bd, nil, 0))                                     { ret 9; }
+    if (B.profile_start(?bd, ?samples[0], 1))                              { ret 10; }
+    if (pm.create_calls != FRAMES)                                         { ret 11; }
+    if (!dispatch(?d, ?cmd) || !dispatch(?d, ?cmd) || !dispatch(?d, ?cmd)) { ret 12; }
+    bd.pending = 1;
+    if (!B.profile_stop(?bd, ?seen) || seen != 3 || pm.write_calls != 0) { ret 13; }
+
+    # overflow past capacity: first 2 timed, remaining 2 untimed and counted
+    pm.write_calls = 0;
+    pm.tick_cursor = 100;
+    if (!B.profile_start(?bd, ?samples[0], 2)) { ret 14; }
+    var i: usize = 0;
+    for (i < 4) {
+        if (!dispatch(?d, ?cmd)) { ret (15 + i)::i32; }
+        i = i + 1;
+    }
+    bd.pending = 1;
+    if (!B.profile_stop(?bd, ?seen) || seen != 4 || pm.write_calls != 4) { ret 19; }
+    if (samples[0].start_ns != 0 || samples[0].duration_ns != 10)        { ret 20; }
+    if (samples[1].start_ns != 20 || samples[1].duration_ns != 10)       { ret 21; }
+
+    # failed vkGetQueryPoolResults causes profile_stop to return 0
+    pm.get_result = -1;
+    if (!B.profile_start(?bd, ?samples[0], 2)) { ret 22; }
+    if (!dispatch(?d, ?cmd))                   { ret 23; }
+    bd.pending = 1;
+    if (B.profile_stop(?bd, ?seen) || seen != 1) { ret 24; }
+
+    # failed waitForFences causes profile_stop to return 0 and clears stale pending query counts
+    pm.get_result  = vk.SUCCESS;
+    pm.wait_result = -1;
+    if (!B.profile_start(?bd, ?samples[0], 2)) { ret 25; }
+    if (!dispatch(?d, ?cmd))                   { ret 26; }
+    bd.pending = 1;
+    if (B.profile_stop(?bd, ?seen) || seen != 1) { ret 27; }
+    var ck: u32 = 0;
+    for (ck < FRAMES) {
+        if (d.frames[ck].query_pairs != 0) { ret 28; }
+        ck = ck + 1;
+    }
+    pm.wait_result = vk.SUCCESS;
+    pm.tick_cursor = 500;
+    var next_samples: [2]B.Sample;
+    if (!B.profile_start(?bd, ?next_samples[0], 2)) { ret 29; }
+    if (!dispatch(?d, ?cmd))                        { ret 30; }
+    bd.pending = 1;
+    if (!B.profile_stop(?bd, ?seen) || seen != 1)                           { ret 31; }
+    if (next_samples[0].start_ns != 0 || next_samples[0].duration_ns != 10) { ret 32; }
+
+    # failed mid-command dispatch (after recording 1 GPU op) fails the run
+    if (!B.profile_start(?bd, ?samples[0], 2)) { ret 33; }
+    profile_begin_item(?d, B.Timed.transfer{8});
+    val f0: *Frame = ?d.frames[d.current];
+    if (!begin(?d)) { ret 34; }
+    val t0: u1 = profile_before(?d, f0, vk.PIPELINE_STAGE_TRANSFER_BIT::i32);
+    if (!t0) { ret 35; }
+    profile_after(?d, f0, t0, vk.PIPELINE_STAGE_TRANSFER_BIT::i32);
+    profile_finish_item(?d, 0);
+    bd.pending = 1;
+    if (B.profile_stop(?bd, ?seen) || seen != 0) { ret 36; }
+}
+
+test profiler__multi_dispatch_and_labels {
+    pm_reset();
+    pm.auto_ticks  = 1;
+    pm.tick_cursor = 1000;
+    var a:     A.Allocator;
+    val ready: err[A.Error] = page.make(?a);
+    if (sel ready.err) { ret 1; }
+
+    var d: Device;
+    d.allocator = a;
+    wire_prof_mock(?d);
+    reset_custom_frames(?d, 0);
+    var staging_res: res[*u8, A.Error] = A.zallocate[u8](?a, FRAMES::usize * STAGING);
+    if (sel staging_res.err) { ret 1; }
+    val staging_mem: *u8 = staging_res.ok;
+    fin { A.deallocate[u8](?a, staging_mem, FRAMES::usize * STAGING); }
+    d.staging = Allocation{buffer: 0x700::usize:~ptr, mapped: staging_mem, size: FRAMES::usize * STAGING};
+
+    var bd: B.Device = B.Device{
+        context:     ?d,
+        supports:    supports,
+        dispatch:    dispatch,
+        transfer:    transfer,
+        synchronize: sync,
+        close:       close,
+        profiler:    B.Profiler{start: profile_start, label: profile_label, stop: profile_stop}
+    };
+    var good_words: [4]u32  = [4]u32{0x07230203, 0x00010000, 0, 1};
+    val good_ptr:   ptr     = ?good_words[0];
+    var prog:       Program = Program{code: good_ptr, bytes: 16, entry: "empty", bindings: 0, param_len: 0};
+    var k:          B.Kernel;
+    cm = CustomMock{next_handle: 0x510};
+    if (!compile(?bd, ?prog, ?k)) { ret 2; }
+    fin { B.release_kernel(?k); }
+
+    var samples:  [4]B.Sample;
+    val sentinel: B.Sample = B.Sample{label: "keep", start_ns: 777, duration_ns: 888};
+    samples[0] = sentinel;
+    samples[1] = sentinel;
+    samples[2] = sentinel;
+    samples[3] = sentinel;
+
+    if (!B.profile_start(?bd, ?samples[0], 4)) { ret 3; }
+
+    # refused command leaves sentinel untouched and seen unchanged
+    var bad_cmd: B.Command = B.Command{kind: B.Kind.custom{B.Custom{kernel: nil, grid: [3]u32{1, 1, 1}}}};
+    if (dispatch(?d, ?bad_cmd)) { ret 4; }
+    var zero_cmd: B.Command = B.Command{kind: B.Kind.custom{B.Custom{kernel: ?k, grid: [3]u32{0, 1, 1}}}};
+    if (!dispatch(?d, ?zero_cmd))                          { ret 5; }
+    if (d.profile.seen != 0 || samples[0].start_ns != 777) { ret 6; }
+
+    # run starts without a label; custom Work dims = [gx, gy, gz, 1], inner = 0
+    var c0: B.Command = B.Command{kind: B.Kind.custom{B.Custom{kernel: ?k, grid: [3]u32{3, 2, 1}}}};
+    if (!dispatch(?d, ?c0)) { ret 7; }
+
+    # one command spanning two dispatches folds into one sample [min start, max end]
+    B.profile_label(?bd, "split");
+    var w: B.Work = B.Work{query: B.Query{op: B.Operation.sum{}}, dims: [B.RANK]usize{1, 1, 4, 1}, inner: 8192};
+    profile_begin_item(?d, B.Timed.command{w});
+    if (!begin(?d)) { ret 8; }
+    val f:  *Frame = ?d.frames[d.current];
+    val t0: u1     = profile_before(?d, f, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
+    profile_after(?d, f, t0, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
+    val t1: u1 = profile_before(?d, f, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
+    profile_after(?d, f, t1, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
+    profile_finish_item(?d, 1);
+
+    # label changed to "xfer" for staged upload; mapped and zero-size transfers skipped
+    B.profile_label(?bd, "xfer");
+    var host_buf:   [16]u8;
+    var mapped_all: Allocation = Allocation{buffer: 0x701::usize:~ptr, mapped: ?host_buf[0], size: 16};
+    var mapped_buf: B.Buffer   = B.Buffer{device: ?bd, dtype: B.DType.single{}, bytes: 16, handle: ?mapped_all};
+    var dev_all:    Allocation = Allocation{buffer: 0x702::usize:~ptr, mapped: nil, size: 16};
+    var dev_buf:    B.Buffer   = B.Buffer{device: ?bd, dtype: B.DType.single{}, bytes: 16, handle: ?dev_all};
+    if (!transfer(?d, ?mapped_buf, 0, ?host_buf[0], 16, 1)) { ret 9; }
+    if (!transfer(?d, ?dev_buf, 0, ?host_buf[0], 0, 1))     { ret 10; }
+    if (!transfer(?d, ?dev_buf, 0, ?host_buf[0], 16, 1))    { ret 11; }
+
+    # label cleared back to nil
+    B.profile_label(?bd, nil);
+    if (!dispatch(?d, ?c0)) { ret 12; }
+
+    var seen: usize = 0;
+    bd.pending = 1;
+    if (!B.profile_stop(?bd, ?seen) || seen != 4)                                            { ret 13; }
+    if (samples[0].label != nil || samples[0].start_ns != 0 || samples[0].duration_ns != 10) { ret 14; }
+    if (sel samples[0].timed.command) {
+        val cw: B.Work = samples[0].timed.command;
+        if (cw.dims[0] != 3 || cw.dims[1] != 2 || cw.dims[2] != 1 || cw.dims[3] != 1 || cw.inner != 0) { ret 15; }
+    }
+    or { ret 16; }
+
+    if (!str_eq(samples[1].label, "split"))                        { ret 17; }
+    if (samples[1].start_ns != 20 || samples[1].duration_ns != 30) { ret 18; }
+    if (!sel samples[1].timed.command)                             { ret 19; }
+
+    if (!str_eq(samples[2].label, "xfer")) { ret 20; }
+    if (sel samples[2].timed.transfer) {
+        if (samples[2].timed.transfer != 16) { ret 21; }
+    }
+    or                           { ret 22; }
+    if (samples[3].label != nil) { ret 23; }
+}
+
+test profiler__frames_and_wrap {
+    pm_reset();
+    var a:     A.Allocator;
+    val ready: err[A.Error] = page.make(?a);
+    if (sel ready.err) { ret 1; }
+
+    var d: Device;
+    d.allocator = a;
+    wire_prof_mock(?d);
+    d.timestamp_bits         = 36;
+    d.limits.timestampPeriod = 10.5f32;
+    reset_custom_frames(?d, 0);
+
+    var bd: B.Device = B.Device{
+        context:     ?d,
+        supports:    supports,
+        dispatch:    dispatch,
+        synchronize: sync,
+        close:       close,
+        profiler:    B.Profiler{start: profile_start, label: profile_label, stop: profile_stop}
+    };
+    var good_words: [4]u32  = [4]u32{0x07230203, 0x00010000, 0, 1};
+    val good_ptr:   ptr     = ?good_words[0];
+    var prog:       Program = Program{code: good_ptr, bytes: 16, entry: "empty", bindings: 0, param_len: 0};
+    var k:          B.Kernel;
+    cm = CustomMock{next_handle: 0x520};
+    if (!compile(?bd, ?prog, ?k)) { ret 2; }
+    fin { B.release_kernel(?k); }
+
+    # 36-bit wrap crossing (1 << 36) - 1 -> 0 across 4 frames (FRAMES = 3)
+    val mask:    u64 = (1u64 << 36) - 1;
+    var samples: [4]B.Sample;
+    if (!B.profile_start(?bd, ?samples[0], 4)) { ret 3; }
+
+    var cmd: B.Command = B.Command{kind: B.Kind.custom{B.Custom{kernel: ?k, grid: [3]u32{1, 1, 1}}}};
+    var i:   u32       = 0;
+    for (i < 4) {
+        val fi: u32 = d.current;
+        if (!dispatch(?d, ?cmd)) { ret (4 + i)::i32; }
+        pm.pool_raw[fi][0] = (mask - 20 + i::u64 * 12) & mask;
+        pm.pool_raw[fi][1] = (mask - 20 + i::u64 * 12 + 10) & mask;
+        if (!flush(?d)) { ret (10 + i)::i32; }
+        i = i + 1;
+    }
+
+    var seen: usize = 0;
+    bd.pending = 1;
+    if (!B.profile_stop(?bd, ?seen) || seen != 4)                    { ret 14; }
+    if (samples[0].start_ns != 0 || samples[0].duration_ns != 105)   { ret 15; }
+    if (samples[1].start_ns != 126 || samples[1].duration_ns != 105) { ret 16; }
+    if (samples[2].start_ns != 252 || samples[2].duration_ns != 105) { ret 17; }
+    if (samples[3].start_ns != 378 || samples[3].duration_ns != 105) { ret 18; }
+    # FIFO harvest order after frame 0 waited on wrap: 0, 1, 2, 0
+    if (pm.harvest_count != 4)                                                                                        { ret 19; }
+    if (pm.harvest_order[0] != 0 || pm.harvest_order[1] != 1 || pm.harvest_order[2] != 2 || pm.harvest_order[3] != 0) { ret 20; }
+
+    # needs_query_flush forces flush in stage() when QUERY_PAIRS is full
+    d.timestamp_bits         = 64;
+    d.limits.timestampPeriod = 1.0f32;
+    reset_custom_frames(?d, 0);
+    var staging_mem: [16]u8;
+    d.staging = Allocation{buffer: 0x710::usize:~ptr, mapped: ?staging_mem[0], size: 16};
+    if (!B.profile_start(?bd, ?samples[0], 1)) { ret 21; }
+    if (!begin(?d))                            { ret 22; }
+    d.frames[d.current].query_pairs = QUERY_PAIRS;
+    profile_begin_item(?d, B.Timed.transfer{4});
+    val at: usize = stage(?d, 4);
+    profile_finish_item(?d, 0);
+    if (at == INVALID::usize || d.current != 1) { ret 23; }
+}
+
+test profiler__start_stages_and_group_clamp {
+    pm_reset();
+    var a:     A.Allocator;
+    val ready: err[A.Error] = page.make(?a);
+    if (sel ready.err) { ret 1; }
+
+    var d: Device;
+    d.allocator = a;
+    wire_prof_mock(?d);
+    reset_custom_frames(?d, 0);
+
+    var bd: B.Device = B.Device{
+        context:     ?d,
+        supports:    supports,
+        dispatch:    dispatch,
+        synchronize: sync,
+        close:       close,
+        profiler:    B.Profiler{start: profile_start, label: profile_label, stop: profile_stop}
+    };
+    var samples: [4]B.Sample;
+    if (!B.profile_start(?bd, ?samples[0], 4)) { ret 2; }
+    if (!begin(?d))                            { ret 3; }
+
+    val f:  *Frame = ?d.frames[d.current];
+    val fi: usize  = d.current::usize;
+    var w:  B.Work = B.Work{query: B.Query{op: B.Operation.add{}}, dims: [B.RANK]usize{1, 1, 1, 1}, inner: 1};
+
+    # item 0: first in frame -> COMPUTE_SHADER_BIT start and end
+    profile_begin_item(?d, B.Timed.command{w});
+    val t0: u1 = profile_before(?d, f, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
+    if (!t0 || !f.query_slots[0].group_start) { ret 4; }
+    profile_after(?d, f, t0, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
+    profile_finish_item(?d, 1);
+
+    # item 1: unbarriered -> TOP_OF_PIPE_BIT start, COMPUTE_SHADER_BIT end
+    profile_begin_item(?d, B.Timed.command{w});
+    val t1: u1 = profile_before(?d, f, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
+    if (!t1 || f.query_slots[1].group_start) { ret 5; }
+    profile_after(?d, f, t1, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
+    profile_finish_item(?d, 1);
+
+    # item 2: after barrier -> COMPUTE_SHADER_BIT start and end
+    barrier(?d, f);
+    profile_begin_item(?d, B.Timed.command{w});
+    val t2: u1 = profile_before(?d, f, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
+    if (!t2 || !f.query_slots[2].group_start) { ret 6; }
+    profile_after(?d, f, t2, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
+    profile_finish_item(?d, 1);
+
+    # item 3: transfer after barrier -> TRANSFER_BIT start and end
+    barrier(?d, f);
+    profile_begin_item(?d, B.Timed.transfer{16});
+    val t3: u1 = profile_before(?d, f, vk.PIPELINE_STAGE_TRANSFER_BIT::i32);
+    if (!t3 || !f.query_slots[3].group_start) { ret 15; }
+    profile_after(?d, f, t3, vk.PIPELINE_STAGE_TRANSFER_BIT::i32);
+    profile_finish_item(?d, 1);
+
+    val cs:  i32 = vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32;
+    val tx:  i32 = vk.PIPELINE_STAGE_TRANSFER_BIT::i32;
+    val top: i32 = vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT::i32;
+    if (pm.stage_count != 8)                       { ret 7; }
+    if (pm.stages[0] != cs || pm.stages[1] != cs)  { ret 8; }
+    if (pm.stages[2] != top || pm.stages[3] != cs) { ret 9; }
+    if (pm.stages[4] != cs || pm.stages[5] != cs)  { ret 10; }
+    if (pm.stages[6] != tx || pm.stages[7] != tx)  { ret 16; }
+
+    # raw ticks: item 0 [100..200], item 1 starts early at 80 (clamped to group start 100!) ends at 180 (overlaps item 0!), item 2 [210..240], item 3 [250..270]
+    pm.pool_raw[fi][0] = 100;
+    pm.pool_raw[fi][1] = 200;
+    pm.pool_raw[fi][2] = 80;
+    pm.pool_raw[fi][3] = 180;
+    pm.pool_raw[fi][4] = 210;
+    pm.pool_raw[fi][5] = 240;
+    pm.pool_raw[fi][6] = 250;
+    pm.pool_raw[fi][7] = 270;
+
+    var seen: usize = 0;
+    bd.pending = 1;
+    if (!B.profile_stop(?bd, ?seen) || seen != 4)                   { ret 11; }
+    if (samples[0].start_ns != 0 || samples[0].duration_ns != 100)  { ret 12; }
+    if (samples[1].start_ns != 0 || samples[1].duration_ns != 80)   { ret 13; }
+    if (samples[2].start_ns != 110 || samples[2].duration_ns != 30) { ret 14; }
+    if (samples[3].start_ns != 150 || samples[3].duration_ns != 20) { ret 17; }
 }
