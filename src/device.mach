@@ -1883,6 +1883,7 @@ fun opcode(op: B.Operation) u32 {
     if (sel op.sqrt)          { ret L.SQRT; }
     if (sel op.product)       { ret L.PRODUCT; }
     if (sel op.q4)            { ret L.Q4; }
+    if (sel op.q4_min)        { ret L.Q4_MIN; }
     if (sel op.q8)            { ret L.Q8; }
     if (sel op.sum)           { ret L.SUM; }
     if (sel op.maximum)       { ret L.MAXIMUM; }
@@ -2905,6 +2906,25 @@ test adam_support_and_encoding {
     if (B.supports(?bd, ?q_dbl)) { ret 32; }
     q_dbl = B.Query{op: B.Operation.adam{}, y: s, a: s, more: [B.MORE]opt[B.DType]{s, s, f64}};
     if (B.supports(?bd, ?q_dbl)) { ret 33; }
+
+    var q_q4m: B.Query = B.Query{op: B.Operation.q4_min{}, y: s, a: s, b: i32};
+    if (!B.supports(?bd, ?q_q4m)) { ret 36; }
+    q_q4m = B.Query{op: B.Operation.q4_min{}, y: h, a: h, b: i32};
+    if (!B.supports(?bd, ?q_q4m)) { ret 37; }
+    q_q4m = B.Query{op: B.Operation.q4_min{}, y: bf, a: bf, b: i32};
+    if (!B.supports(?bd, ?q_q4m)) { ret 38; }
+    q_q4m = B.Query{op: B.Operation.q4_min{}, y: f64, a: s, b: i32};
+    if (B.supports(?bd, ?q_q4m)) { ret 39; }
+    q_q4m = B.Query{op: B.Operation.q4_min{}, y: i32, a: s, b: i32};
+    if (B.supports(?bd, ?q_q4m)) { ret 40; }
+    q_q4m = B.Query{op: B.Operation.q4_min{}, y: s, a: s, b: s};
+    if (B.supports(?bd, ?q_q4m)) { ret 41; }
+    q_q4m = B.Query{op: B.Operation.q4_min{}, y: s, a: s, b: f64};
+    if (B.supports(?bd, ?q_q4m)) { ret 42; }
+    q_q4m = B.Query{op: B.Operation.q4_min{}, y: s, a: f64, b: i32};
+    if (B.supports(?bd, ?q_q4m)) { ret 43; }
+    q_q4m = B.Query{op: B.Operation.q4_min{}, y: s, a: i32, b: i32};
+    if (B.supports(?bd, ?q_q4m)) { ret 44; }
 
     if ($size_of(L.Adam) > $size_of(L.Sweep)) { ret 5; }
 

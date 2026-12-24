@@ -117,6 +117,7 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `POOL_MAX` | `u32` | `38` | greatest pixel of every window, a sweep without weights |
 | `POOL_MAX_GRAD` | `u32` | `39` | gradient of the image from that of its greatest pixels |
 | `TOTAL` | `u32` | `40` | sum over the inner axis with a term of the second input |
+| `Q4_MIN` | `u32` | `41` | product with packed asymmetric four-bit weights (scale and min) |
 | `ELEMENT` | `u32` | `0` | one invocation per output element |
 | `GROUPED` | `u32` | `1` | one workgroup per output and inner chunk |
 | `ROW` | `u32` | `2` | one workgroup per dense row |
