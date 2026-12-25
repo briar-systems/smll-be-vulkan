@@ -1,0 +1,7 @@
+# static library entry for smll-be-vulkan. import device for the backend, and paged for the opt-in attention hook
+
+use smll_be_vk.device;
+use smll_be_vk.paged;
+
+#[testing]
+use std.runtime;

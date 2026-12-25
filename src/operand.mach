@@ -111,7 +111,7 @@ fun narrow(operand: u32, i: u32) u32 {
 }
 
 # exact widening of binary16 bits
-fun widen(h: u32) f32 {
+pub fun widen(h: u32) f32 {
     val sign:     u32 = (h & HALF_SIGN) << HALF_BITS;
     val exponent: u32 = (h >> HALF_PRECISION) & HALF_EXPONENT;
     val mantissa: u32 = h & HALF_MANTISSA;
@@ -151,7 +151,7 @@ fun round_shift(v: u32, n: u32) u32 {
 }
 
 # binary16 bits nearest to x, ties to even, with quiet NaN
-fun half(x: f32) u32 {
+pub fun half(x: f32) u32 {
     val v:        u32 = x:~u32;
     val sign:     u32 = (v >> HALF_BITS) & HALF_SIGN;
     val exponent: u32 = (v >> FLOAT_SHIFT) & FLOAT_EXPONENT;
@@ -170,7 +170,7 @@ fun half(x: f32) u32 {
 }
 
 # upper half of x rounded to nearest with ties to even, with quiet NaN, as the host stores bfloat
-fun bfloat(x: f32) u32 {
+pub fun bfloat(x: f32) u32 {
     val v: u32 = x:~u32;
     if ((v & FLOAT_INFINITY) == FLOAT_INFINITY && (v & FLOAT_MANTISSA) != 0) { ret (v >> HALF_BITS) | BFLOAT_QUIET; }
     ret (v + BFLOAT_HALF + ((v >> HALF_BITS) & 1)) >> HALF_BITS;

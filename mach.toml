@@ -132,6 +132,12 @@ entry = "winograd.mach"
 out = "{project.work}/shader/winograd{artifact.suffix}"
 targets = ["gpu"]
 
+[artifact.paged_attention]
+kind = "module"
+entry = "paged_attention.mach"
+out = "{project.work}/shader/paged_attention{artifact.suffix}"
+targets = ["gpu"]
+
 [artifact.matrix_half_16x16x16]
 kind = "module"
 entry = "matrix/half_16x16x16.mach"
@@ -170,10 +176,10 @@ targets = ["matrix_bfloat"]
 
 [artifact.smll_be_vk]
 default = true
-need = ["artifact.compute", "artifact.tile", "artifact.vector", "artifact.conv", "artifact.thin", "artifact.pool", "artifact.softmax", "artifact.settle", "artifact.adam", "artifact.quant", "artifact.norm", "artifact.winograd", "artifact.matrix_half_16x16x16", "artifact.matrix_half_16x8x16", "artifact.matrix_half_8x8x16", "artifact.matrix_bfloat_16x16x16", "artifact.matrix_bfloat_16x8x16", "artifact.matrix_bfloat_8x8x16"]
+need = ["artifact.compute", "artifact.tile", "artifact.vector", "artifact.conv", "artifact.thin", "artifact.pool", "artifact.softmax", "artifact.settle", "artifact.adam", "artifact.quant", "artifact.norm", "artifact.winograd", "artifact.paged_attention", "artifact.matrix_half_16x16x16", "artifact.matrix_half_16x8x16", "artifact.matrix_half_8x8x16", "artifact.matrix_bfloat_16x16x16", "artifact.matrix_bfloat_16x8x16", "artifact.matrix_bfloat_8x8x16"]
 kind = "static"
 export = true
-entry = "device.mach"
+entry = "lib/smll_be_vk.mach"
 out = "{project.work}/lib/smll_be_vk{artifact.suffix}"
 targets = ["linux-x86_64", "linux-aarch64", "darwin-x86_64", "darwin-aarch64", "windows-x86_64", "windows-aarch64"]
 
@@ -195,8 +201,8 @@ pin = "e0f0c11ebc45d0d873631be79ccfefc2a09d21bf"
 
 [dep.smll]
 git = "https://github.com/briar-systems/smll"
-version = "^0.12.0"
-pin = "8a87fa97d3a759ee216bede0e9964cc2edd33e2f"
+ref = "commit/bad1e678e5320f4695d3b7bdaa76743238d1c232"
+pin = "bad1e678e5320f4695d3b7bdaa76743238d1c232"
 
 [dep.vk]
 git = "https://github.com/briar-systems/mach-vk"

@@ -25,8 +25,11 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | [`word`](#word) | |
 | [`bits`](#bits) | storage code of an operand, with L.ALIASED where it shares the output buffer |
 | [`storage`](#storage) | storage code of an operand |
+| [`widen`](#widen) | exact widening of binary16 bits |
 | [`four`](#four) | |
 | [`raise`](#raise) | exact widening of the binary16 values in the upper halves of four words, without a branch |
+| [`half`](#half) | binary16 bits nearest to x, ties to even, with quiet NaN |
+| [`bfloat`](#bfloat) | upper half of x rounded to nearest with ties to even, with quiet NaN, as the host stores bfloat |
 | [`real`](#real) | |
 | [`element`](#element) | element i of an input |
 | [`load`](#load) | element i of an operand in the arithmetic T, whose operands are all int32 when T is i32 |
@@ -101,6 +104,14 @@ pub fun storage(operand: u32) u32
 
 storage code of an operand
 
+### widen
+
+```mach
+pub fun widen(h: u32) f32
+```
+
+exact widening of binary16 bits
+
 ### four
 
 ```mach
@@ -114,6 +125,22 @@ pub fun raise(h: u32x4) f32x4
 ```
 
 exact widening of the binary16 values in the upper halves of four words, without a branch
+
+### half
+
+```mach
+pub fun half(x: f32) u32
+```
+
+binary16 bits nearest to x, ties to even, with quiet NaN
+
+### bfloat
+
+```mach
+pub fun bfloat(x: f32) u32
+```
+
+upper half of x rounded to nearest with ties to even, with quiet NaN, as the host stores bfloat
 
 ### real
 
