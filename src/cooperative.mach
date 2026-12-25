@@ -61,11 +61,13 @@ val SIZES: [_]Size = [_]Size{
 
 # what a device offers
 # ---
-# sizes: matrices it multiplies fastest in each format among those with a module, nil where it has none
-# lanes: invocations of a subgroup, which share each matrix
+# sizes:  matrices it multiplies fastest in each format among those with a module, nil where it has none
+# lanes:  invocations of a subgroup, which share each matrix
+# groups: most subgroups of a workgroup
 pub rec Offer {
-    sizes: [FORMATS]*Size;
-    lanes: u32;
+    sizes:  [FORMATS]*Size;
+    lanes:  u32;
+    groups: u32;
 }
 
 # whether a device multiplies matrices in any format
@@ -113,6 +115,7 @@ fun chain(f: *Features, bfloat: u1) ptr {
 # whether a device has what the shaders of a format need
 fun complete(f: *Features, format: u32) u1 {
     if (f.matrix.cooperativeMatrix == 0 || f.newest.subgroupSizeControl == 0 || f.newest.computeFullSubgroups == 0 || f.newest.maintenance4 == 0 ||
+        f.newest.shaderZeroInitializeWorkgroupMemory == 0 ||
         f.newer.vulkanMemoryModel == 0 || f.newer.vulkanMemoryModelDeviceScope == 0 || f.older.storageBuffer16BitAccess == 0) { ret 0; }
     if (format == BFLOAT) { ret f.bfloat.shaderBFloat16Type != 0 && f.bfloat.shaderBFloat16CooperativeMatrix != 0; }
     ret f.newer.shaderFloat16 != 0;
@@ -125,7 +128,9 @@ pub fun request(o: *Offer, f: *Features) ptr {
     f.newest.subgroupSizeControl  = 1;
     f.newest.computeFullSubgroups = 1;
     f.newest.maintenance4         = 1;
-    f.newer.vulkanMemoryModel     = 1;
+    # the compiler zeroes shared memory by an initializer
+    f.newest.shaderZeroInitializeWorkgroupMemory = 1;
+    f.newer.vulkanMemoryModel                    = 1;
     # with the memory model on, the atomics of every other shader need its widest scope
     f.newer.vulkanMemoryModelDeviceScope = 1;
     f.older.storageBuffer16BitAccess     = 1;
@@ -206,8 +211,14 @@ pub fun offer(api: *vk.InstanceDispatch, physical: vk.PhysicalDevice, version: u
     };
     var properties: vk.PhysicalDeviceProperties2 = vk.PhysicalDeviceProperties2{sType: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, pNext: ?subgroup};
     api.vkGetPhysicalDeviceProperties2(physical, ?properties);
-    if ((matrix.cooperativeMatrixSupportedStages & control.requiredSubgroupSizeStages & vk.SHADER_STAGE_COMPUTE_BIT) == 0)     { ret none; }
-    if (subgroup.subgroupSize == 0 || 4 * subgroup.subgroupSize > properties.properties.limits.maxComputeWorkGroupInvocations) { ret none; }
+    if ((matrix.cooperativeMatrixSupportedStages & control.requiredSubgroupSizeStages & vk.SHADER_STAGE_COMPUTE_BIT) == 0) { ret none; }
+
+    # a workgroup is several subgroups, which stage the operands in its shared memory
+    val limits: *vk.PhysicalDeviceLimits = ?properties.properties.limits;
+    if (subgroup.subgroupSize == 0 || limits.maxComputeSharedMemorySize < L.STAGED * $size_of(u32)) { ret none; }
+    var groups: u32 = limits.maxComputeWorkGroupInvocations / subgroup.subgroupSize;
+    if (groups > control.maxComputeWorkgroupSubgroups) { groups = control.maxComputeWorkgroupSubgroups; }
+    if (groups < L.SMALL_GROUPS)                       { ret none; }
 
     count = 0;
     if (api.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(physical, ?count, nil) != vk.SUCCESS || count == 0) { ret none; }
@@ -220,7 +231,7 @@ pub fun offer(api: *vk.InstanceDispatch, physical: vk.PhysicalDevice, version: u
     }
     if (api.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(physical, ?count, listed) != vk.SUCCESS) { ret none; }
 
-    var out:    Offer = Offer{lanes: subgroup.subgroupSize};
+    var out:    Offer = Offer{lanes: subgroup.subgroupSize, groups: groups};
     var format: u32   = 0;
     for (format < FORMATS) {
         if (complete(?has, format)) { out.sizes[format] = choose(listed, count::usize, format); }
@@ -233,29 +244,23 @@ pub fun offer(api: *vk.InstanceDispatch, physical: vk.PhysicalDevice, version: u
 pub val WAYS: u32 = 4;
 pub val NONE: u32 = WAYS;
 
-# multiplications and outputs of one matrix product worth the second pass. from here an RTX 2080 SUPER took less time than
+# multiplications and outputs of one matrix product worth staging. from here an RTX 2080 SUPER took less time than
 # the tiled kernel in either format, except up to a tenth more over many rows where the other axes are one matrix long
 val WORTH:  usize = 65536;
 val SPREAD: usize = 1024;
 
-# sums scratch holds at most, a larger product running as ranges of its rows
+# sums scratch holds at most, a larger product running without a split of its contraction
 pub val SUMS: usize = 8388608;
 
-# bytes a device may want rows and columns of matrices aligned to, and as many elements
+# bytes the shaders read at once, which a device may want aligned to as many
 pub val ALIGNMENT: usize = 16;
-val     LOT:       usize = ALIGNMENT / 2;
 
-# places along an axis of outputs that whole blocks of matrices take
-pub fun padded(n: usize, side: u32) usize {
-    val block: usize = (L.BLOCK * side)::usize;
-    ret (n + block - 1) / block * block;
-}
-
+# whether an operand is contiguous along its contraction or its outputs
 # ---
 # near:  distance of neighbouring elements along the contraction
 # far:   distance of neighbouring outputs
 # along: set to whether elements lie side by side along the contraction
-# ret:   whether the operand is contiguous along one of its two axes
+# ret:   whether it is along either
 fun readable(near: usize, far: usize, along: *u1) u1 {
     @along = near == 1;
     ret near == 1 || far == 1;
@@ -344,6 +349,10 @@ test request__asks_only_for_the_formats_offered {
     request(?o, ?f);
     if (extensions(?o, ?names[0]) != 2 || f.matrix.pNext == nil || f.newer.shaderFloat16 != 0) { ret 4; }
     if (complete(?f, HALF) || !complete(?f, BFLOAT))                                           { ret 5; }
+
+    # shaders that zero their shared memory
+    f.newest.shaderZeroInitializeWorkgroupMemory = 0;
+    if (complete(?f, BFLOAT)) { ret 6; }
     ret 0;
 }
 

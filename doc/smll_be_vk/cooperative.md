@@ -23,7 +23,6 @@ Source: [`src/cooperative.mach`](../../src/cooperative.mach)
 | [`extensions`](#extensions) | extensions the matrices of a device need |
 | [`request`](#request) | ask for the features the matrices of a device need, in a chain for its creation |
 | [`offer`](#offer-1) | what a device offers, which is nothing without the extension, a feature its shaders need or a size with a module |
-| [`padded`](#padded) | places along an axis of outputs that whole blocks of matrices take |
 | [`shared`](#shared) | matrices of a device in the format both operands of a product share, or nil |
 | [`way`](#way) | the way cooperative matrices read a tiled product, or NONE where another kernel takes it |
 
@@ -38,8 +37,8 @@ Source: [`src/cooperative.mach`](../../src/cooperative.mach)
 | `BFLOAT` | `u32` | `1` |  |
 | `WAYS` | `u32` | `4` | how the matrices are read, by whether the elements of each operand lie side by side along the contraction or the outputs |
 | `NONE` | `u32` | `WAYS` |  |
-| `SUMS` | `usize` | `8388608` | sums scratch holds at most, a larger product running as ranges of its rows |
-| `ALIGNMENT` | `usize` | `16` | bytes a device may want rows and columns of matrices aligned to, and as many elements |
+| `SUMS` | `usize` | `8388608` | sums scratch holds at most, a larger product running without a split of its contraction |
+| `ALIGNMENT` | `usize` | `16` | bytes the shaders read at once, which a device may want aligned to as many |
 
 ## Types
 
@@ -71,8 +70,9 @@ one size of matrices, as a product of rows by contracted elements with contracte
 
 ```mach
 pub rec Offer {
-    sizes: [FORMATS]*Size;
-    lanes: u32;
+    sizes:  [FORMATS]*Size;
+    lanes:  u32;
+    groups: u32;
 }
 ```
 
@@ -82,6 +82,7 @@ what a device offers
 | :--- | :--- | :--- |
 | `sizes` | `[FORMATS]*Size` | matrices it multiplies fastest in each format among those with a module, nil where it has none |
 | `lanes` | `u32` | invocations of a subgroup, which share each matrix |
+| `groups` | `u32` | most subgroups of a workgroup |
 
 ### Features
 
@@ -140,14 +141,6 @@ what a device offers, which is nothing without the extension, a feature its shad
 | :--- | :--- |
 | `version` | Vulkan version of the device |
 | `scratch` | tape for the lists the driver fills |
-
-### padded
-
-```mach
-pub fun padded(n: usize, side: u32) usize
-```
-
-places along an axis of outputs that whole blocks of matrices take
 
 ### shared
 
