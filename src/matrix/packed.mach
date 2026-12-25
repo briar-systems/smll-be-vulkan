@@ -1,0 +1,588 @@
+# products of 16-bit activations with packed four-bit or eight-bit weights on cooperative matrices
+#
+# each workgroup processes one quantization block of P.GROUP (32) weights per K step, unpacking weights directly into the
+# shared memory slab defined by block.mach (no extra workgroup memory). activations reuse block.mach's staging, fragment
+# loads, MMA accumulation and epilogue strip flushing
+
+use P: smll.backend.packing;
+use L: smll_be_vk.layout;
+use smll_be_vk.matrix.block.COLUMNS;
+use smll_be_vk.matrix.block.PAD;
+use smll_be_vk.matrix.block.ROWS;
+use smll_be_vk.matrix.block.Tile;
+use smll_be_vk.matrix.block.flush_strip;
+use smll_be_vk.matrix.block.frag_a;
+use smll_be_vk.matrix.block.lanes;
+use smll_be_vk.matrix.block.left_q;
+use smll_be_vk.matrix.block.load_sh;
+use smll_be_vk.matrix.block.multiply_add;
+use smll_be_vk.matrix.block.sh;
+use smll_be_vk.matrix.block.split;
+use smll_be_vk.matrix.block.stage_a;
+use smll_be_vk.matrix.block.store_sh;
+use smll_be_vk.matrix.block.subgroup;
+use smll_be_vk.matrix.block.tile_coord;
+use smll_be_vk.operand.HALF_BITS;
+use smll_be_vk.operand.HALF_MASK;
+use smll_be_vk.operand.barrier;
+use smll_be_vk.operand.group;
+use smll_be_vk.operand.lane;
+use smll_be_vk.operand.right;
+use smll_be_vk.operand.s;
+
+val BFLOAT_HALF:    u32 = 0x7fff;
+val BFLOAT_QUIET:   u32 = 0x40;
+val FLOAT_INFINITY: u32 = 0x7f800000;
+val FLOAT_MANTISSA: u32 = 0x7fffff;
+
+# pack two f32 values as binary16 with round-to-nearest-even (avoiding RTZ in driver PackHalf2x16)
+#[relax("float-contract")]
+fun pack_half2_rne(v0: f32, v1: f32) u32 {
+    val h0: u16 = v0::f16:~u16;
+    val h1: u16 = v1::f16:~u16;
+    ret h0::u32 | (h1::u32 << HALF_BITS);
+}
+
+# pack two f32 values as bfloat16 rounded to nearest with ties to even, matching operand.mach's quiet NaN handling
+#[relax("float-contract")]
+fun pack_bfloat2(v0: f32, v1: f32) u32 {
+    val u0:  u32 = v0:~u32;
+    val u1:  u32 = v1:~u32;
+    val r0:  u32 = (u0 + BFLOAT_HALF + ((u0 >> HALF_BITS) & 1)) >> HALF_BITS;
+    val r1:  u32 = (u1 + BFLOAT_HALF + ((u1 >> HALF_BITS) & 1)) >> HALF_BITS;
+    val n0:  u32 = ((u0 & FLOAT_INFINITY) == FLOAT_INFINITY && (u0 & FLOAT_MANTISSA) != 0)::u32;
+    val n1:  u32 = ((u1 & FLOAT_INFINITY) == FLOAT_INFINITY && (u1 & FLOAT_MANTISSA) != 0)::u32;
+    val m0:  u32 = 0 - n0;
+    val m1:  u32 = 0 - n1;
+    val bf0: u32 = (r0 & ~m0) | (((u0 >> HALF_BITS) | BFLOAT_QUIET) & m0);
+    val bf1: u32 = (r1 & ~m1) | (((u1 >> HALF_BITS) | BFLOAT_QUIET) & m1);
+    ret (bf0 & HALF_MASK) | (bf1 << HALF_BITS);
+}
+
+#[relax("float-contract")]
+fun pack_pair[Elem](v0: f32, v1: f32) u32 {
+    var probe: Elem;
+    $if ($type_of(probe) == bf16) { ret pack_bfloat2(v0, v1); }
+    $or                           { ret pack_half2_rne(v0, v1); }
+}
+
+# cached header and four packed words for one 16-weight half of a 32-weight quantization block
+rec BHalf {
+    h:  u32;
+    w0: u32;
+    w1: u32;
+    w2: u32;
+    w3: u32;
+}
+
+# fetch one 16-weight half (p = 0 for weights 0..15, p = 1 for weights 16..31) of a packed block
+#[relax("float-contract")]
+fun fetch_b_half(b_ptr: u32, b_ok: u1, is_q4: u1, p: u32) BHalf {
+    if (!b_ok) { ret BHalf{}; }
+    val h:   u32 = right.values[b_ptr];
+    var off: u32 = 1;
+    if (!is_q4) { off = 1 + p * 4; }
+    ret BHalf{
+        h:  h,
+        w0: right.values[b_ptr + off],
+        w1: right.values[b_ptr + off + 1],
+        w2: right.values[b_ptr + off + 2],
+        w3: right.values[b_ptr + off + 3]
+    };
+}
+
+#[relax("float-contract")]
+fun store_q4_word[Elem](w: u32, scale: f32, dst: u32) {
+    val c0: f32 = ((w & P.LOW):~i32 - P.Q4_ZERO)::f32 * scale;
+    val c1: f32 = (((w >> P.BYTE) & P.LOW):~i32 - P.Q4_ZERO)::f32 * scale;
+    val c2: f32 = (((w >> (2 * P.BYTE)) & P.LOW):~i32 - P.Q4_ZERO)::f32 * scale;
+    val c3: f32 = (((w >> (3 * P.BYTE)) & P.LOW):~i32 - P.Q4_ZERO)::f32 * scale;
+    sh[dst]     = pack_pair[Elem](c0, c1);
+    sh[dst + 1] = pack_pair[Elem](c2, c3);
+}
+
+#[relax("float-contract")]
+fun store_q4_min_word[Elem](w: u32, scale: f32, min_v: f32, dst: u32) {
+    val c0: f32 = (w & P.LOW)::f32 * scale + min_v;
+    val c1: f32 = ((w >> P.BYTE) & P.LOW)::f32 * scale + min_v;
+    val c2: f32 = ((w >> (2 * P.BYTE)) & P.LOW)::f32 * scale + min_v;
+    val c3: f32 = ((w >> (3 * P.BYTE)) & P.LOW)::f32 * scale + min_v;
+    sh[dst]     = pack_pair[Elem](c0, c1);
+    sh[dst + 1] = pack_pair[Elem](c2, c3);
+}
+
+#[relax("float-contract")]
+fun store_q8_word[Elem](w: u32, scale: f32, dst: u32) {
+    val c0: f32 = ((w & P.FULL):~i32 - P.Q8_ZERO)::f32 * scale;
+    val c1: f32 = (((w >> P.BYTE) & P.FULL):~i32 - P.Q8_ZERO)::f32 * scale;
+    val c2: f32 = (((w >> (2 * P.BYTE)) & P.FULL):~i32 - P.Q8_ZERO)::f32 * scale;
+    val c3: f32 = (((w >> (3 * P.BYTE)) & P.FULL):~i32 - P.Q8_ZERO)::f32 * scale;
+    sh[dst]     = pack_pair[Elem](c0, c1);
+    sh[dst + 1] = pack_pair[Elem](c2, c3);
+}
+
+# unpack a full 16-weight half into sh[dst .. dst + 7] without bounds branches
+#[relax("float-contract")]
+fun unpack_b_half_full[Elem](blk: BHalf, p: u32, dst: u32) {
+    if (s.op == L.Q4) {
+        val scale: f32 = blk.h:~f32;
+        val shift: u32 = p * P.NIBBLE;
+        store_q4_word[Elem](blk.w0 >> shift, scale, dst);
+        store_q4_word[Elem](blk.w1 >> shift, scale, dst + 2);
+        store_q4_word[Elem](blk.w2 >> shift, scale, dst + 4);
+        store_q4_word[Elem](blk.w3 >> shift, scale, dst + 6);
+    }
+    or (s.op == L.Q4_MIN) {
+        val scale: f32 = (blk.h << P.BFLOAT_SHIFT):~f32;
+        val min_v: f32 = (blk.h & P.BFLOAT_MASK):~f32;
+        val shift: u32 = p * P.NIBBLE;
+        store_q4_min_word[Elem](blk.w0 >> shift, scale, min_v, dst);
+        store_q4_min_word[Elem](blk.w1 >> shift, scale, min_v, dst + 2);
+        store_q4_min_word[Elem](blk.w2 >> shift, scale, min_v, dst + 4);
+        store_q4_min_word[Elem](blk.w3 >> shift, scale, min_v, dst + 6);
+    }
+    or {
+        val scale: f32 = blk.h:~f32;
+        store_q8_word[Elem](blk.w0, scale, dst);
+        store_q8_word[Elem](blk.w1, scale, dst + 2);
+        store_q8_word[Elem](blk.w2, scale, dst + 4);
+        store_q8_word[Elem](blk.w3, scale, dst + 6);
+    }
+}
+
+#[relax("float-contract")]
+fun zero_half(dst: u32) {
+    sh[dst]     = 0;
+    sh[dst + 1] = 0;
+    sh[dst + 2] = 0;
+    sh[dst + 3] = 0;
+    sh[dst + 4] = 0;
+    sh[dst + 5] = 0;
+    sh[dst + 6] = 0;
+    sh[dst + 7] = 0;
+}
+
+# unpack a partial 16-weight half, zeroing weights at or beyond k_end so trailing padding codes are never used
+#[relax("float-contract")]
+fun unpack_b_half_partial[Elem](blk: BHalf, p: u32, k: u32, k_end: u32, dst: u32) {
+    val k0:     u32 = k + p * P.HALF;
+    val is_q4:  u1  = s.op == L.Q4 || s.op == L.Q4_MIN;
+    val is_min: u1  = s.op == L.Q4_MIN;
+    val shift:  u32 = p * P.NIBBLE;
+    var scale:  f32 = blk.h:~f32;
+    var min_v:  f32 = 0.0;
+    if (is_min) {
+        scale = (blk.h << P.BFLOAT_SHIFT):~f32;
+        min_v = (blk.h & P.BFLOAT_MASK):~f32;
+    }
+
+    var wi: u32 = 0;
+    for (wi < 4) {
+        var word: u32 = blk.w0;
+        if (wi == 1) { word = blk.w1; }
+        or (wi == 2) { word = blk.w2; }
+        or (wi == 3) { word = blk.w3; }
+        if (is_q4)   { word = word >> shift; }
+
+        var vals: [4]f32;
+        var j:    u32 = 0;
+        for (j < 4) {
+            if (k0 + wi * 4 + j < k_end) {
+                if (is_min) {
+                    val code: u32 = (word >> (j * P.BYTE)) & P.LOW;
+                    vals[j] = code::f32 * scale + min_v;
+                }
+                or (is_q4) {
+                    val code: u32 = (word >> (j * P.BYTE)) & P.LOW;
+                    vals[j] = (code:~i32 - P.Q4_ZERO)::f32 * scale;
+                }
+                or {
+                    val code: u32 = (word >> (j * P.BYTE)) & P.FULL;
+                    vals[j] = (code:~i32 - P.Q8_ZERO)::f32 * scale;
+                }
+            }
+            j = j + 1;
+        }
+        sh[dst + wi * 2]     = pack_pair[Elem](vals[0], vals[1]);
+        sh[dst + wi * 2 + 1] = pack_pair[Elem](vals[2], vals[3]);
+        wi                   = wi + 1;
+    }
+}
+
+# stage a BK x BN slab of packed weights for quantization block k / P.GROUP into sh[sh_b_off..] in column-major layout
+#[relax("float-contract")]
+fun stage_b_packed[Elem](bn: u32, bk: u32, sh_b_off: u32, total_threads: u32, b_base: u32, c0: u32, k: u32, k_end: u32) {
+    val b_stride: u32 = bk / 2 + PAD;
+    val g:        u32 = k / P.GROUP;
+    val is_q4:    u1  = s.op == L.Q4 || s.op == L.Q4_MIN;
+    var b_words:  u32 = P.Q8_WORDS;
+    if (is_q4) { b_words = P.Q4_WORDS; }
+    val full_k: u1  = k + P.GROUP <= k_end;
+    val total:  u32 = bn * 2;
+
+    var idx: u32 = lane;
+    for (idx < total) {
+        val c:   u32 = idx / 2;
+        val p:   u32 = idx % 2;
+        val col: u32 = c0 + c;
+        val dst: u32 = sh_b_off + c * b_stride + p * 8;
+        if (col >= s.d3) {
+            zero_half(dst);
+        }
+        or {
+            val b_ptr: u32   = b_base + col * s.b3 + g * b_words;
+            val blk:   BHalf = fetch_b_half(b_ptr, 1, is_q4, p);
+            if (full_k) { unpack_b_half_full[Elem](blk, p, dst); }
+            or          { unpack_b_half_partial[Elem](blk, p, k, k_end, dst); }
+        }
+        idx = idx + total_threads;
+    }
+}
+
+# load one Right cooperative matrix from column-major unpacked weights in shared memory
+#[relax("float-contract")]
+fun frag_b_packed[Right](bk: u32, sh_b_off: u32, c: u32, kk: u32) Right {
+    val stride: u32 = bk / 2 + PAD;
+    ret load_sh[Right](?sh[sh_b_off + c * stride + kk / 2], COLUMNS, stride);
+}
+
+# large packed tile: 2 x 4 subgroups (8 total), each 4 x 2 MMA -> (8*high) x (8*wide) output tile, BK = 2*deep (32)
+#[relax("float-contract")]
+pub fun block_packed_large[Left, Right, Sum, Elem](high: u32, wide: u32, deep: u32) {
+    val wg_m:          u32 = 2;
+    val wg_n:          u32 = 4;
+    val sg_m:          u32 = 4;
+    val sg_n:          u32 = 2;
+    val bm:            u32 = wg_m * sg_m * high;
+    val bn:            u32 = wg_n * sg_n * wide;
+    val bk:            u32 = 2 * deep;
+    val sh_b_off:      u32 = 2560;
+    val total_threads: u32 = wg_m * wg_n * lanes;
+
+    val batch_idx: u32 = group[2];
+    val sp:        u32 = 0;
+    val k_end:     u32 = s.inner;
+
+    val i0:     u32 = batch_idx / s.d1;
+    val i1:     u32 = batch_idx % s.d1;
+    val a_base: u32 = s.a + i0 * s.a0 + i1 * s.a1;
+    val b_base: u32 = s.b + i0 * s.b0 + i1 * s.b1;
+    val y_base: u32 = s.y + i0 * s.y0 + i1 * s.y1;
+
+    val t:  Tile = tile_coord();
+    val r0: u32  = t.y * bm;
+    val c0: u32  = t.x * bn;
+
+    val sg:      u32 = subgroup;
+    val sm:      u32 = sg / wg_n;
+    val sn:      u32 = sg % wg_n;
+    val sg_row0: u32 = sm * sg_m * high;
+    val sg_col0: u32 = sn * sg_n * wide;
+
+    var y00: Sum;
+    var y01: Sum;
+    var y10: Sum;
+    var y11: Sum;
+    var y20: Sum;
+    var y21: Sum;
+    var y30: Sum;
+    var y31: Sum;
+
+    var k: u32 = 0;
+    if (lanes == 32 && bm == 128 && bn == 128 && bk == 32 && ((a_base | s.a2) & 7) == 0 && bk <= k_end) {
+        val a_stride: u32 = bk / 2 + PAD;
+        val b_stride: u32 = bk / 2 + PAD;
+
+        # each of 256 threads loads 2 quads of A (128 * 4 / 256) and 1 half-block of B (128 * 2 / 256)
+        val a_q0:   u32 = lane;
+        val a_q1:   u32 = lane + 256;
+        val a_r0:   u32 = a_q0 / 4;
+        val a_c0:   u32 = (a_q0 % 4) * 8;
+        val a_r1:   u32 = a_q1 / 4;
+        val a_c1:   u32 = (a_q1 % 4) * 8;
+        val a_d0:   u32 = a_r0 * a_stride + (a_q0 % 4) * 4;
+        val a_d1:   u32 = a_r1 * a_stride + (a_q1 % 4) * 4;
+        val a_ok0:  u1  = r0 + a_r0 < s.d2;
+        val a_ok1:  u1  = r0 + a_r1 < s.d2;
+        val a_off0: u32 = (a_base + (r0 + a_r0) * s.a2 + a_c0) >> 3;
+        val a_off1: u32 = (a_base + (r0 + a_r1) * s.a2 + a_c1) >> 3;
+
+        val bc:      u32 = lane / 2;
+        val bp:      u32 = lane % 2;
+        val b_ok:    u1  = c0 + bc < s.d3;
+        val b_dst:   u32 = sh_b_off + bc * b_stride + bp * 8;
+        val is_q4:   u1  = s.op == L.Q4 || s.op == L.Q4_MIN;
+        var b_words: u32 = P.Q8_WORDS;
+        if (is_q4) { b_words = P.Q4_WORDS; }
+        var b_ptr: u32 = b_base + (c0 + bc) * s.b3;
+
+        var pa0: u32x4 = u32x4{0, 0, 0, 0};
+        var pa1: u32x4 = u32x4{0, 0, 0, 0};
+        var blk: BHalf = fetch_b_half(b_ptr, b_ok, is_q4, bp);
+        if (a_ok0) { pa0 = left_q.values[a_off0]; }
+        if (a_ok1) { pa1 = left_q.values[a_off1]; }
+
+        for (k + bk <= k_end) {
+            sh[a_d0]     = pa0[0];
+            sh[a_d0 + 1] = pa0[1];
+            sh[a_d0 + 2] = pa0[2];
+            sh[a_d0 + 3] = pa0[3];
+            sh[a_d1]     = pa1[0];
+            sh[a_d1 + 1] = pa1[1];
+            sh[a_d1 + 2] = pa1[2];
+            sh[a_d1 + 3] = pa1[3];
+            if (b_ok) { unpack_b_half_full[Elem](blk, bp, b_dst); }
+            or        { zero_half(b_dst); }
+            barrier();
+
+            val nk: u32 = k + bk;
+            if (nk + bk <= k_end) {
+                val nkq: u32 = nk >> 3;
+                if (a_ok0) { pa0 = left_q.values[a_off0 + nkq]; }
+                if (a_ok1) { pa1 = left_q.values[a_off1 + nkq]; }
+                b_ptr = b_ptr + b_words;
+                blk   = fetch_b_half(b_ptr, b_ok, is_q4, bp);
+            }
+
+            var ks: u32 = 0;
+            for (ks < 2) {
+                val kk: u32   = ks * deep;
+                val a0: Left  = frag_a[Left](bm, bk, sg_row0, kk);
+                val a1: Left  = frag_a[Left](bm, bk, sg_row0 + high, kk);
+                val a2: Left  = frag_a[Left](bm, bk, sg_row0 + 2 * high, kk);
+                val a3: Left  = frag_a[Left](bm, bk, sg_row0 + 3 * high, kk);
+                val b0: Right = frag_b_packed[Right](bk, sh_b_off, sg_col0, kk);
+                val b1: Right = frag_b_packed[Right](bk, sh_b_off, sg_col0 + wide, kk);
+
+                y00 = multiply_add[Left, Right, Sum](a0, b0, y00);
+                y01 = multiply_add[Left, Right, Sum](a0, b1, y01);
+                y10 = multiply_add[Left, Right, Sum](a1, b0, y10);
+                y11 = multiply_add[Left, Right, Sum](a1, b1, y11);
+                y20 = multiply_add[Left, Right, Sum](a2, b0, y20);
+                y21 = multiply_add[Left, Right, Sum](a2, b1, y21);
+                y30 = multiply_add[Left, Right, Sum](a3, b0, y30);
+                y31 = multiply_add[Left, Right, Sum](a3, b1, y31);
+                ks  = ks + 1;
+            }
+            barrier();
+            k = nk;
+        }
+    }
+
+    for (k < k_end) {
+        stage_a(bm, bk, total_threads, a_base, r0, k, k_end);
+        stage_b_packed[Elem](bn, bk, sh_b_off, total_threads, b_base, c0, k, k_end);
+        barrier();
+
+        var ks: u32 = 0;
+        for (ks < 2) {
+            val kk: u32   = ks * deep;
+            val a0: Left  = frag_a[Left](bm, bk, sg_row0, kk);
+            val a1: Left  = frag_a[Left](bm, bk, sg_row0 + high, kk);
+            val a2: Left  = frag_a[Left](bm, bk, sg_row0 + 2 * high, kk);
+            val a3: Left  = frag_a[Left](bm, bk, sg_row0 + 3 * high, kk);
+            val b0: Right = frag_b_packed[Right](bk, sh_b_off, sg_col0, kk);
+            val b1: Right = frag_b_packed[Right](bk, sh_b_off, sg_col0 + wide, kk);
+
+            y00 = multiply_add[Left, Right, Sum](a0, b0, y00);
+            y01 = multiply_add[Left, Right, Sum](a0, b1, y01);
+            y10 = multiply_add[Left, Right, Sum](a1, b0, y10);
+            y11 = multiply_add[Left, Right, Sum](a1, b1, y11);
+            y20 = multiply_add[Left, Right, Sum](a2, b0, y20);
+            y21 = multiply_add[Left, Right, Sum](a2, b1, y21);
+            y30 = multiply_add[Left, Right, Sum](a3, b0, y30);
+            y31 = multiply_add[Left, Right, Sum](a3, b1, y31);
+            ks  = ks + 1;
+        }
+        barrier();
+        k = k + bk;
+    }
+
+    val c_stride: u32 = bn + PAD;
+    val sh_off0:  u32 = sm * high * c_stride + sg_col0;
+    val sh_off1:  u32 = sh_off0 + wide;
+
+    store_sh[Sum](?sh[sh_off0], y00, ROWS, c_stride);
+    store_sh[Sum](?sh[sh_off1], y01, ROWS, c_stride);
+    barrier();
+    flush_strip(high, wg_m, sg_m, bn, 0, total_threads, r0, c0, i0, y_base, batch_idx, sp);
+    barrier();
+
+    store_sh[Sum](?sh[sh_off0], y10, ROWS, c_stride);
+    store_sh[Sum](?sh[sh_off1], y11, ROWS, c_stride);
+    barrier();
+    flush_strip(high, wg_m, sg_m, bn, 1, total_threads, r0, c0, i0, y_base, batch_idx, sp);
+    barrier();
+
+    store_sh[Sum](?sh[sh_off0], y20, ROWS, c_stride);
+    store_sh[Sum](?sh[sh_off1], y21, ROWS, c_stride);
+    barrier();
+    flush_strip(high, wg_m, sg_m, bn, 2, total_threads, r0, c0, i0, y_base, batch_idx, sp);
+    barrier();
+
+    store_sh[Sum](?sh[sh_off0], y30, ROWS, c_stride);
+    store_sh[Sum](?sh[sh_off1], y31, ROWS, c_stride);
+    barrier();
+    flush_strip(high, wg_m, sg_m, bn, 3, total_threads, r0, c0, i0, y_base, batch_idx, sp);
+}
+
+# small packed tile: 2 x 2 subgroups (4 total), each 2 x 2 MMA -> (4*high) x (4*wide) output tile, BK = 2*deep (32)
+#[relax("float-contract")]
+pub fun block_packed_small[Left, Right, Sum, Elem](high: u32, wide: u32, deep: u32) {
+    val wg_m:          u32 = 2;
+    val wg_n:          u32 = 2;
+    val sg_m:          u32 = 2;
+    val sg_n:          u32 = 2;
+    val bm:            u32 = wg_m * sg_m * high;
+    val bn:            u32 = wg_n * sg_n * wide;
+    val bk:            u32 = 2 * deep;
+    val sh_b_off:      u32 = 1280;
+    val total_threads: u32 = wg_m * wg_n * lanes;
+
+    var batch_idx: u32 = group[2];
+    var sp:        u32 = 0;
+    var k_start:   u32 = 0;
+    var k_end:     u32 = s.inner;
+    if (split != 0) {
+        batch_idx = group[2] / s.chunks;
+        sp        = group[2] % s.chunks;
+        k_start   = sp * s.chunk;
+        k_end     = k_start + s.chunk;
+        if (k_end > s.inner) { k_end = s.inner; }
+    }
+
+    val i0:     u32 = batch_idx / s.d1;
+    val i1:     u32 = batch_idx % s.d1;
+    val a_base: u32 = s.a + i0 * s.a0 + i1 * s.a1;
+    val b_base: u32 = s.b + i0 * s.b0 + i1 * s.b1;
+    val y_base: u32 = s.y + i0 * s.y0 + i1 * s.y1;
+
+    val t:  Tile = tile_coord();
+    val r0: u32  = t.y * bm;
+    val c0: u32  = t.x * bn;
+
+    val sg:      u32 = subgroup;
+    val sm:      u32 = sg / wg_n;
+    val sn:      u32 = sg % wg_n;
+    val sg_row0: u32 = sm * sg_m * high;
+    val sg_col0: u32 = sn * sg_n * wide;
+
+    var y00: Sum;
+    var y01: Sum;
+    var y10: Sum;
+    var y11: Sum;
+
+    var k: u32 = k_start;
+    if (lanes == 32 && bm == 64 && bn == 64 && bk == 32 && ((a_base | s.a2) & 7) == 0 && k_start + bk <= k_end) {
+        val a_stride: u32 = bk / 2 + PAD;
+        val b_stride: u32 = bk / 2 + PAD;
+
+        # each of 128 threads loads 2 quads of A (64 * 4 / 128) and 1 half-block of B (64 * 2 / 128)
+        val a_q0:   u32 = lane;
+        val a_q1:   u32 = lane + 128;
+        val a_r0:   u32 = a_q0 / 4;
+        val a_c0:   u32 = (a_q0 % 4) * 8;
+        val a_r1:   u32 = a_q1 / 4;
+        val a_c1:   u32 = (a_q1 % 4) * 8;
+        val a_d0:   u32 = a_r0 * a_stride + (a_q0 % 4) * 4;
+        val a_d1:   u32 = a_r1 * a_stride + (a_q1 % 4) * 4;
+        val a_ok0:  u1  = r0 + a_r0 < s.d2;
+        val a_ok1:  u1  = r0 + a_r1 < s.d2;
+        val a_off0: u32 = (a_base + (r0 + a_r0) * s.a2 + a_c0) >> 3;
+        val a_off1: u32 = (a_base + (r0 + a_r1) * s.a2 + a_c1) >> 3;
+
+        val bc:      u32 = lane / 2;
+        val bp:      u32 = lane % 2;
+        val b_ok:    u1  = c0 + bc < s.d3;
+        val b_dst:   u32 = sh_b_off + bc * b_stride + bp * 8;
+        val is_q4:   u1  = s.op == L.Q4 || s.op == L.Q4_MIN;
+        var b_words: u32 = P.Q8_WORDS;
+        if (is_q4) { b_words = P.Q4_WORDS; }
+        var b_ptr: u32 = b_base + (c0 + bc) * s.b3 + (k_start / P.GROUP) * b_words;
+
+        var pa0: u32x4 = u32x4{0, 0, 0, 0};
+        var pa1: u32x4 = u32x4{0, 0, 0, 0};
+        var blk: BHalf = fetch_b_half(b_ptr, b_ok, is_q4, bp);
+        val kq:  u32   = k >> 3;
+        if (a_ok0) { pa0 = left_q.values[a_off0 + kq]; }
+        if (a_ok1) { pa1 = left_q.values[a_off1 + kq]; }
+
+        for (k + bk <= k_end) {
+            sh[a_d0]     = pa0[0];
+            sh[a_d0 + 1] = pa0[1];
+            sh[a_d0 + 2] = pa0[2];
+            sh[a_d0 + 3] = pa0[3];
+            sh[a_d1]     = pa1[0];
+            sh[a_d1 + 1] = pa1[1];
+            sh[a_d1 + 2] = pa1[2];
+            sh[a_d1 + 3] = pa1[3];
+            if (b_ok) { unpack_b_half_full[Elem](blk, bp, b_dst); }
+            or        { zero_half(b_dst); }
+            barrier();
+
+            val nk: u32 = k + bk;
+            if (nk + bk <= k_end) {
+                val nkq: u32 = nk >> 3;
+                if (a_ok0) { pa0 = left_q.values[a_off0 + nkq]; }
+                if (a_ok1) { pa1 = left_q.values[a_off1 + nkq]; }
+                b_ptr = b_ptr + b_words;
+                blk   = fetch_b_half(b_ptr, b_ok, is_q4, bp);
+            }
+
+            var ks: u32 = 0;
+            for (ks < 2) {
+                val kk: u32   = ks * deep;
+                val a0: Left  = frag_a[Left](bm, bk, sg_row0, kk);
+                val a1: Left  = frag_a[Left](bm, bk, sg_row0 + high, kk);
+                val b0: Right = frag_b_packed[Right](bk, sh_b_off, sg_col0, kk);
+                val b1: Right = frag_b_packed[Right](bk, sh_b_off, sg_col0 + wide, kk);
+
+                y00 = multiply_add[Left, Right, Sum](a0, b0, y00);
+                y01 = multiply_add[Left, Right, Sum](a0, b1, y01);
+                y10 = multiply_add[Left, Right, Sum](a1, b0, y10);
+                y11 = multiply_add[Left, Right, Sum](a1, b1, y11);
+                ks  = ks + 1;
+            }
+            barrier();
+            k = nk;
+        }
+    }
+
+    for (k < k_end) {
+        stage_a(bm, bk, total_threads, a_base, r0, k, k_end);
+        stage_b_packed[Elem](bn, bk, sh_b_off, total_threads, b_base, c0, k, k_end);
+        barrier();
+
+        var ks: u32 = 0;
+        for (ks < 2) {
+            val kk: u32   = ks * deep;
+            val a0: Left  = frag_a[Left](bm, bk, sg_row0, kk);
+            val a1: Left  = frag_a[Left](bm, bk, sg_row0 + high, kk);
+            val b0: Right = frag_b_packed[Right](bk, sh_b_off, sg_col0, kk);
+            val b1: Right = frag_b_packed[Right](bk, sh_b_off, sg_col0 + wide, kk);
+
+            y00 = multiply_add[Left, Right, Sum](a0, b0, y00);
+            y01 = multiply_add[Left, Right, Sum](a0, b1, y01);
+            y10 = multiply_add[Left, Right, Sum](a1, b0, y10);
+            y11 = multiply_add[Left, Right, Sum](a1, b1, y11);
+            ks  = ks + 1;
+        }
+        barrier();
+        k = k + bk;
+    }
+
+    val c_stride: u32 = bn + PAD;
+    val sh_off0:  u32 = sm * high * c_stride + sg_col0;
+    val sh_off1:  u32 = sh_off0 + wide;
+
+    store_sh[Sum](?sh[sh_off0], y00, ROWS, c_stride);
+    store_sh[Sum](?sh[sh_off1], y01, ROWS, c_stride);
+    barrier();
+    flush_strip(high, wg_m, sg_m, bn, 0, total_threads, r0, c0, i0, y_base, batch_idx, sp);
+    barrier();
+
+    store_sh[Sum](?sh[sh_off0], y10, ROWS, c_stride);
+    store_sh[Sum](?sh[sh_off1], y11, ROWS, c_stride);
+    barrier();
+    flush_strip(high, wg_m, sg_m, bn, 1, total_threads, r0, c0, i0, y_base, batch_idx, sp);
+}

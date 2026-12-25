@@ -24,6 +24,8 @@ Source: [`src/cooperative.mach`](../../src/cooperative.mach)
 | [`request`](#request) | ask for the features the matrices of a device need, in a chain for its creation |
 | [`offer`](#offer-1) | what a device offers, which is nothing without the extension, a feature its shaders need or a size with a module |
 | [`shared`](#shared) | matrices of a device in the format both operands of a product share, or nil |
+| [`packed_format`](#packed_format) | matrices of a device in the format of the activations of a packed product, or nil |
+| [`packed_way`](#packed_way) | whether cooperative matrices should run a tiled packed product |
 | [`way`](#way) | the way cooperative matrices read a tiled product, or NONE where another kernel takes it |
 
 ---
@@ -149,6 +151,27 @@ pub fun shared(o: *Offer, c: *smll.backend.Command) *Size
 ```
 
 matrices of a device in the format both operands of a product share, or nil
+
+### packed_format
+
+```mach
+pub fun packed_format(o: *Offer, c: *smll.backend.Command) *Size
+```
+
+matrices of a device in the format of the activations of a packed product, or nil
+
+### packed_way
+
+```mach
+pub fun packed_way(c: *smll.backend.Command, size: *Size) u1
+```
+
+whether cooperative matrices should run a tiled packed product
+
+| Parameter | |
+| :--- | :--- |
+| `c` | tiled packed product |
+| `size` | matrices of the device in the format of its activations, or nil |
 
 ### way
 

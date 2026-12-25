@@ -16,10 +16,10 @@ use smll_be_vk.operand.s;
 use smll_be_vk.operand.store_pair;
 use smll_be_vk.operand.store_real;
 
-val ROWS:    u32 = 0;
-val COLUMNS: u32 = 1;
-val PAD:     u32 = 4;  # u32 padding per shared row for 16-byte alignment and bank-conflict avoidance
-val SWIZZLE: u32 = 8;  # columns of tiles grouped together for L2 cache reuse
+pub val ROWS:    u32 = 0;
+pub val COLUMNS: u32 = 1;
+pub val PAD:     u32 = 4;  # u32 padding per shared row for 16-byte alignment and bank-conflict avoidance
+val     SWIZZLE: u32 = 8;  # columns of tiles grouped together for L2 cache reuse
 
 # elements of 16 bits for unaligned and tail loads
 rec Elements {
@@ -27,33 +27,33 @@ rec Elements {
 }
 
 # 128-bit vector views of 8 consecutive 16-bit elements
-rec Quads {
+pub rec Quads {
     values: []u32x4;
 }
 
 # f32 partial sums written to scratch in split-K mode
-rec Sums {
+pub rec Sums {
     data: []f32;
 }
 
 #[gpu.storage(0, 0, "readonly")]
-var left_u16:  Elements;
+var     left_u16:  Elements;
 #[gpu.storage(0, 0, "readonly")]
-var left_q:    Quads;
+pub var left_q:    Quads;
 #[gpu.storage(0, 1, "readonly")]
-var right_u16: Elements;
+var     right_u16: Elements;
 #[gpu.storage(0, 1, "readonly")]
-var right_q:   Quads;
+var     right_q:   Quads;
 #[gpu.storage(0, 2)]
-var sums:      Sums;
+pub var sums:      Sums;
 
 # the driver divides a workgroup among its subgroups as it likes, so local ids do not tell which this is
 #[gpu.builtin("subgroup_id")]
-var subgroup: u32;
+pub var subgroup: u32;
 
 # slabs of both operands, then strips of sums
 #[gpu.shared]
-var sh: [L.STAGED]u32;
+pub var sh: [L.STAGED]u32;
 
 # whether elements of an operand lie side by side along the contraction, and not along the outputs
 #[gpu.spec(0)]
@@ -65,16 +65,16 @@ var b_along: u32 = 1;
 pub var lanes: u32 = 32;
 # nonzero when writing f32 partial sums for split-K reduction instead of settling directly to the output
 #[gpu.spec(3)]
-var split: u32 = 0;
+pub var split: u32 = 0;
 
 #[intrinsic("spirv", "core", "OpCooperativeMatrixLoadKHR")]
-fun load_sh[M](from: *u32, layout: u32, stride: u32) M;
+pub fun load_sh[M](from: *u32, layout: u32, stride: u32) M;
 
 #[intrinsic("spirv", "core", "OpCooperativeMatrixMulAddKHR")]
-fun multiply_add[Left, Right, Sum](a: Left, b: Right, sum: Sum) Sum;
+pub fun multiply_add[Left, Right, Sum](a: Left, b: Right, sum: Sum) Sum;
 
 #[intrinsic("spirv", "core", "OpCooperativeMatrixStoreKHR")]
-fun store_sh[Sum](to: *u32, sum: Sum, layout: u32, stride: u32);
+pub fun store_sh[Sum](to: *u32, sum: Sum, layout: u32, stride: u32);
 
 # load one 16-bit element of A, or zero outside the matrix
 #[relax("float-contract")]
@@ -94,7 +94,7 @@ fun read_b(base: u32, col: u32, row_k: u32, k_end: u32) u32 {
 
 # stage a BM x BK slab of A into sh[0..] as packed u32 pairs
 #[relax("float-contract")]
-fun stage_a(bm: u32, bk: u32, total_threads: u32, a_base: u32, r0: u32, k: u32, k_end: u32) {
+pub fun stage_a(bm: u32, bk: u32, total_threads: u32, a_base: u32, r0: u32, k: u32, k_end: u32) {
     if (a_along != 0) {
         val quads_per_row: u32 = bk / 8;
         val total_quads:   u32 = bm * quads_per_row;
@@ -268,7 +268,7 @@ fun stage_b(bn: u32, bk: u32, sh_b_off: u32, total_threads: u32, b_base: u32, c0
 
 # load one Left cooperative matrix from shared memory at tile row r and K offset kk
 #[relax("float-contract")]
-fun frag_a[Left](bm: u32, bk: u32, r: u32, kk: u32) Left {
+pub fun frag_a[Left](bm: u32, bk: u32, r: u32, kk: u32) Left {
     if (a_along != 0) {
         val stride: u32 = bk / 2 + PAD;
         ret load_sh[Left](?sh[r * stride + kk / 2], ROWS, stride);
@@ -290,7 +290,7 @@ fun frag_b[Right](bn: u32, bk: u32, sh_b_off: u32, c: u32, kk: u32) Right {
 
 # flush one strip of WG_M * high rows x BN columns from shared memory to scratch or output
 #[relax("float-contract")]
-fun flush_strip(high: u32, wg_m: u32, sg_m: u32, bn: u32, mi: u32, total_threads: u32, r0: u32, c0: u32, i0: u32, y_base: u32, batch_idx: u32, sp: u32) {
+pub fun flush_strip(high: u32, wg_m: u32, sg_m: u32, bn: u32, mi: u32, total_threads: u32, r0: u32, c0: u32, i0: u32, y_base: u32, batch_idx: u32, sp: u32) {
     val c_stride:   u32 = bn + PAD;
     val strip_rows: u32 = wg_m * high;
 
@@ -351,13 +351,13 @@ fun flush_strip(high: u32, wg_m: u32, sg_m: u32, bn: u32, mi: u32, total_threads
 }
 
 # swizzled tile coordinate in the output grid for L2 cache locality
-rec Tile {
+pub rec Tile {
     x: u32;
     y: u32;
 }
 
 #[relax("float-contract")]
-fun tile_coord() Tile {
+pub fun tile_coord() Tile {
     if (groups[0] < 4 || groups[1] < 4) { ret Tile{x: group[0], y: group[1]}; }
 
     val linear:  u32 = group[1] * groups[0] + group[0];
