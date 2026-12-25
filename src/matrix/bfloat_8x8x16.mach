@@ -2,6 +2,7 @@
 #
 # another size or format is another module like this one, and a row of SIZES in cooperative.mach
 
+use L: smll_be_vk.layout;
 use smll_be_vk.matrix.block.block_large;
 use smll_be_vk.matrix.block.block_small;
 use smll_be_vk.matrix.block.lanes;
@@ -20,14 +21,14 @@ def Sum;
 
 #[relax("float-contract")]
 #[gpu.stage("compute")]
-#[gpu.workgroup(lanes, 8, 1)]
+#[gpu.workgroup(lanes, L.LARGE_GROUPS, 1)]
 fun bfloat() {
     block_large[Left, Right, Sum](HIGH, WIDE, DEEP);
 }
 
 #[relax("float-contract")]
 #[gpu.stage("compute")]
-#[gpu.workgroup(lanes, 4, 1)]
+#[gpu.workgroup(lanes, L.SMALL_GROUPS, 1)]
 fun bfloat_small() {
     block_small[Left, Right, Sum](HIGH, WIDE, DEEP);
 }

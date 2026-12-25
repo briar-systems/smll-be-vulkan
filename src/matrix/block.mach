@@ -16,11 +16,10 @@ use smll_be_vk.operand.s;
 use smll_be_vk.operand.store_pair;
 use smll_be_vk.operand.store_real;
 
-val ROWS:     u32 = 0;
-val COLUMNS:  u32 = 1;
-val PAD:      u32 = 4;     # u32 padding per shared row for 16-byte alignment and bank-conflict avoidance
-val SH_WORDS: u32 = 5120;  # 20 KB shared memory, holding A + B slabs for both large and small tiles and epilogue strips
-val SWIZZLE:  u32 = 8;     # columns of tiles grouped together for L2 cache reuse
+val ROWS:    u32 = 0;
+val COLUMNS: u32 = 1;
+val PAD:     u32 = 4;  # u32 padding per shared row for 16-byte alignment and bank-conflict avoidance
+val SWIZZLE: u32 = 8;  # columns of tiles grouped together for L2 cache reuse
 
 # elements of 16 bits for unaligned and tail loads
 rec Elements {
@@ -48,11 +47,13 @@ var right_q:   Quads;
 #[gpu.storage(0, 2)]
 var sums:      Sums;
 
-#[gpu.builtin("local_invocation")]
-var lid: u32x3;
+# the driver divides a workgroup among its subgroups as it likes, so local ids do not tell which this is
+#[gpu.builtin("subgroup_id")]
+var subgroup: u32;
 
+# slabs of both operands, then strips of sums
 #[gpu.shared]
-var sh: [SH_WORDS]u32;
+var sh: [L.STAGED]u32;
 
 # whether elements of an operand lie side by side along the contraction, and not along the outputs
 #[gpu.spec(0)]
@@ -403,7 +404,7 @@ pub fun block_large[Left, Right, Sum](high: u32, wide: u32, deep: u32) {
     val r0: u32  = t.y * bm;
     val c0: u32  = t.x * bn;
 
-    val sg:      u32 = lid[1];
+    val sg:      u32 = subgroup;
     val sm:      u32 = sg / wg_n;
     val sn:      u32 = sg % wg_n;
     val sg_row0: u32 = sm * sg_m * high;
@@ -698,7 +699,7 @@ pub fun block_small[Left, Right, Sum](high: u32, wide: u32, deep: u32) {
     val r0: u32  = t.y * bm;
     val c0: u32  = t.x * bn;
 
-    val sg:      u32 = lid[1];
+    val sg:      u32 = subgroup;
     val sm:      u32 = sg / wg_n;
     val sn:      u32 = sg % wg_n;
     val sg_row0: u32 = sm * sg_m * high;

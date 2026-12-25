@@ -796,7 +796,7 @@ fun pipeline(d: *Device, number: u32) vk.Pipeline {
         info.stage.pSpecializationInfo = ?special;
     }
 
-    # the invocations that share a matrix are a subgroup, which has to be the whole workgroup
+    # the invocations that share a matrix are a subgroup, and a workgroup is a whole number of them
     var subgroup: vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo = vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo{
         sType: vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, requiredSubgroupSize: d.matrices.lanes
     };
@@ -2441,7 +2441,7 @@ fun matrices(d: *Device, c: *B.Command, s: *L.Shape, size: *C.Size, way: u32, a:
     val small_n: usize = (4 * size.wide)::usize;
     val small_k: usize = (4 * size.deep)::usize;
 
-    val can_large: u1    = 8 * d.matrices.lanes <= d.limits.maxComputeWorkGroupInvocations;
+    val can_large: u1    = d.matrices.groups >= L.LARGE_GROUPS;
     val large_gx:  usize = ceil(c.dims[3], large_n);
     val large_gy:  usize = ceil(c.dims[2], large_m);
     val use_large: u1    = can_large && c.dims[2] > small_m && c.dims[3] > small_n && batches * large_gx * large_gy >= 48;
@@ -2524,7 +2524,9 @@ fun dispatch_quant(d: *Device, c: *B.Command, s: *L.Shape, a: *Allocation, b: *A
         val group_k: usize = P.GROUP::usize;
         val chunk:   usize = ceil(ceil(c.inner, splits), group_k) * group_k;
         splits = ceil(c.inner, chunk);
-        if (splits > 1 && reserve(d, batches * splits * c.dims[2] * c.dims[3] * WORD)) {
+        if (splits > 1) {
+            if (!reserve(d, batches * splits * c.dims[2] * c.dims[3] * WORD)) { ret 0; }
+
             var split_entry: u32 = QUANT_MEDIUM_SPLIT;
             if (entry == QUANT_SMALL) { split_entry = QUANT_SMALL_SPLIT; }
 
