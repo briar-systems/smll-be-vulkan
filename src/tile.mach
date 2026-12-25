@@ -2,7 +2,6 @@
 #
 # both operands are staged a slab at a time through workgroup memory, in the blocking its pipeline is specialized to
 
-use P: smll.backend.packing;
 use smll_be_vk.bias.biased;
 use smll_be_vk.bias.term;
 use L: smll_be_vk.layout;
@@ -10,7 +9,6 @@ use smll_be_vk.operand.barrier;
 use smll_be_vk.operand.group;
 use smll_be_vk.operand.lane;
 use smll_be_vk.operand.load;
-use smll_be_vk.operand.right;
 use smll_be_vk.operand.s;
 use smll_be_vk.operand.store;
 
@@ -44,42 +42,6 @@ rec Slabs {
     b: [LOADS]u32;
 }
 
-#[relax("float-contract")]
-fun packed() u1 {
-    ret s.op == L.Q4 || s.op == L.Q4_MIN || s.op == L.Q8;
-}
-
-# weight k of the packed row starting at word start
-#[relax("float-contract")]
-fun weight(start: u32, k: u32) f32 {
-    val i: u32 = k % P.GROUP;
-    if (s.op == L.Q4 || s.op == L.Q4_MIN) {
-        val block: u32 = start + k / P.GROUP * P.Q4_WORDS;
-        val byte:  u32 = i % P.HALF;
-        val shift: u32 = byte % P.PER_WORD * P.BYTE + i / P.HALF * P.NIBBLE;
-        val code:  u32 = (right.values[block + 1 + byte / P.PER_WORD] >> shift) & P.LOW;
-        if (s.op == L.Q4_MIN) {
-            val head: u32 = right.values[block];
-            ret (head << P.BFLOAT_SHIFT):~f32 * code::f32 + (head & P.BFLOAT_MASK):~f32;
-        }
-        ret right.values[block]:~f32 * (code:~i32 - P.Q4_ZERO)::f32;
-    }
-
-    val block: u32 = start + k / P.GROUP * P.Q8_WORDS;
-    val code:  u32 = (right.values[block + 1 + i / P.PER_WORD] >> (i % P.PER_WORD * P.BYTE)) & P.FULL;
-    ret right.values[block]:~f32 * (code:~i32 - P.Q8_ZERO)::f32;
-}
-
-# element k along the contraction of the right operand's column at b
-#[relax("float-contract")]
-fun factor[T](b: u32, k: u32) T {
-    val x: T = 0i32::T;
-    $if ($type_of(x) == f32) {
-        if (packed()) { ret weight(b, k); }
-    }
-    ret load[T](L.B, b + k * s.bstep);
-}
-
 # read the slabs starting at inner element k into registers, zero beyond the operands.
 # contiguous operands load along their contiguous axis
 #[relax("float-contract")]
@@ -108,7 +70,7 @@ fun fetch[T](into: *Slabs, a: u32, b: u32, r0: u32, c0: u32, k: u32) {
             kk = n % block_k;
         }
         var v: T = 0i32::T;
-        if (c0 + c < s.d3 && k + kk < s.inner) { v = factor[T](b + (c0 + c) * s.b3, k + kk); }
+        if (c0 + c < s.d3 && k + kk < s.inner) { v = load[T](L.B, b + (c0 + c) * s.b3 + (k + kk) * s.bstep); }
         into.b[t] = v:~u32;
         t         = t + 1;
     }

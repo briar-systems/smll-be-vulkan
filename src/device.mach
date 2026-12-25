@@ -27,7 +27,7 @@ val NEWEST:          u32   = (1u32 << 22) | (3u32 << 12);  # version whose featu
 val BINDINGS:        u32   = 3;
 val ADAM_BINDINGS:   u32   = 5;  # storage buffers of the fused Adam/AdamW kernel
 val ADAM_SLOTS:      u32   = 6;  # those five plus its dynamic uniform block
-val PIPELINES:       u32   = SWEEP + S.KERNELS;
+val PIPELINES:       u32   = QUANT_SMALL_SPLIT + 1;
 val ADAM_PIPELINE:   u32   = PIPELINES * VARIANTS;
 val BESIDE:          u32   = 2;  # bindings of the second set, a plan and scratch or a bias
 val LAYOUTS:         u32   = 2;
@@ -100,6 +100,8 @@ val SOFTMAX_CODE: [_]u8;
 val SETTLE_CODE:  [_]u8;
 #[embed("{artifact.adam.out}")]
 val ADAM_CODE:    [_]u8;
+#[embed("{artifact.quant.out}")]
+val QUANT_CODE:   [_]u8;
 
 # one SPIR-V module
 # ---
@@ -116,7 +118,8 @@ val MODULES: [SHADERS]Shader = [SHADERS]Shader{
     Shader{code: ?VECTOR_CODE, size: $length_of(VECTOR_CODE)}, Shader{code: ?CONV_CODE, size: $length_of(CONV_CODE)},
     Shader{code: ?THIN_CODE, size: $length_of(THIN_CODE)}, Shader{code: ?SOFTMAX_CODE, size: $length_of(SOFTMAX_CODE)},
     Shader{code: ?POOL_CODE, size: $length_of(POOL_CODE)}, Shader{code: ?SETTLE_CODE, size: $length_of(SETTLE_CODE)},
-    Shader{code: ?ADAM_CODE, size: $length_of(ADAM_CODE)}, Shader{}, Shader{}
+    Shader{code: ?ADAM_CODE, size: $length_of(ADAM_CODE)}, Shader{code: ?QUANT_CODE, size: $length_of(QUANT_CODE)},
+    Shader{}, Shader{}
 };
 val COMPUTE_MODULE: u32 = 0;
 val TILE_MODULE:    u32 = 1;
@@ -127,7 +130,8 @@ val SOFTMAX_MODULE: u32 = 5;
 val POOL_MODULE:    u32 = 6;
 val SETTLE_MODULE:  u32 = 7;
 val ADAM_MODULE:    u32 = 8;
-val MATRIX_MODULE:  u32 = 9;  # first of those the device multiplies matrices by, one for each format
+val QUANT_MODULE:   u32 = 9;
+val MATRIX_MODULE:  u32 = 10;  # first of those the device multiplies matrices by, one for each format
 
 # products with at least this many large blocks use them, smaller ones spread small blocks over more workgroups
 val LARGE_BLOCKS: usize = 64;
@@ -171,7 +175,15 @@ val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
     Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_OUTER_INNER, typed: 1},
     Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_INNER_OUTER, typed: 1},
     Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_INNER_INNER, typed: 1},
-    Entry{shader: SETTLE_MODULE, typed: 1, joins: 1},
+    Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_OUTER_OUTER, typed: 1},
+    Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_OUTER_INNER, typed: 1},
+    Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_INNER_OUTER, typed: 1},
+    Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_INNER_INNER, typed: 1},
+    Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_SPLIT_OUTER_OUTER, typed: 1},
+    Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_SPLIT_OUTER_INNER, typed: 1},
+    Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_SPLIT_INNER_OUTER, typed: 1},
+    Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_SPLIT_INNER_INNER, typed: 1},
+    Entry{shader: SETTLE_MODULE, name: "settle", joins: 1},
     Entry{shader: POOL_MODULE, blocking: ?L.WINDOW_JOINED, typed: 1, joins: 1},
     Entry{shader: CONV_MODULE, blocking: ?L.LARGE, typed: 1},
     Entry{shader: CONV_MODULE, blocking: ?L.BROAD, typed: 1},
@@ -185,25 +197,40 @@ val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
     Entry{shader: POOL_MODULE, blocking: ?L.WINDOW_MEASURED, typed: 1},
     Entry{shader: POOL_MODULE, blocking: ?L.WINDOW_GIVEN, typed: 1, joins: 1},
     Entry{shader: THIN_MODULE, blocking: ?L.FEWER_DEEP, typed: 1},
-    Entry{shader: THIN_MODULE, blocking: ?L.SINGLY_DEEP, typed: 1}
+    Entry{shader: THIN_MODULE, blocking: ?L.SINGLY_DEEP, typed: 1},
+    Entry{shader: QUANT_MODULE, blocking: ?L.QUANT_LARGE, typed: 1},
+    Entry{shader: QUANT_MODULE, blocking: ?L.QUANT_MEDIUM, typed: 1},
+    Entry{shader: QUANT_MODULE, blocking: ?L.QUANT_SMALL, typed: 1},
+    Entry{shader: QUANT_MODULE, blocking: ?L.QUANT_MEDIUM_SPLIT, typed: 1},
+    Entry{shader: QUANT_MODULE, blocking: ?L.QUANT_SMALL_SPLIT, typed: 1}
 };
 # entry points of the typed kernels by storage code, with none for integers alone
-val STORED: [STORAGES]*u8 = [STORAGES]*u8{"single", "mixed", "half", "bfloat", "mixed"};
+val STORED:            [STORAGES]*u8 = [STORAGES]*u8{"single", "mixed", "half", "bfloat", "mixed"};
+val SMALL_STORED:      [STORAGES]*u8 = [STORAGES]*u8{"single", "mixed", "half_small", "bfloat_small", "mixed"};
+val QUANT_MID_STORED:  [STORAGES]*u8 = [STORAGES]*u8{"mid_single", "mid_mixed", "mid_half", "mid_bfloat", "mid_mixed"};
+val QUANT_TINY_STORED: [STORAGES]*u8 = [STORAGES]*u8{"tiny_single", "tiny_mixed", "tiny_half", "tiny_bfloat", "tiny_mixed"};
 # those of the typed kernels that join what they left in scratch
 val JOINED: [STORAGES]*u8 = [STORAGES]*u8{"joined_single", "joined_mixed", "joined_half", "joined_bfloat", "joined_mixed"};
 
-val GENERAL: u32 = 0;
-val LARGE:   u32 = 1;
-val SMALL:   u32 = 2;
-val ROWS:    u32 = 3;
-val COLUMNS: u32 = 4;
-val PACKED:  u32 = 5;
-val AFFINE:  u32 = 6;
-val SOFTMAX: u32 = 7;                     # first kernel of the rows of a softmax, the ways of each kind being neighbours
-val MATRIX:  u32 = SOFTMAX + 3 * L.WAYS;  # first way of reading cooperative matrices
-val SETTLED: u32 = MATRIX + C.WAYS;       # outputs from the sums they left
-val JOIN:    u32 = SETTLED + 1;           # what the parts of a window left
-val SWEEP:   u32 = JOIN + 1;              # first kernel of a sweep, the others in the order of a plan
+val GENERAL:            u32 = 0;
+val LARGE:              u32 = 1;
+val SMALL:              u32 = 2;
+val ROWS:               u32 = 3;
+val COLUMNS:            u32 = 4;
+val PACKED:             u32 = 5;
+val AFFINE:             u32 = 6;
+val SOFTMAX:            u32 = 7;                      # first kernel of the rows of a softmax, the ways of each kind being neighbours
+val MATRIX:             u32 = SOFTMAX + 3 * L.WAYS;   # first way of reading cooperative matrices (large tile)
+val MATRIX_SMALL:       u32 = MATRIX + C.WAYS;        # first way of reading cooperative matrices (small tile)
+val MATRIX_SPLIT:       u32 = MATRIX_SMALL + C.WAYS;  # first way of reading cooperative matrices (small tile, split-K)
+val SETTLED:            u32 = MATRIX_SPLIT + C.WAYS;  # split-K reduction of partial sums in scratch
+val JOIN:               u32 = SETTLED + 1;            # what the parts of a window left
+val SWEEP:              u32 = JOIN + 1;               # first kernel of a sweep, the others in the order of a plan
+val QUANT_LARGE:        u32 = SWEEP + S.KERNELS;
+val QUANT_MEDIUM:       u32 = QUANT_LARGE + 1;
+val QUANT_SMALL:        u32 = QUANT_MEDIUM + 1;
+val QUANT_MEDIUM_SPLIT: u32 = QUANT_SMALL + 1;
+val QUANT_SMALL_SPLIT:  u32 = QUANT_MEDIUM_SPLIT + 1;
 
 # one allocation of driver memory, shared out to buffers of its memory type as regions
 # ---
@@ -734,11 +761,17 @@ fun variant(entry: u32, types: u32, biased: u1) u32 {
 fun pipeline(d: *Device, number: u32) vk.Pipeline {
     if (d.pipelines[number] != nil) { ret d.pipelines[number]; }
 
-    val e:    *Entry = ?ENTRIES[number / VARIANTS];
-    val part: u32    = number % VARIANTS;
-    var name: *u8    = e.name;
-    if (e.typed)            { name = STORED[part % STORAGES]; }
-    if (e.typed && e.joins) { name = JOINED[part % STORAGES]; }
+    val entry_idx: u32    = number / VARIANTS;
+    val e:         *Entry = ?ENTRIES[entry_idx];
+    val part:      u32    = number % VARIANTS;
+    var name:      *u8    = e.name;
+    if (e.typed)                                                { name = STORED[part % STORAGES]; }
+    if (e.typed && e.joins)                                     { name = JOINED[part % STORAGES]; }
+    if (e.shader == MATRIX_MODULE && entry_idx >= MATRIX_SMALL) { name = SMALL_STORED[part % STORAGES]; }
+    if (e.shader == QUANT_MODULE) {
+        if (entry_idx == QUANT_MEDIUM || entry_idx == QUANT_MEDIUM_SPLIT) { name = QUANT_MID_STORED[part % STORAGES]; }
+        or (entry_idx == QUANT_SMALL || entry_idx == QUANT_SMALL_SPLIT)   { name = QUANT_TINY_STORED[part % STORAGES]; }
+    }
     var shader: u32 = e.shader;
     if (e.shader == MATRIX_MODULE && part % STORAGES == L.BFLOAT) { shader = MATRIX_MODULE + C.BFLOAT; }
     var info: vk.ComputePipelineCreateInfo = vk.ComputePipelineCreateInfo{
@@ -2399,48 +2432,120 @@ fun tiled(d: *Device, c: *B.Command) u1 {
         c.dims[0] * c.dims[1] <= d.limits.maxComputeWorkGroupCount[2]::usize;
 }
 
-# run a product on cooperative matrices, which leave its sums in scratch, and settle its outputs from them
+# run a product on cooperative matrices, settling directly to y when splits == 1 or via split-K scratch reduction
 fun matrices(d: *Device, c: *B.Command, s: *L.Shape, size: *C.Size, way: u32, a: *Allocation, b: *Allocation, y: *Allocation) u1 {
     val batches: usize = c.dims[0] * c.dims[1];
-    val cols:    usize = C.padded(c.dims[3], size.wide);
-    val rows:    usize = C.padded(c.dims[2], size.high);
-    if (batches * rows * cols > C.SUMS) {
-        val block: usize = (L.BLOCK * size.high)::usize;
-        val most:  usize = C.SUMS / (batches * cols) / block * block;
-        var first: usize = 0;
-        for (first < c.dims[2]) {
-            var part: B.Command = @c;
-            part.dims[2] = c.dims[2] - first;
-            if (part.dims[2] > most) { part.dims[2] = most; }
-            part.a.offset = c.a.offset + first * c.a.strides[2];
-            part.y.offset = c.y.offset + first * c.y.strides[2];
-            if (!dispatch_inner(d, ?part)) { ret 0; }
-            first = first + most;
+    val large_m: usize = (8 * size.high)::usize;
+    val large_n: usize = (8 * size.wide)::usize;
+    val small_m: usize = (4 * size.high)::usize;
+    val small_n: usize = (4 * size.wide)::usize;
+    val small_k: usize = (4 * size.deep)::usize;
+
+    val can_large: u1    = 8 * d.matrices.lanes <= d.limits.maxComputeWorkGroupInvocations;
+    val large_gx:  usize = ceil(c.dims[3], large_n);
+    val large_gy:  usize = ceil(c.dims[2], large_m);
+    val use_large: u1    = can_large && c.dims[2] > small_m && c.dims[3] > small_n && batches * large_gx * large_gy >= 48;
+
+    val gx:    usize = ceil(c.dims[3], small_n);
+    val gy:    usize = ceil(c.dims[2], small_m);
+    val tiles: usize = batches * gx * gy;
+
+    var splits:    usize = 1;
+    val min_chunk: usize = 4 * small_k;
+    if (!use_large && c.bias.buffer == nil && tiles < 128 && c.inner >= 2 * min_chunk) {
+        for (splits < 8 && tiles * splits < 128 && c.inner >= (splits * 2) * min_chunk &&
+            batches * (splits * 2) * c.dims[2] * c.dims[3] <= C.SUMS &&
+            batches * (splits * 2) <= d.limits.maxComputeWorkGroupCount[2]::usize) {
+            splits = splits * 2;
         }
-        ret 1;
     }
-    if (!reserve(d, batches * rows * cols * WORD)) { ret 0; }
 
-    var sums: L.Shape = @s;
-    sums.types = retype(s.types, L.Y, L.SINGLE);
-    sums.chunk = s.inner / size.deep * size.deep;
-    sums.y     = 0;
-    sums.y2    = cols::u32;
-    sums.y1    = (rows * cols)::u32;
-    if (!record(d, MATRIX + way, ?sums, a, b, nil, ?d.scratch, cols::u32 / (L.BLOCK * size.wide), rows::u32 / (L.BLOCK * size.high), batches::u32, 0)) { ret 0; }
+    if (splits > 1) {
+        val chunk: usize = ceil(ceil(c.inner, splits), small_k) * small_k;
+        splits = ceil(c.inner, chunk);
+        if (splits > 1) {
+            if (!reserve(d, batches * splits * c.dims[2] * c.dims[3] * WORD)) { ret 0; }
 
-    # an invocation settles both outputs of a word where no other has one of them
-    var outputs: L.Shape = @s;
-    var each:    usize   = 1;
-    outputs.mode  = L.ELEMENT;
-    outputs.chunk = sums.chunk;
-    outputs.ystep = size.high;
-    outputs.bias  = size.wide;
-    if (s.y3 == 1 && ((s.y | s.y0 | s.y1 | s.y2 | s.d3) & 1) == 0) {
-        outputs.mode = L.PAIR;
-        each         = 2;
+            var part: L.Shape = @s;
+            part.types  = retype(s.types, L.Y, L.SINGLE);
+            part.chunk  = chunk::u32;
+            part.chunks = splits::u32;
+            if (!record(d, MATRIX_SPLIT + way, ?part, a, b, nil, ?d.scratch, gx::u32, gy::u32, (batches * splits)::u32, 0)) { ret 0; }
+
+            var outputs: L.Shape = @s;
+            var each:    usize   = 1;
+            outputs.mode   = L.ELEMENT;
+            outputs.chunks = splits::u32;
+            if (s.y3 == 1 && ((s.y | s.y0 | s.y1 | s.y2 | s.d3) & 1) == 0) {
+                outputs.mode = L.PAIR;
+                each         = 2;
+            }
+            ret spread(d, SETTLED, ?outputs, a, b, y, ceil(B.count(c) / each, L.GROUP::usize));
+        }
     }
-    ret spread(d, SETTLED, ?outputs, a, b, y, ceil(B.count(c) / each, L.GROUP::usize));
+
+    var direct: L.Shape = @s;
+    direct.mode  = L.ELEMENT;
+    direct.ystep = c.bias.strides[2]::u32;
+    if (s.y3 == 1 && ((s.y | s.y0 | s.y1 | s.y2 | s.d3) & 1) == 0) { direct.mode = L.PAIR; }
+    if (use_large) {
+        ret record(d, MATRIX + way, ?direct, a, b, bias_of(c), y, large_gx::u32, large_gy::u32, batches::u32, 0);
+    }
+    ret record(d, MATRIX_SMALL + way, ?direct, a, b, bias_of(c), y, gx::u32, gy::u32, batches::u32, 0);
+}
+
+# run a multi-row packed quantized product through quant.mach, using split-K via settle.mach when few tiles fill the device
+fun dispatch_quant(d: *Device, c: *B.Command, s: *L.Shape, a: *Allocation, b: *Allocation, y: *Allocation) u1 {
+    val batches: usize = c.dims[0] * c.dims[1];
+    var entry:   u32   = QUANT_LARGE;
+    if (c.dims[2] <= 16)                                             { entry = QUANT_SMALL; }
+    or (c.dims[2] <= 64 || blocks(c, ?L.QUANT_LARGE) * batches < 48) { entry = QUANT_MEDIUM; }
+
+    val k:     *L.Blocking = ENTRIES[entry].blocking;
+    val gx:    usize       = ceil(c.dims[3], k.n::usize);
+    val gy:    usize       = ceil(c.dims[2], k.m::usize);
+    val tiles: usize       = batches * gx * gy;
+
+    var splits: usize = 1;
+    if (entry != QUANT_LARGE && c.bias.buffer == nil && tiles < 64 && c.inner >= 256) {
+        val min_chunk: usize = 128;
+        for (splits < 8 && tiles * splits < 64 && c.inner >= (splits * 2) * min_chunk &&
+            batches * (splits * 2) * c.dims[2] * c.dims[3] <= C.SUMS &&
+            batches * (splits * 2) <= d.limits.maxComputeWorkGroupCount[2]::usize) {
+            splits = splits * 2;
+        }
+    }
+
+    var qs: L.Shape = @s;
+    qs.types = alone(s.types);
+    qs.ystep = c.bias.strides[2]::u32;
+
+    if (splits > 1) {
+        val group_k: usize = P.GROUP::usize;
+        val chunk:   usize = ceil(ceil(c.inner, splits), group_k) * group_k;
+        splits = ceil(c.inner, chunk);
+        if (splits > 1 && reserve(d, batches * splits * c.dims[2] * c.dims[3] * WORD)) {
+            var split_entry: u32 = QUANT_MEDIUM_SPLIT;
+            if (entry == QUANT_SMALL) { split_entry = QUANT_SMALL_SPLIT; }
+
+            var part: L.Shape = qs;
+            part.types  = retype(qs.types, L.Y, L.SINGLE);
+            part.chunk  = chunk::u32;
+            part.chunks = splits::u32;
+            if (!record(d, split_entry, ?part, a, b, nil, ?d.scratch, gx::u32, gy::u32, (batches * splits)::u32, 0)) { ret 0; }
+
+            var outputs: L.Shape = @s;
+            var each:    usize   = 1;
+            outputs.mode   = L.ELEMENT;
+            outputs.chunks = splits::u32;
+            if (s.y3 == 1 && ((s.y | s.y0 | s.y1 | s.y2 | s.d3) & 1) == 0) {
+                outputs.mode = L.PAIR;
+                each         = 2;
+            }
+            ret spread(d, SETTLED, ?outputs, a, b, y, ceil(B.count(c) / each, L.GROUP::usize));
+        }
+    }
+    ret record(d, entry, ?qs, a, b, bias_of(c), y, gx::u32, gy::u32, batches::u32, 0);
 }
 
 # record a fused Adam/AdamW update or overflow check using the dedicated five-buffer layout
@@ -2726,7 +2831,8 @@ fun dispatch_inner(d: *Device, command: *B.Command) u1 {
         }
         if (packed && !tiles) { ret share(d, PACKED, c, ?s, a, b, y); }
         if (tiles) {
-            if (is_product && c.bias.buffer == nil) {
+            if (packed) { ret dispatch_quant(d, c, ?s, a, b, y); }
+            if (is_product) {
                 val size: *C.Size = C.shared(?d.matrices, c);
                 val way:  u32     = C.way(c, size);
                 if (way != C.NONE) { ret matrices(d, c, ?s, size, way, a, b, y); }
@@ -2734,7 +2840,7 @@ fun dispatch_inner(d: *Device, command: *B.Command) u1 {
 
             val batches: usize = c.dims[0] * c.dims[1];
             var entry:   u32   = LARGE;
-            if (blocks(c, ?L.LARGE) * batches < LARGE_BLOCKS) { entry = SMALL; }
+            if (c.dims[2] <= 64 || c.dims[3] <= 64 || blocks(c, ?L.LARGE) * batches < LARGE_BLOCKS) { entry = SMALL; }
             val k: *L.Blocking = ENTRIES[entry].blocking;
 
             # a bias has one term for each row

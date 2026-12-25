@@ -167,6 +167,6 @@ the way cooperative matrices read a tiled product, or NONE where another kernel 
 
 | Parameter | |
 | :--- | :--- |
-| `c` | product without a bias, its operands shared across the outputs of a tile |
+| `c` | tiled product whose operands are shared across the outputs of a tile |
 | `size` | matrices of the device in the format of its operands, or nil |
 

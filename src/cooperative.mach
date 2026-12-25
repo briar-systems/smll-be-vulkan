@@ -16,8 +16,16 @@ val API_VERSION: u32 = (1u32 << 22) | (3u32 << 12);
 
 #[embed("{artifact.matrix_half_16x16x16.out}")]
 val HALF_16X16X16:   [_]u8;
+#[embed("{artifact.matrix_half_16x8x16.out}")]
+val HALF_16X8X16:    [_]u8;
+#[embed("{artifact.matrix_half_8x8x16.out}")]
+val HALF_8X8X16:     [_]u8;
 #[embed("{artifact.matrix_bfloat_16x16x16.out}")]
 val BFLOAT_16X16X16: [_]u8;
+#[embed("{artifact.matrix_bfloat_16x8x16.out}")]
+val BFLOAT_16X8X16:  [_]u8;
+#[embed("{artifact.matrix_bfloat_8x8x16.out}")]
+val BFLOAT_8X8X16:   [_]u8;
 
 # formats of the matrices a product multiplies, whose sums are in single in each
 pub val FORMATS:    u32          = 2;
@@ -44,7 +52,11 @@ pub rec Size {
 
 val SIZES: [_]Size = [_]Size{
     Size{format: HALF, high: 16, deep: 16, wide: 16, code: ?HALF_16X16X16, bytes: $length_of(HALF_16X16X16)},
-    Size{format: BFLOAT, high: 16, deep: 16, wide: 16, code: ?BFLOAT_16X16X16, bytes: $length_of(BFLOAT_16X16X16)}
+    Size{format: HALF, high: 16, deep: 16, wide: 8, code: ?HALF_16X8X16, bytes: $length_of(HALF_16X8X16)},
+    Size{format: HALF, high: 8, deep: 16, wide: 8, code: ?HALF_8X8X16, bytes: $length_of(HALF_8X8X16)},
+    Size{format: BFLOAT, high: 16, deep: 16, wide: 16, code: ?BFLOAT_16X16X16, bytes: $length_of(BFLOAT_16X16X16)},
+    Size{format: BFLOAT, high: 16, deep: 16, wide: 8, code: ?BFLOAT_16X8X16, bytes: $length_of(BFLOAT_16X8X16)},
+    Size{format: BFLOAT, high: 8, deep: 16, wide: 8, code: ?BFLOAT_8X8X16, bytes: $length_of(BFLOAT_8X8X16)}
 };
 
 # what a device offers
@@ -132,18 +144,27 @@ fun matches(p: *vk.CooperativeMatrixPropertiesKHR, size: *Size) u1 {
         p.CType == vk.COMPONENT_TYPE_FLOAT32_KHR && p.ResultType == vk.COMPONENT_TYPE_FLOAT32_KHR && p.saturatingAccumulation == 0;
 }
 
-# the size of the first combination that has a module in a format, or nil
+# the size with the highest multiply-accumulate volume per cooperative instruction that has a module in a format,
+# breaking ties by the driver's advertised order, or nil
 fun choose(listed: *vk.CooperativeMatrixPropertiesKHR, count: usize, format: u32) *Size {
-    var i: usize = 0;
+    var best:        *Size = nil;
+    var best_volume: u64   = 0;
+    var i:           usize = 0;
     for (i < count) {
         var j: usize = 0;
         for (j < $length_of(SIZES)) {
-            if (SIZES[j].format == format && matches(?listed[i], ?SIZES[j])) { ret ?SIZES[j]; }
+            if (SIZES[j].format == format && matches(?listed[i], ?SIZES[j])) {
+                val vol: u64 = SIZES[j].high::u64 * SIZES[j].wide::u64 * SIZES[j].deep::u64;
+                if (vol > best_volume) {
+                    best        = ?SIZES[j];
+                    best_volume = vol;
+                }
+            }
             j = j + 1;
         }
         i = i + 1;
     }
-    ret nil;
+    ret best;
 }
 
 fun extended(listed: *vk.ExtensionProperties, count: u32, name: *u8) u1 {
@@ -185,7 +206,8 @@ pub fun offer(api: *vk.InstanceDispatch, physical: vk.PhysicalDevice, version: u
     };
     var properties: vk.PhysicalDeviceProperties2 = vk.PhysicalDeviceProperties2{sType: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, pNext: ?subgroup};
     api.vkGetPhysicalDeviceProperties2(physical, ?properties);
-    if ((matrix.cooperativeMatrixSupportedStages & control.requiredSubgroupSizeStages & vk.SHADER_STAGE_COMPUTE_BIT) == 0) { ret none; }
+    if ((matrix.cooperativeMatrixSupportedStages & control.requiredSubgroupSizeStages & vk.SHADER_STAGE_COMPUTE_BIT) == 0)     { ret none; }
+    if (subgroup.subgroupSize == 0 || 4 * subgroup.subgroupSize > properties.properties.limits.maxComputeWorkGroupInvocations) { ret none; }
 
     count = 0;
     if (api.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(physical, ?count, nil) != vk.SUCCESS || count == 0) { ret none; }
@@ -232,19 +254,11 @@ pub fun padded(n: usize, side: u32) usize {
 # ---
 # near:  distance of neighbouring elements along the contraction
 # far:   distance of neighbouring outputs
-# n:     outputs
-# side:  outputs a matrix covers
 # along: set to whether elements lie side by side along the contraction
-# ret:   whether matrices can be read from the operand
-fun readable(v: *B.View, near: usize, far: usize, n: usize, side: u32, along: *u1) u1 {
+# ret:   whether the operand is contiguous along one of its two axes
+fun readable(near: usize, far: usize, along: *u1) u1 {
     @along = near == 1;
-    var stride: usize = far;
-    if (!@along) {
-        # the matrix over the last outputs may start anywhere among them
-        if (far != 1 || (n % side::usize) % LOT != 0) { ret 0; }
-        stride = near;
-    }
-    ret stride != 0 && (v.offset | v.strides[0] | v.strides[1] | stride) % LOT == 0;
+    ret near == 1 || far == 1;
 }
 
 # matrices of a device in the format both operands of a product share, or nil
@@ -256,24 +270,22 @@ pub fun shared(o: *Offer, c: *B.Command) *Size {
 
 # the way cooperative matrices read a tiled product, or NONE where another kernel takes it
 # ---
-# c:    product without a bias, its operands shared across the outputs of a tile
+# c:    tiled product whose operands are shared across the outputs of a tile
 # size: matrices of the device in the format of its operands, or nil
 pub fun way(c: *B.Command, size: *Size) u32 {
     if (size == nil || !B.real(c.y.buffer.dtype)) { ret NONE; }
 
     # other kernels read words an output shares with an operand atomically
-    if (c.a.buffer == c.y.buffer || c.b.buffer == c.y.buffer)                                       { ret NONE; }
-    if (c.dims[2] < size.high::usize || c.dims[3] < size.wide::usize || c.inner < size.deep::usize) { ret NONE; }
+    if (c.a.buffer == c.y.buffer || c.b.buffer == c.y.buffer) { ret NONE; }
+    if (c.dims[2] < 2 || c.dims[3] < 2 || c.inner == 0)       { ret NONE; }
 
-    val batches: usize = c.dims[0] * c.dims[1];
     val outputs: usize = c.dims[2] * c.dims[3];
-    if (outputs < SPREAD || outputs * c.inner < WORTH)                                { ret NONE; }
-    if (batches * padded(c.dims[3], size.wide) > SUMS / (L.BLOCK * size.high)::usize) { ret NONE; }
+    if (outputs < SPREAD || outputs * c.inner < WORTH) { ret NONE; }
 
     var a_along: u1;
     var b_along: u1;
-    if (!readable(?c.a, c.a.step, c.a.strides[2], c.dims[2], size.high, ?a_along)) { ret NONE; }
-    if (!readable(?c.b, c.b.step, c.b.strides[3], c.dims[3], size.wide, ?b_along)) { ret NONE; }
+    if (!readable(c.a.step, c.a.strides[2], ?a_along)) { ret NONE; }
+    if (!readable(c.b.step, c.b.strides[3], ?b_along)) { ret NONE; }
     ret a_along::u32 * 2 + b_along::u32;
 }
 
@@ -282,29 +294,35 @@ fun listing(kind: i32, high: u32, deep: u32, wide: u32, sums: i32) vk.Cooperativ
         scope: vk.SCOPE_SUBGROUP_KHR};
 }
 
-test choose__takes_the_first_size_with_a_module {
+test choose__takes_the_fastest_size_with_a_module {
     val half:   i32 = vk.COMPONENT_TYPE_FLOAT16_KHR;
     val single: i32 = vk.COMPONENT_TYPE_FLOAT32_KHR;
     var format: u32 = 0;
     for (format < FORMATS) {
         val kind:   i32                                  = COMPONENTS[format];
         val other:  i32                                  = COMPONENTS[FORMATS - 1 - format];
-        var listed: [5]vk.CooperativeMatrixPropertiesKHR = [5]vk.CooperativeMatrixPropertiesKHR{
+        var listed: [7]vk.CooperativeMatrixPropertiesKHR = [7]vk.CooperativeMatrixPropertiesKHR{
             listing(kind, 16, 16, 16, half), listing(kind, 16, 8, 8, single), listing(kind, 8, 16, 64, single), listing(other, 16, 16, 16, single),
-            listing(kind, 16, 16, 16, single)
+            listing(kind, 8, 16, 8, single), listing(kind, 16, 16, 8, single), listing(kind, 16, 16, 16, single)
         };
         if (choose(?listed[0], 4, format) != nil) { ret 1; }
-        val size: *Size = choose(?listed[0], 5, format);
-        if (size == nil || size.format != format || size.high != 16) { ret 2; }
 
-        listed[4].saturatingAccumulation = 1;
-        if (choose(?listed[0], 5, format) != nil) { ret 3; }
-        listed[4]       = listing(kind, 16, 16, 16, single);
+        val small: *Size = choose(?listed[0], 5, format);
+        if (small == nil || small.format != format || small.high != 8 || small.wide != 8) { ret 2; }
+
+        val mid: *Size = choose(?listed[0], 6, format);
+        if (mid == nil || mid.format != format || mid.high != 16 || mid.wide != 8) { ret 3; }
+
+        val full: *Size = choose(?listed[0], 7, format);
+        if (full == nil || full.format != format || full.high != 16 || full.wide != 16) { ret 4; }
+
+        listed[6].saturatingAccumulation = 1;
+        val after_sat: *Size = choose(?listed[0], 7, format);
+        if (after_sat == nil || after_sat.wide != 8) { ret 5; }
+
         listed[4].scope = vk.SCOPE_WORKGROUP_KHR;
-        if (choose(?listed[0], 5, format) != nil) { ret 4; }
-        listed[4]       = listing(kind, 16, 16, 16, single);
-        listed[4].BType = other;
-        if (choose(?listed[0], 5, format) != nil) { ret 5; }
+        listed[5].BType = other;
+        if (choose(?listed[0], 7, format) != nil) { ret 6; }
         format = format + 1;
     }
     ret 0;
@@ -322,7 +340,7 @@ test request__asks_only_for_the_formats_offered {
     if (!complete(?f, HALF) || complete(?f, BFLOAT))                                                                               { ret 3; }
 
     o.sizes[HALF]   = nil;
-    o.sizes[BFLOAT] = ?SIZES[1];
+    o.sizes[BFLOAT] = ?SIZES[3];
     request(?o, ?f);
     if (extensions(?o, ?names[0]) != 2 || f.matrix.pNext == nil || f.newer.shaderFloat16 != 0) { ret 4; }
     if (complete(?f, HALF) || !complete(?f, BFLOAT))                                           { ret 5; }
@@ -333,13 +351,13 @@ test shared__is_the_format_of_both_operands {
     var a: B.Buffer  = B.Buffer{dtype: B.DType.half{}};
     var b: B.Buffer  = B.Buffer{dtype: B.DType.bfloat{}};
     var c: B.Command = dense(?a, ?b, ?a, 100, 2048, 100);
-    var o: Offer     = Offer{sizes: [FORMATS]*Size{?SIZES[0], ?SIZES[1]}};
+    var o: Offer     = Offer{sizes: [FORMATS]*Size{?SIZES[0], ?SIZES[3]}};
     if (shared(?o, ?c) != nil) { ret 1; }
     b.dtype = B.DType.half{};
     if (shared(?o, ?c) != ?SIZES[0]) { ret 2; }
     a.dtype = B.DType.bfloat{};
     b.dtype = B.DType.bfloat{};
-    if (shared(?o, ?c) != ?SIZES[1]) { ret 3; }
+    if (shared(?o, ?c) != ?SIZES[3]) { ret 3; }
     a.dtype = B.DType.single{};
     b.dtype = B.DType.single{};
     if (shared(?o, ?c) != nil) { ret 4; }
@@ -362,18 +380,15 @@ test way__says_how_operands_lie {
     if (way(?c, ?SIZES[0]) != 3) { ret 1; }
 
     c.b.strides[3] = 1;
-    c.b.step       = 104;
-    if (way(?c, ?SIZES[0]) != NONE) { ret 2; }
-    c.dims[3] = 104;
-    if (way(?c, ?SIZES[0]) != 2) { ret 3; }
+    c.b.step       = 100;
+    if (way(?c, ?SIZES[0]) != 2) { ret 2; }
 
-    c.dims[2]      = 104;
     c.a.strides[2] = 1;
-    c.a.step       = 104;
-    if (way(?c, ?SIZES[0]) != 0) { ret 4; }
+    c.a.step       = 100;
+    if (way(?c, ?SIZES[0]) != 0) { ret 3; }
     c.b.strides[3] = 2048;
     c.b.step       = 1;
-    if (way(?c, ?SIZES[0]) != 1) { ret 5; }
+    if (way(?c, ?SIZES[0]) != 1) { ret 4; }
     ret 0;
 }
 
@@ -393,23 +408,22 @@ test way__leaves_other_products_alone {
     if (way(?c, size) != NONE) { ret 3; }
     c.b.buffer = ?b;
 
-    # places a device may not read a matrix from
-    c.a.offset = 4;
-    if (way(?c, size) != NONE) { ret 4; }
-    c.a.offset     = 8;
-    c.b.strides[3] = 2052;
-    if (way(?c, size) != NONE) { ret 5; }
-    c.b.strides[3] = 2048;
-    if (way(?c, size) != 3) { ret 6; }
-
-    # an axis shorter than a matrix, few multiplications, and rows too long for scratch
+    # odd offsets, odd strides and small M are staged through shared memory and accepted
+    c.a.offset     = 3;
+    c.b.strides[3] = 2051;
+    if (way(?c, size) != 3) { ret 4; }
     c = dense(?a, ?b, ?y, 15, 2048, 100);
-    if (way(?c, size) != NONE) { ret 7; }
+    if (way(?c, size) != 3) { ret 5; }
+
+    # non-contiguous along both axes of an operand
+    c.a.step       = 2;
+    c.a.strides[2] = 4096;
+    if (way(?c, size) != NONE) { ret 6; }
+
+    # few multiplications or few outputs
     c = dense(?a, ?b, ?y, 32, 32, 32);
-    if (way(?c, size) != NONE) { ret 8; }
+    if (way(?c, size) != NONE) { ret 7; }
     c = dense(?a, ?b, ?y, 16, 2048, 16);
-    if (way(?c, size) != NONE) { ret 10; }
-    c = dense(?a, ?b, ?y, 100, 64, SUMS);
-    if (way(?c, size) != NONE) { ret 9; }
+    if (way(?c, size) != NONE) { ret 8; }
     ret 0;
 }

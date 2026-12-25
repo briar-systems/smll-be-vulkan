@@ -13,8 +13,13 @@ Version 0.10.0.
 | `softmax` | `module` | [`smll_be_vk.softmax`](softmax.md) |
 | `settle` | `module` | [`smll_be_vk.settle`](settle.md) |
 | `adam` | `module` | [`smll_be_vk.adam`](adam.md) |
+| `quant` | `module` | [`smll_be_vk.quant`](quant.md) |
 | `matrix_half_16x16x16` | `module` | [`smll_be_vk.matrix.half_16x16x16`](matrix/half_16x16x16.md) |
+| `matrix_half_16x8x16` | `module` | [`smll_be_vk.matrix.half_16x8x16`](matrix/half_16x8x16.md) |
+| `matrix_half_8x8x16` | `module` | [`smll_be_vk.matrix.half_8x8x16`](matrix/half_8x8x16.md) |
 | `matrix_bfloat_16x16x16` | `module` | [`smll_be_vk.matrix.bfloat_16x16x16`](matrix/bfloat_16x16x16.md) |
+| `matrix_bfloat_16x8x16` | `module` | [`smll_be_vk.matrix.bfloat_16x8x16`](matrix/bfloat_16x8x16.md) |
+| `matrix_bfloat_8x8x16` | `module` | [`smll_be_vk.matrix.bfloat_8x8x16`](matrix/bfloat_8x8x16.md) |
 | `smll_be_vk` | `static` | [`smll_be_vk.device`](device.md) |
 
 | Directory | |
@@ -32,8 +37,9 @@ Version 0.10.0.
 | [`layout`](layout.md) | shared host and SPIR-V command encoding |
 | [`operand`](operand.md) | operands of a device command as every kernel sees them: their bindings, storage formats and positions |
 | [`pool`](pool.md) | maxima of windows and their gradient, one invocation for a few places |
+| [`quant`](quant.md) | tiled products with packed four-bit (symmetric or scale+min) and eight-bit weights |
 | [`region`](region.md) | free space of one memory block, kept as address-ordered runs that merge as regions return |
-| [`settle`](settle.md) | outputs of a product from the sums its cooperative matrices left in scratch, in single and padded to whole blocks |
+| [`settle`](settle.md) | reduce split-K partial sums left in scratch in single and store the outputs |
 | [`softmax`](softmax.md) | rows of probabilities and their gradient |
 | [`sweep`](sweep.md) | lower convolution and pooling commands to sweeps of filters over a source |
 | [`thin`](thin.md) | convolutions with few filters for each source plane, one invocation for a map or four and a few places |
