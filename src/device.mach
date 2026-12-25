@@ -37,7 +37,8 @@ val SPECIALIZED:     u32   = 7;             # fields of a blocking
 val FRAMES:          u32   = 3;
 val BLOCK:           usize = 67108864;     # bytes of driver memory buffers share, a larger buffer taking a block of its own size
 val IDLE:            usize = 268435456;    # bytes of empty blocks kept for reuse at most
-val SUBMIT:          u32   = 128;          # dispatches a frame records before it is submitted, so the device starts early
+val SUBMIT:          u32   = 128;          # most dispatches a frame records before it is submitted
+val EARLY:           u32   = 16;           # the same for the first frame after a wait, so the device starts early
 val SETS:            u32   = 2 * SUBMIT;   # descriptor sets of a frame, as many as its dispatches can need
 val BUDGET:          usize = 17179869184;  # multiplications of convolutions a frame records, so a submission stays short
 val STAGING:         usize = 4194304;
@@ -418,6 +419,7 @@ rec Device {
     adam_pipeline:   vk.Pipeline;
     frames:          [FRAMES]Frame;
     current:         u32;
+    share:           u32;
     staging:         Allocation;
     scratch:         Allocation;
     capacity:        usize;
@@ -746,6 +748,7 @@ fun setup(d: *Device, cache_data: *u8, cache_bytes: usize) u1 {
         if (!frame(d, ?d.frames[i])) { ret 0; }
         i = i + 1;
     }
+    d.share = EARLY;
     if (!create(d, ?d.staging, STAGING * FRAMES::usize, vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT, 1)) { ret 0; }
     create_cache(d, cache_data, cache_bytes);
     ret planned(d);
@@ -1492,11 +1495,16 @@ fun begin(d: *Device) u1 {
     ret 1;
 }
 
+# whether a frame takes some more dispatches. an empty one always does
+fun takes(d: *Device, f: *Frame, dispatches: u32) u1 {
+    ret (f.dispatches == 0 || f.dispatches + dispatches <= d.share) && !needs_query_flush(d, f);
+}
+
 # begin a frame, or keep the current one while it has room for a dispatch of so many multiplications
 fun ready(d: *Device, work: usize) u1 {
     if (!begin(d)) { ret 0; }
     val f: *Frame = ?d.frames[d.current];
-    if (f.dispatches < SUBMIT && !needs_query_flush(d, f) && (f.work == 0 || f.work + work <= BUDGET)) { ret 1; }
+    if (takes(d, f, 1) && (f.work == 0 || f.work + work <= BUDGET)) { ret 1; }
     ret flush(d) && begin(d);
 }
 
@@ -1524,6 +1532,9 @@ fun flush(d: *Device) u1 {
     if (d.commands.vkQueueSubmit(d.queue, 1, ?info, f.fence) != vk.SUCCESS) { ret 0; }
     f.pending = 1;
     d.current = (d.current + 1) % FRAMES;
+
+    # the device has work now, so the next frame may take longer to fill
+    if (d.share < SUBMIT) { d.share = 2 * d.share; }
     ret 1;
 }
 
@@ -1537,6 +1548,7 @@ fun settle(d: *Device) u1 {
         if (f.pending && !wait(d, f)) { ret 0; }
         k = k + 1;
     }
+    d.share = EARLY;
     ret 1;
 }
 
@@ -2725,7 +2737,7 @@ fun dispatch_custom(d: *Device, custom: *B.Custom) u1 {
     var slots: u32 = 1;
     if (custom.count > 0) { slots = (custom.count::u32 + ADAM_BINDINGS - 1) / ADAM_BINDINGS; }
     if (!begin(d))        { ret 0; }
-    if (d.frames[d.current].dispatches + slots > SUBMIT || needs_query_flush(d, ?d.frames[d.current])) {
+    if (!takes(d, ?d.frames[d.current], slots)) {
         if (!flush(d) || !begin(d)) { ret 0; }
     }
 
@@ -4049,6 +4061,7 @@ fun reset_custom_frames(d: *Device, recording: u1) {
         i = i + 1;
     }
     d.current             = 0;
+    d.share               = SUBMIT;
     d.frames[0].recording = recording;
 }
 
@@ -4057,6 +4070,33 @@ rec CompileCase {
     prog:     Program;
     lim_ssbo: u32;
     lim_push: u32;
+}
+
+test frames_grow_from_a_small_first_one {
+    var d: Device;
+    wire_custom_mock(?d);
+    reset_custom_frames(?d, 0);
+    cm = CustomMock{};
+
+    # twice, as a wait leaves the device without work again
+    var round: usize = 0;
+    for (round < 2) {
+        if (!settle(?d) || d.share != EARLY) { ret 1; }
+        cm.flush_calls = 0;
+        var i: u32 = 0;
+        for (i < 2 * SUBMIT) {
+            if (!ready(?d, 0)) { ret 2; }
+            var wanted: u32 = 0;
+            if (i >= EARLY)               { wanted = 1; }
+            if (i >= 3 * EARLY)           { wanted = 2; }
+            if (i >= 7 * EARLY)           { wanted = 3; }
+            if (i >= 7 * EARLY + SUBMIT)  { wanted = 4; }
+            if (cm.flush_calls != wanted) { ret 3; }
+            d.frames[d.current].dispatches = d.frames[d.current].dispatches + 1;
+            i                              = i + 1;
+        }
+        round = round + 1;
+    }
 }
 
 test custom_supports {
