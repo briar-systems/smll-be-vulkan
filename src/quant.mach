@@ -1,0 +1,780 @@
+# tiled products with packed four-bit (symmetric or scale+min) and eight-bit weights
+#
+# each K step processes one full quantization block of P.GROUP (32) weights in sub-slabs of SLAB_K (8) using small
+# shared memory panels (8 KB total). each workgroup computes BM x BN outputs with TM x TN register blocking per thread;
+# activations are loaded with vectorized u32x4 loads when aligned and weights are decoded straight from packed words into
+# shared memory, shared across the BM activation rows. when split == 0 outputs settle directly to y; when split != 0
+# unpadded f32 partial sums go to scratch for settle.mach to reduce across K splits
+
+use P: smll.backend.packing;
+use smll_be_vk.bias.biased;
+use smll_be_vk.bias.term;
+use L: smll_be_vk.layout;
+use smll_be_vk.operand.HALF_BITS;
+use smll_be_vk.operand.HALF_MASK;
+use smll_be_vk.operand.barrier;
+use smll_be_vk.operand.element;
+use smll_be_vk.operand.four;
+use smll_be_vk.operand.group;
+use smll_be_vk.operand.lane;
+use smll_be_vk.operand.raise;
+use smll_be_vk.operand.right;
+use smll_be_vk.operand.s;
+use smll_be_vk.operand.store_real;
+
+rec Quads {
+    values: []u32x4;
+}
+
+rec Sums {
+    values: []f32;
+}
+
+#[gpu.storage(0, 0, "readonly")]
+var left_q: Quads;
+#[gpu.storage(0, 2)]
+var sums:   Sums;
+
+# blocking specialized per pipeline (fields 0..4 match L.Blocking; field 5 selects split-K scratch output)
+#[gpu.spec(0)]
+var block_m:  u32 = 128;
+#[gpu.spec(1)]
+var block_n:  u32 = 128;
+#[gpu.spec(2)]
+var block_k:  u32 = 32;
+#[gpu.spec(3)]
+var thread_m: u32 = 8;
+#[gpu.spec(4)]
+var thread_n: u32 = 8;
+#[gpu.spec(5)]
+var split:    u32 = 0;
+
+val MAX_M:   u32 = 128;
+val MAX_N:   u32 = 128;
+val SLAB_K:  u32 = 8;
+val PADDING: u32 = 4;
+val PANEL_A: u32 = MAX_M + PADDING;
+val PANEL_B: u32 = MAX_N + PADDING;
+
+# 8 KB total shared memory per workgroup
+#[gpu.shared]
+var panel_a: [SLAB_K * PANEL_A]f32;
+#[gpu.shared]
+var panel_b: [SLAB_K * PANEL_B]f32;
+
+# stage a BM x SLAB_K slab of contiguous activations (s.astep == 1) into panel_a[kk * PANEL_A + r]
+#[relax("float-contract")]
+fun stage_a($code: u32, a_base: u32, r0: u32, k: u32, k_end: u32) {
+    $if (code == L.SINGLE) {
+        val quads_per_row: u32 = SLAB_K / 4;
+        val total_quads:   u32 = block_m * quads_per_row;
+        val aligned:       u1  = ((a_base | s.a2) & 3) == 0 && k + SLAB_K <= k_end;
+
+        var idx: u32 = lane;
+        for (idx < total_quads) {
+            val r:   u32 = idx / quads_per_row;
+            val q:   u32 = idx % quads_per_row;
+            val kk:  u32 = q * 4;
+            val row: u32 = r0 + r;
+
+            if (aligned) {
+                if (row < s.d2) {
+                    val v: f32x4 = left_q.values[(a_base + row * s.a2 + k + kk) >> 2]:~f32x4;
+                    panel_a[kk * PANEL_A + r]       = v[0];
+                    panel_a[(kk + 1) * PANEL_A + r] = v[1];
+                    panel_a[(kk + 2) * PANEL_A + r] = v[2];
+                    panel_a[(kk + 3) * PANEL_A + r] = v[3];
+                }
+                or {
+                    panel_a[kk * PANEL_A + r]       = 0.0;
+                    panel_a[(kk + 1) * PANEL_A + r] = 0.0;
+                    panel_a[(kk + 2) * PANEL_A + r] = 0.0;
+                    panel_a[(kk + 3) * PANEL_A + r] = 0.0;
+                }
+            }
+            or {
+                var j: u32 = 0;
+                for (j < 4) {
+                    var v: f32 = 0.0;
+                    if (row < s.d2 && k + kk + j < k_end) { v = element(code, L.A, a_base + row * s.a2 + k + kk + j); }
+                    panel_a[(kk + j) * PANEL_A + r] = v;
+                    j                               = j + 1;
+                }
+            }
+            idx = idx + L.THREADS;
+        }
+    }
+    $or (code == L.HALF || code == L.BFLOAT) {
+        val aligned: u1 = ((a_base | s.a2) & 7) == 0 && k + SLAB_K <= k_end;
+
+        var r: u32 = lane;
+        for (r < block_m) {
+            val row: u32 = r0 + r;
+            if (aligned) {
+                if (row < s.d2) {
+                    val w:    u32x4 = left_q.values[(a_base + row * s.a2 + k) >> 3];
+                    val low:  u32x4 = u32x4{w[0] << HALF_BITS, w[0], w[1] << HALF_BITS, w[1]};
+                    val high: u32x4 = u32x4{w[2] << HALF_BITS, w[2], w[3] << HALF_BITS, w[3]};
+                    var lo_f: f32x4;
+                    var hi_f: f32x4;
+                    $if (code == L.HALF) {
+                        lo_f = raise(low);
+                        hi_f = raise(high);
+                    }
+                    $or {
+                        lo_f = (low & four(~HALF_MASK)):~f32x4;
+                        hi_f = (high & four(~HALF_MASK)):~f32x4;
+                    }
+                    panel_a[r]               = lo_f[0];
+                    panel_a[PANEL_A + r]     = lo_f[1];
+                    panel_a[2 * PANEL_A + r] = lo_f[2];
+                    panel_a[3 * PANEL_A + r] = lo_f[3];
+                    panel_a[4 * PANEL_A + r] = hi_f[0];
+                    panel_a[5 * PANEL_A + r] = hi_f[1];
+                    panel_a[6 * PANEL_A + r] = hi_f[2];
+                    panel_a[7 * PANEL_A + r] = hi_f[3];
+                }
+                or {
+                    var j: u32 = 0;
+                    for (j < SLAB_K) {
+                        panel_a[j * PANEL_A + r] = 0.0;
+                        j                        = j + 1;
+                    }
+                }
+            }
+            or {
+                var j: u32 = 0;
+                for (j < SLAB_K) {
+                    var v: f32 = 0.0;
+                    if (row < s.d2 && k + j < k_end) { v = element(code, L.A, a_base + row * s.a2 + k + j); }
+                    panel_a[j * PANEL_A + r] = v;
+                    j                        = j + 1;
+                }
+            }
+            r = r + L.THREADS;
+        }
+    }
+    $or {
+        val total: u32 = block_m * SLAB_K;
+        var idx:   u32 = lane;
+        for (idx < total) {
+            val r:   u32 = idx / SLAB_K;
+            val kk:  u32 = idx % SLAB_K;
+            val row: u32 = r0 + r;
+            var v:   f32 = 0.0;
+            if (row < s.d2 && k + kk < k_end) { v = element(code, L.A, a_base + row * s.a2 + k + kk); }
+            panel_a[kk * PANEL_A + r] = v;
+            idx                       = idx + L.THREADS;
+        }
+    }
+}
+
+# decode a SLAB_K x BN slab of packed weights for sub-slab sub (0..3) of quantization block g into panel_b
+# using 1-shot block loads per 32-weight group and coalesced per-column lane assignment
+
+rec BBlock {
+    h:  u32;
+    w0: u32;
+    w1: u32;
+    w2: u32;
+    w3: u32;
+}
+
+# fetch one 32-weight block of B for BN = 128 (2 adjacent lanes per column: c = lane / 2, p = lane % 2)
+#[relax("float-contract")]
+fun fetch_b_2(b_ptr: u32, b_ok: u1, is_q4: u1, p: u32) BBlock {
+    if (!b_ok) { ret BBlock{}; }
+    val h:  u32 = right.values[b_ptr];
+    val w0: u32 = right.values[b_ptr + 1 + p];
+    val w1: u32 = right.values[b_ptr + 3 + p];
+    if (is_q4) { ret BBlock{h: h, w0: w0, w1: w1}; }
+    val w2: u32 = right.values[b_ptr + 5 + p];
+    val w3: u32 = right.values[b_ptr + 7 + p];
+    ret BBlock{h: h, w0: w0, w1: w1, w2: w2, w3: w3};
+}
+
+# unpack 4 weights from a cached BBlock into panel_b for BN = 128
+#[relax("float-contract")]
+fun unpack_b_2(blk: BBlock, c: u32, p: u32, sub: u32, k_sub: u32, k_end: u32, b_ok: u1) {
+    val off: u32 = p * 4;
+    if (!b_ok) {
+        panel_b[off * PANEL_B + c]       = 0.0;
+        panel_b[(off + 1) * PANEL_B + c] = 0.0;
+        panel_b[(off + 2) * PANEL_B + c] = 0.0;
+        panel_b[(off + 3) * PANEL_B + c] = 0.0;
+        ret;
+    }
+
+    val full_k: u1 = k_sub + SLAB_K <= k_end;
+    if (s.op == L.Q4 || s.op == L.Q4_MIN) {
+        var scale: f32 = blk.h:~f32;
+        var min_v: f32 = 0.0;
+        if (s.op == L.Q4_MIN) {
+            scale = (blk.h << P.BFLOAT_SHIFT):~f32;
+            min_v = (blk.h & P.BFLOAT_MASK):~f32;
+        }
+        var word: u32 = blk.w0;
+        if ((sub & 1) != 0) { word = blk.w1; }
+        if (sub >= 2)       { word = word >> P.NIBBLE; }
+
+        var j: u32 = 0;
+        for (j < 4) {
+            val code: u32 = (word >> (j * P.BYTE)) & P.LOW;
+            var v:    f32 = 0.0;
+            if (full_k || k_sub + off + j < k_end) {
+                if (s.op == L.Q4_MIN) { v = scale * code::f32 + min_v; }
+                or                    { v = scale * (code:~i32 - P.Q4_ZERO)::f32; }
+            }
+            panel_b[(off + j) * PANEL_B + c] = v;
+            j                                = j + 1;
+        }
+        ret;
+    }
+
+    val scale: f32 = blk.h:~f32;
+    var word:  u32 = blk.w0;
+    if (sub == 1) { word = blk.w1; }
+    or (sub == 2) { word = blk.w2; }
+    or (sub == 3) { word = blk.w3; }
+
+    var j: u32 = 0;
+    for (j < 4) {
+        val code: u32 = (word >> (j * P.BYTE)) & P.FULL;
+        var v:    f32 = 0.0;
+        if (full_k || k_sub + off + j < k_end) { v = scale * (code:~i32 - P.Q8_ZERO)::f32; }
+        panel_b[(off + j) * PANEL_B + c] = v;
+        j                                = j + 1;
+    }
+}
+
+# fetch one 32-weight block of B for BN = 64 (4 adjacent lanes per column: c = lane / 4, p = lane % 4)
+#[relax("float-contract")]
+fun fetch_b_4(b_ptr: u32, b_ok: u1, is_q4: u1, p: u32) BBlock {
+    if (!b_ok) { ret BBlock{}; }
+    val h:  u32 = right.values[b_ptr];
+    val w0: u32 = right.values[b_ptr + 1 + p];
+    if (is_q4) { ret BBlock{h: h, w0: w0}; }
+    val w1: u32 = right.values[b_ptr + 5 + p];
+    ret BBlock{h: h, w0: w0, w1: w1};
+}
+
+# unpack 4 weights from a cached BBlock into panel_b for BN = 64 (2 active lanes per sub-slab)
+#[relax("float-contract")]
+fun unpack_b_4(blk: BBlock, c: u32, p: u32, sub: u32, k_sub: u32, k_end: u32, b_ok: u1) {
+    val want_hi: u1 = (sub & 1) != 0;
+    if ((p >= 2) != want_hi) { ret; }
+
+    val off: u32 = (p & 1) * 4;
+    if (!b_ok) {
+        panel_b[off * PANEL_B + c]       = 0.0;
+        panel_b[(off + 1) * PANEL_B + c] = 0.0;
+        panel_b[(off + 2) * PANEL_B + c] = 0.0;
+        panel_b[(off + 3) * PANEL_B + c] = 0.0;
+        ret;
+    }
+
+    val full_k: u1 = k_sub + SLAB_K <= k_end;
+    if (s.op == L.Q4 || s.op == L.Q4_MIN) {
+        var scale: f32 = blk.h:~f32;
+        var min_v: f32 = 0.0;
+        if (s.op == L.Q4_MIN) {
+            scale = (blk.h << P.BFLOAT_SHIFT):~f32;
+            min_v = (blk.h & P.BFLOAT_MASK):~f32;
+        }
+        var word: u32 = blk.w0;
+        if (sub >= 2) { word = word >> P.NIBBLE; }
+
+        var j: u32 = 0;
+        for (j < 4) {
+            val code: u32 = (word >> (j * P.BYTE)) & P.LOW;
+            var v:    f32 = 0.0;
+            if (full_k || k_sub + off + j < k_end) {
+                if (s.op == L.Q4_MIN) { v = scale * code::f32 + min_v; }
+                or                    { v = scale * (code:~i32 - P.Q4_ZERO)::f32; }
+            }
+            panel_b[(off + j) * PANEL_B + c] = v;
+            j                                = j + 1;
+        }
+        ret;
+    }
+
+    val scale: f32 = blk.h:~f32;
+    var word:  u32 = blk.w0;
+    if (sub >= 2) { word = blk.w1; }
+
+    var j: u32 = 0;
+    for (j < 4) {
+        val code: u32 = (word >> (j * P.BYTE)) & P.FULL;
+        var v:    f32 = 0.0;
+        if (full_k || k_sub + off + j < k_end) { v = scale * (code:~i32 - P.Q8_ZERO)::f32; }
+        panel_b[(off + j) * PANEL_B + c] = v;
+        j                                = j + 1;
+    }
+}
+
+# fetch one aligned u32x4 slab of A into registers for software pipelining
+#[relax("float-contract")]
+fun fetch_a_fast($code: u32, a_base: u32, r0: u32, k: u32) u32x4 {
+    $if (code == L.SINGLE) {
+        val r:   u32 = lane / 2;
+        val kk:  u32 = (lane % 2) * 4;
+        val row: u32 = r0 + r;
+        if (r < block_m && row < s.d2) { ret left_q.values[(a_base + row * s.a2 + k + kk) >> 2]; }
+        ret u32x4{0, 0, 0, 0};
+    }
+    $or (code == L.HALF || code == L.BFLOAT) {
+        val row: u32 = r0 + lane;
+        if (lane < block_m && row < s.d2) { ret left_q.values[(a_base + row * s.a2 + k) >> 3]; }
+        ret u32x4{0, 0, 0, 0};
+    }
+    $or {
+        ret u32x4{0, 0, 0, 0};
+    }
+}
+
+# store a prefetched u32x4 slab of A into panel_a
+#[relax("float-contract")]
+fun store_a_fast($code: u32, pa: u32x4) {
+    $if (code == L.SINGLE) {
+        val r:  u32 = lane / 2;
+        val kk: u32 = (lane % 2) * 4;
+        if (r < block_m) {
+            val pf: f32x4 = pa:~f32x4;
+            panel_a[kk * PANEL_A + r]       = pf[0];
+            panel_a[(kk + 1) * PANEL_A + r] = pf[1];
+            panel_a[(kk + 2) * PANEL_A + r] = pf[2];
+            panel_a[(kk + 3) * PANEL_A + r] = pf[3];
+        }
+    }
+    $or (code == L.HALF || code == L.BFLOAT) {
+        if (lane < block_m) {
+            val low:  u32x4 = u32x4{pa[0] << HALF_BITS, pa[0], pa[1] << HALF_BITS, pa[1]};
+            val high: u32x4 = u32x4{pa[2] << HALF_BITS, pa[2], pa[3] << HALF_BITS, pa[3]};
+            var lo_f: f32x4;
+            var hi_f: f32x4;
+            $if (code == L.HALF) {
+                lo_f = raise(low);
+                hi_f = raise(high);
+            }
+            $or {
+                lo_f = (low & four(~HALF_MASK)):~f32x4;
+                hi_f = (high & four(~HALF_MASK)):~f32x4;
+            }
+            panel_a[lane]               = lo_f[0];
+            panel_a[PANEL_A + lane]     = lo_f[1];
+            panel_a[2 * PANEL_A + lane] = lo_f[2];
+            panel_a[3 * PANEL_A + lane] = lo_f[3];
+            panel_a[4 * PANEL_A + lane] = hi_f[0];
+            panel_a[5 * PANEL_A + lane] = hi_f[1];
+            panel_a[6 * PANEL_A + lane] = hi_f[2];
+            panel_a[7 * PANEL_A + lane] = hi_f[3];
+        }
+    }
+}
+
+# fast 8x8 register-blocked path with fully unrolled inner loops (no runtime arrays on registers)
+#[relax("float-contract")]
+fun quant_gemm_8x8($code: u32, a_base: u32, b_base: u32, y_base: u32, r0: u32, c0: u32, i0: u32, k_start: u32, k_end: u32) {
+    val tx: u32 = lane % 16;
+    val ty: u32 = lane / 16;
+
+    val bc:      u32 = lane / 2;
+    val bp:      u32 = lane % 2;
+    val b_ok:    u1  = c0 + bc < s.d3;
+    val is_q4:   u1  = s.op == L.Q4 || s.op == L.Q4_MIN;
+    var b_words: u32 = P.Q8_WORDS;
+    if (is_q4) { b_words = P.Q4_WORDS; }
+    var b_ptr: u32 = b_base + (c0 + bc) * s.b3 + (k_start / P.GROUP) * b_words;
+
+    var a_aligned: u1 = 0;
+    $if (code == L.SINGLE)                   { a_aligned = ((a_base | s.a2) & 3) == 0; }
+    $or (code == L.HALF || code == L.BFLOAT) { a_aligned = ((a_base | s.a2) & 7) == 0; }
+
+    var c00: f32x4;
+    var c01: f32x4;
+    var c10: f32x4;
+    var c11: f32x4;
+    var c20: f32x4;
+    var c21: f32x4;
+    var c30: f32x4;
+    var c31: f32x4;
+    var c40: f32x4;
+    var c41: f32x4;
+    var c50: f32x4;
+    var c51: f32x4;
+    var c60: f32x4;
+    var c61: f32x4;
+    var c70: f32x4;
+    var c71: f32x4;
+
+    var pa:  u32x4;
+    var blk: BBlock;
+    if (a_aligned && k_start + SLAB_K <= k_end) { pa = fetch_a_fast(code, a_base, r0, k_start); }
+    if (k_start < k_end)                        { blk = fetch_b_2(b_ptr, b_ok, is_q4, bp); }
+
+    var k:   u32 = k_start;
+    var sub: u32 = (k_start % P.GROUP) / SLAB_K;
+    for (k < k_end) {
+        val nk: u32 = k + SLAB_K;
+        if (a_aligned && nk <= k_end) { store_a_fast(code, pa); }
+        or                            { stage_a(code, a_base, r0, k, k_end); }
+        unpack_b_2(blk, bc, bp, sub, k, k_end, b_ok);
+        barrier();
+
+        # prefetch next A slab and next 32-weight B block while running the FMA loop
+        if (a_aligned && nk + SLAB_K <= k_end) { pa = fetch_a_fast(code, a_base, r0, nk); }
+        sub = sub + 1;
+        if (sub == 4) {
+            sub   = 0;
+            b_ptr = b_ptr + b_words;
+            if (nk < k_end) { blk = fetch_b_2(b_ptr, b_ok, is_q4, bp); }
+        }
+
+        var kk: u32 = 0;
+        for (kk < SLAB_K) {
+            val ab: u32   = kk * PANEL_A + ty;
+            val bb: u32   = kk * PANEL_B + tx;
+            val a0: f32   = panel_a[ab];
+            val a1: f32   = panel_a[ab + 16];
+            val a2: f32   = panel_a[ab + 32];
+            val a3: f32   = panel_a[ab + 48];
+            val a4: f32   = panel_a[ab + 64];
+            val a5: f32   = panel_a[ab + 80];
+            val a6: f32   = panel_a[ab + 96];
+            val a7: f32   = panel_a[ab + 112];
+            val b0: f32x4 = f32x4{panel_b[bb], panel_b[bb + 16], panel_b[bb + 32], panel_b[bb + 48]};
+            val b1: f32x4 = f32x4{panel_b[bb + 64], panel_b[bb + 80], panel_b[bb + 96], panel_b[bb + 112]};
+
+            c00 = c00 + f32x4{a0, a0, a0, a0} * b0;
+            c01 = c01 + f32x4{a0, a0, a0, a0} * b1;
+            c10 = c10 + f32x4{a1, a1, a1, a1} * b0;
+            c11 = c11 + f32x4{a1, a1, a1, a1} * b1;
+            c20 = c20 + f32x4{a2, a2, a2, a2} * b0;
+            c21 = c21 + f32x4{a2, a2, a2, a2} * b1;
+            c30 = c30 + f32x4{a3, a3, a3, a3} * b0;
+            c31 = c31 + f32x4{a3, a3, a3, a3} * b1;
+            c40 = c40 + f32x4{a4, a4, a4, a4} * b0;
+            c41 = c41 + f32x4{a4, a4, a4, a4} * b1;
+            c50 = c50 + f32x4{a5, a5, a5, a5} * b0;
+            c51 = c51 + f32x4{a5, a5, a5, a5} * b1;
+            c60 = c60 + f32x4{a6, a6, a6, a6} * b0;
+            c61 = c61 + f32x4{a6, a6, a6, a6} * b1;
+            c70 = c70 + f32x4{a7, a7, a7, a7} * b0;
+            c71 = c71 + f32x4{a7, a7, a7, a7} * b1;
+            kk  = kk + 1;
+        }
+        barrier();
+        k = nk;
+    }
+
+    store_row_8(y_base, r0 + ty, c0 + tx, i0, c00, c01);
+    store_row_8(y_base, r0 + ty + 16, c0 + tx, i0, c10, c11);
+    store_row_8(y_base, r0 + ty + 32, c0 + tx, i0, c20, c21);
+    store_row_8(y_base, r0 + ty + 48, c0 + tx, i0, c30, c31);
+    store_row_8(y_base, r0 + ty + 64, c0 + tx, i0, c40, c41);
+    store_row_8(y_base, r0 + ty + 80, c0 + tx, i0, c50, c51);
+    store_row_8(y_base, r0 + ty + 96, c0 + tx, i0, c60, c61);
+    store_row_8(y_base, r0 + ty + 112, c0 + tx, i0, c70, c71);
+}
+
+#[relax("float-contract")]
+fun store_row_8(y_base: u32, row: u32, col0: u32, i0: u32, lo: f32x4, hi: f32x4) {
+    if (row >= s.d2) { ret; }
+    var bv: f32 = 0.0;
+    if (biased()) { bv = term(i0 * s.d2 + row); }
+    val ry: u32 = y_base + row * s.y2;
+    if (col0 < s.d3)       { store_real(ry + col0 * s.y3, lo[0] + bv); }
+    if (col0 + 16 < s.d3)  { store_real(ry + (col0 + 16) * s.y3, lo[1] + bv); }
+    if (col0 + 32 < s.d3)  { store_real(ry + (col0 + 32) * s.y3, lo[2] + bv); }
+    if (col0 + 48 < s.d3)  { store_real(ry + (col0 + 48) * s.y3, lo[3] + bv); }
+    if (col0 + 64 < s.d3)  { store_real(ry + (col0 + 64) * s.y3, hi[0] + bv); }
+    if (col0 + 80 < s.d3)  { store_real(ry + (col0 + 80) * s.y3, hi[1] + bv); }
+    if (col0 + 96 < s.d3)  { store_real(ry + (col0 + 96) * s.y3, hi[2] + bv); }
+    if (col0 + 112 < s.d3) { store_real(ry + (col0 + 112) * s.y3, hi[3] + bv); }
+}
+
+# fast 4x4 register-blocked path (64x64 tile, supports split-K and direct store)
+#[relax("float-contract")]
+fun quant_gemm_4x4($code: u32, a_base: u32, b_base: u32, y_base: u32, r0: u32, c0: u32, i0: u32, batch_idx: u32, sp: u32, k_start: u32, k_end: u32) {
+    val tx: u32 = lane % 16;
+    val ty: u32 = lane / 16;
+
+    val bc:      u32 = lane / 4;
+    val bp:      u32 = lane % 4;
+    val b_ok:    u1  = c0 + bc < s.d3;
+    val is_q4:   u1  = s.op == L.Q4 || s.op == L.Q4_MIN;
+    var b_words: u32 = P.Q8_WORDS;
+    if (is_q4) { b_words = P.Q4_WORDS; }
+    var b_ptr: u32 = b_base + (c0 + bc) * s.b3 + (k_start / P.GROUP) * b_words;
+
+    var a_aligned: u1 = 0;
+    $if (code == L.SINGLE)                   { a_aligned = ((a_base | s.a2) & 3) == 0; }
+    $or (code == L.HALF || code == L.BFLOAT) { a_aligned = ((a_base | s.a2) & 7) == 0; }
+
+    var c0v: f32x4;
+    var c1v: f32x4;
+    var c2v: f32x4;
+    var c3v: f32x4;
+
+    var pa:  u32x4;
+    var blk: BBlock;
+    if (a_aligned && k_start + SLAB_K <= k_end) { pa = fetch_a_fast(code, a_base, r0, k_start); }
+    if (k_start < k_end)                        { blk = fetch_b_4(b_ptr, b_ok, is_q4, bp); }
+
+    var k:   u32 = k_start;
+    var sub: u32 = (k_start % P.GROUP) / SLAB_K;
+    for (k < k_end) {
+        val nk: u32 = k + SLAB_K;
+        if (a_aligned && nk <= k_end) { store_a_fast(code, pa); }
+        or                            { stage_a(code, a_base, r0, k, k_end); }
+        unpack_b_4(blk, bc, bp, sub, k, k_end, b_ok);
+        barrier();
+
+        if (a_aligned && nk + SLAB_K <= k_end) { pa = fetch_a_fast(code, a_base, r0, nk); }
+        sub = sub + 1;
+        if (sub == 4) {
+            sub   = 0;
+            b_ptr = b_ptr + b_words;
+            if (nk < k_end) { blk = fetch_b_4(b_ptr, b_ok, is_q4, bp); }
+        }
+
+        var kk: u32 = 0;
+        for (kk < SLAB_K) {
+            val ab: u32   = kk * PANEL_A + ty;
+            val bb: u32   = kk * PANEL_B + tx;
+            val a0: f32   = panel_a[ab];
+            val a1: f32   = panel_a[ab + 16];
+            val a2: f32   = panel_a[ab + 32];
+            val a3: f32   = panel_a[ab + 48];
+            val b0: f32x4 = f32x4{panel_b[bb], panel_b[bb + 16], panel_b[bb + 32], panel_b[bb + 48]};
+            c0v = c0v + f32x4{a0, a0, a0, a0} * b0;
+            c1v = c1v + f32x4{a1, a1, a1, a1} * b0;
+            c2v = c2v + f32x4{a2, a2, a2, a2} * b0;
+            c3v = c3v + f32x4{a3, a3, a3, a3} * b0;
+            kk  = kk + 1;
+        }
+        barrier();
+        k = nk;
+    }
+
+    store_row_4(y_base, r0 + ty, c0 + tx, i0, batch_idx, sp, c0v);
+    store_row_4(y_base, r0 + ty + 16, c0 + tx, i0, batch_idx, sp, c1v);
+    store_row_4(y_base, r0 + ty + 32, c0 + tx, i0, batch_idx, sp, c2v);
+    store_row_4(y_base, r0 + ty + 48, c0 + tx, i0, batch_idx, sp, c3v);
+}
+
+#[relax("float-contract")]
+fun store_row_4(y_base: u32, row: u32, col0: u32, i0: u32, batch_idx: u32, sp: u32, v: f32x4) {
+    if (row >= s.d2) { ret; }
+    if (split != 0) {
+        val base: u32 = (batch_idx * s.chunks + sp) * s.d2 * s.d3 + row * s.d3;
+        if (col0 < s.d3)      { sums.values[base + col0] = v[0]; }
+        if (col0 + 16 < s.d3) { sums.values[base + col0 + 16] = v[1]; }
+        if (col0 + 32 < s.d3) { sums.values[base + col0 + 32] = v[2]; }
+        if (col0 + 48 < s.d3) { sums.values[base + col0 + 48] = v[3]; }
+        ret;
+    }
+    var bv: f32 = 0.0;
+    if (biased()) { bv = term(i0 * s.d2 + row); }
+    val ry: u32 = y_base + row * s.y2;
+    if (col0 < s.d3)      { store_real(ry + col0 * s.y3, v[0] + bv); }
+    if (col0 + 16 < s.d3) { store_real(ry + (col0 + 16) * s.y3, v[1] + bv); }
+    if (col0 + 32 < s.d3) { store_real(ry + (col0 + 32) * s.y3, v[2] + bv); }
+    if (col0 + 48 < s.d3) { store_real(ry + (col0 + 48) * s.y3, v[3] + bv); }
+}
+
+# fast 2x2 register-blocked path (16x64 tile, supports split-K and direct store)
+#[relax("float-contract")]
+fun quant_gemm_2x2($code: u32, a_base: u32, b_base: u32, y_base: u32, r0: u32, c0: u32, i0: u32, batch_idx: u32, sp: u32, k_start: u32, k_end: u32) {
+    val tx: u32 = lane % 32;
+    val ty: u32 = lane / 32;
+
+    val bc:      u32 = lane / 4;
+    val bp:      u32 = lane % 4;
+    val b_ok:    u1  = c0 + bc < s.d3;
+    val is_q4:   u1  = s.op == L.Q4 || s.op == L.Q4_MIN;
+    var b_words: u32 = P.Q8_WORDS;
+    if (is_q4) { b_words = P.Q4_WORDS; }
+    var b_ptr: u32 = b_base + (c0 + bc) * s.b3 + (k_start / P.GROUP) * b_words;
+
+    var a_aligned: u1 = 0;
+    $if (code == L.SINGLE)                   { a_aligned = ((a_base | s.a2) & 3) == 0; }
+    $or (code == L.HALF || code == L.BFLOAT) { a_aligned = ((a_base | s.a2) & 7) == 0; }
+
+    var c00: f32 = 0.0;
+    var c01: f32 = 0.0;
+    var c10: f32 = 0.0;
+    var c11: f32 = 0.0;
+
+    var pa:  u32x4;
+    var blk: BBlock;
+    if (a_aligned && k_start + SLAB_K <= k_end) { pa = fetch_a_fast(code, a_base, r0, k_start); }
+    if (k_start < k_end)                        { blk = fetch_b_4(b_ptr, b_ok, is_q4, bp); }
+
+    var k:   u32 = k_start;
+    var sub: u32 = (k_start % P.GROUP) / SLAB_K;
+    for (k < k_end) {
+        val nk: u32 = k + SLAB_K;
+        if (a_aligned && nk <= k_end) { store_a_fast(code, pa); }
+        or                            { stage_a(code, a_base, r0, k, k_end); }
+        unpack_b_4(blk, bc, bp, sub, k, k_end, b_ok);
+        barrier();
+
+        if (a_aligned && nk + SLAB_K <= k_end) { pa = fetch_a_fast(code, a_base, r0, nk); }
+        sub = sub + 1;
+        if (sub == 4) {
+            sub   = 0;
+            b_ptr = b_ptr + b_words;
+            if (nk < k_end) { blk = fetch_b_4(b_ptr, b_ok, is_q4, bp); }
+        }
+
+        var kk: u32 = 0;
+        for (kk < SLAB_K) {
+            val ab: u32 = kk * PANEL_A + ty;
+            val bb: u32 = kk * PANEL_B + tx;
+            val a0: f32 = panel_a[ab];
+            val a1: f32 = panel_a[ab + 8];
+            val b0: f32 = panel_b[bb];
+            val b1: f32 = panel_b[bb + 32];
+            c00 = c00 + a0 * b0;
+            c01 = c01 + a0 * b1;
+            c10 = c10 + a1 * b0;
+            c11 = c11 + a1 * b1;
+            kk  = kk + 1;
+        }
+        barrier();
+        k = nk;
+    }
+
+    store_row_2(y_base, r0 + ty, c0 + tx, i0, batch_idx, sp, c00, c01);
+    store_row_2(y_base, r0 + ty + 8, c0 + tx, i0, batch_idx, sp, c10, c11);
+}
+
+#[relax("float-contract")]
+fun store_row_2(y_base: u32, row: u32, col0: u32, i0: u32, batch_idx: u32, sp: u32, v0: f32, v1: f32) {
+    if (row >= s.d2) { ret; }
+    if (split != 0) {
+        val base: u32 = (batch_idx * s.chunks + sp) * s.d2 * s.d3 + row * s.d3;
+        if (col0 < s.d3)      { sums.values[base + col0] = v0; }
+        if (col0 + 32 < s.d3) { sums.values[base + col0 + 32] = v1; }
+        ret;
+    }
+    var bv: f32 = 0.0;
+    if (biased()) { bv = term(i0 * s.d2 + row); }
+    val ry: u32 = y_base + row * s.y2;
+    if (col0 < s.d3)      { store_real(ry + col0 * s.y3, v0 + bv); }
+    if (col0 + 32 < s.d3) { store_real(ry + (col0 + 32) * s.y3, v1 + bv); }
+}
+
+# separate entry points per tile shape so the driver allocates only the registers each blocking needs
+#[relax("float-contract")]
+fun dispatch_shape($code: u32, $tm: u32) {
+    val r0: u32 = group[1] * block_m;
+    val c0: u32 = group[0] * block_n;
+
+    var batch_idx: u32 = group[2];
+    var sp:        u32 = 0;
+    var k_start:   u32 = 0;
+    var k_end:     u32 = s.inner;
+    if (split != 0) {
+        batch_idx = group[2] / s.chunks;
+        sp        = group[2] % s.chunks;
+        k_start   = sp * s.chunk;
+        k_end     = k_start + s.chunk;
+        if (k_end > s.inner) { k_end = s.inner; }
+    }
+
+    val i0:     u32 = batch_idx / s.d1;
+    val i1:     u32 = batch_idx % s.d1;
+    val a_base: u32 = s.a + i0 * s.a0 + i1 * s.a1;
+    val b_base: u32 = s.b + i0 * s.b0 + i1 * s.b1;
+    val y_base: u32 = s.y + i0 * s.y0 + i1 * s.y1;
+
+    $if (tm == 8) { quant_gemm_8x8(code, a_base, b_base, y_base, r0, c0, i0, k_start, k_end); }
+    $or (tm == 4) { quant_gemm_4x4(code, a_base, b_base, y_base, r0, c0, i0, batch_idx, sp, k_start, k_end); }
+    $or           { quant_gemm_2x2(code, a_base, b_base, y_base, r0, c0, i0, batch_idx, sp, k_start, k_end); }
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun single() {
+    dispatch_shape(L.SINGLE, 8);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun half() {
+    dispatch_shape(L.HALF, 8);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun bfloat() {
+    dispatch_shape(L.BFLOAT, 8);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun mixed() {
+    dispatch_shape(L.MIXED, 8);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun mid_single() {
+    dispatch_shape(L.SINGLE, 4);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun mid_half() {
+    dispatch_shape(L.HALF, 4);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun mid_bfloat() {
+    dispatch_shape(L.BFLOAT, 4);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun mid_mixed() {
+    dispatch_shape(L.MIXED, 4);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun tiny_single() {
+    dispatch_shape(L.SINGLE, 2);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun tiny_half() {
+    dispatch_shape(L.HALF, 2);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun tiny_bfloat() {
+    dispatch_shape(L.BFLOAT, 2);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun tiny_mixed() {
+    dispatch_shape(L.MIXED, 2);
+}

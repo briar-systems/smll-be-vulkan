@@ -2,9 +2,10 @@
 
 # smll_be_vk.settle
 
-outputs of a product from the sums its cooperative matrices left in scratch, in single and padded to whole blocks
+reduce split-K partial sums left in scratch in single and store the outputs
 
-a pass of its own, which took no longer than settling within the shader that multiplies and leaves that one to the matrices
+each invocation sums s.chunks partial results from scratch for one output (or two adjacent outputs in pair mode),
+applies alpha/beta and writes to the destination storage format
 
 Source: [`src/settle.mach`](../../src/settle.mach)
 

@@ -32,6 +32,11 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `BLOCK` | `u32` | `4` | cooperative matrices along each edge of the outputs of a workgroup |
 | `LARGE` | `Blocking` | `Blocking{...}` |  |
 | `SMALL` | `Blocking` | `Blocking{...}` |  |
+| `QUANT_LARGE` | `Blocking` | `Blocking{...}` | blockings of tiled quantized products (BK = 32 = P.GROUP) |
+| `QUANT_MEDIUM` | `Blocking` | `Blocking{...}` |  |
+| `QUANT_SMALL` | `Blocking` | `Blocking{...}` |  |
+| `QUANT_MEDIUM_SPLIT` | `Blocking` | `Blocking{...}` |  |
+| `QUANT_SMALL_SPLIT` | `Blocking` | `Blocking{...}` |  |
 | `BROAD` | `Blocking` | `Blocking{...}` | blockings of a sweep, by maps and places |
 | `NARROW` | `Blocking` | `Blocking{...}` |  |
 | `LARGE_DEEP` | `Blocking` | `Blocking{...}` |  |
@@ -75,6 +80,10 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `MATRIX_OUTER_INNER` | `Blocking` | `Blocking{...}` |  |
 | `MATRIX_INNER_OUTER` | `Blocking` | `Blocking{...}` |  |
 | `MATRIX_INNER_INNER` | `Blocking` | `Blocking{...}` |  |
+| `MATRIX_SPLIT_OUTER_OUTER` | `Blocking` | `Blocking{...}` |  |
+| `MATRIX_SPLIT_OUTER_INNER` | `Blocking` | `Blocking{...}` |  |
+| `MATRIX_SPLIT_INNER_OUTER` | `Blocking` | `Blocking{...}` |  |
+| `MATRIX_SPLIT_INNER_INNER` | `Blocking` | `Blocking{...}` |  |
 | `RUN` | `u32` | `4` | places an invocation of the untiled sweep settles |
 | `FILL` | `u32` | `0` | alpha everywhere |
 | `COPY` | `u32` | `1` | identity |

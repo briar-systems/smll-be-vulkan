@@ -5,6 +5,10 @@
 | Module | |
 | :--- | :--- |
 | [`bfloat_16x16x16`](bfloat_16x16x16.md) | products in bfloat by cooperative matrices of 16 rows, 16 contracted elements and 16 columns |
-| [`block`](block.md) | products of 16-bit operands by cooperative matrices of any size, one workgroup per block of outputs |
+| [`bfloat_16x8x16`](bfloat_16x8x16.md) | products in bfloat by cooperative matrices of 16 rows, 16 contracted elements and 8 columns |
+| [`bfloat_8x8x16`](bfloat_8x8x16.md) | products in bfloat by cooperative matrices of 8 rows, 16 contracted elements and 8 columns |
+| [`block`](block.md) | products of 16-bit operands by cooperative matrices of any size, staged through workgroup memory |
 | [`half_16x16x16`](half_16x16x16.md) | products in half by cooperative matrices of 16 rows, 16 contracted elements and 16 columns |
+| [`half_16x8x16`](half_16x8x16.md) | products in half by cooperative matrices of 16 rows, 16 contracted elements and 8 columns |
+| [`half_8x8x16`](half_8x8x16.md) | products in half by cooperative matrices of 8 rows, 16 contracted elements and 8 columns |
 
