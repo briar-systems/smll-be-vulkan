@@ -6,6 +6,8 @@ use L: smll_be_vk.layout;
 use smll_be_vk.matrix.block.block_large;
 use smll_be_vk.matrix.block.block_small;
 use smll_be_vk.matrix.block.lanes;
+use smll_be_vk.matrix.packed.block_packed_large;
+use smll_be_vk.matrix.packed.block_packed_small;
 
 val HIGH:     u32 = 8;
 val DEEP:     u32 = 16;
@@ -31,4 +33,18 @@ fun bfloat() {
 #[gpu.workgroup(lanes, L.SMALL_GROUPS, 1)]
 fun bfloat_small() {
     block_small[Left, Right, Sum](HIGH, WIDE, DEEP);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(lanes, L.LARGE_GROUPS, 1)]
+fun bfloat_packed() {
+    block_packed_large[Left, Right, Sum, bf16](HIGH, WIDE, DEEP);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(lanes, L.SMALL_GROUPS, 1)]
+fun bfloat_packed_small() {
+    block_packed_small[Left, Right, Sum, bf16](HIGH, WIDE, DEEP);
 }

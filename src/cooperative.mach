@@ -273,6 +273,28 @@ pub fun shared(o: *Offer, c: *B.Command) *Size {
     ret nil;
 }
 
+# matrices of a device in the format of the activations of a packed product, or nil
+pub fun packed_format(o: *Offer, c: *B.Command) *Size {
+    if (sel c.a.buffer.dtype.half)   { ret o.sizes[HALF]; }
+    if (sel c.a.buffer.dtype.bfloat) { ret o.sizes[BFLOAT]; }
+    ret nil;
+}
+
+# whether cooperative matrices should run a tiled packed product
+# ---
+# c:    tiled packed product
+# size: matrices of the device in the format of its activations, or nil
+pub fun packed_way(c: *B.Command, size: *Size) u1 {
+    if (size == nil || !B.real(c.y.buffer.dtype)) { ret 0; }
+
+    # other kernels read words an output shares with an operand atomically
+    if (c.a.buffer == c.y.buffer || c.b.buffer == c.y.buffer) { ret 0; }
+    if (c.dims[2] < 2 || c.dims[3] < 2 || c.inner == 0)       { ret 0; }
+
+    val outputs: usize = c.dims[2] * c.dims[3];
+    ret outputs >= SPREAD && outputs * c.inner >= WORTH;
+}
+
 # the way cooperative matrices read a tiled product, or NONE where another kernel takes it
 # ---
 # c:    tiled product whose operands are shared across the outputs of a tile
@@ -434,5 +456,51 @@ test way__leaves_other_products_alone {
     if (way(?c, size) != NONE) { ret 7; }
     c = dense(?a, ?b, ?y, 16, 2048, 16);
     if (way(?c, size) != NONE) { ret 8; }
+    ret 0;
+}
+
+test packed_format__follows_activation_dtype {
+    var a: B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    var b: B.Buffer  = B.Buffer{dtype: B.DType.int8{}};
+    var y: B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    var c: B.Command = dense(?a, ?b, ?y, 100, 2048, 100);
+    var o: Offer     = Offer{sizes: [FORMATS]*Size{?SIZES[0], ?SIZES[3]}};
+    if (packed_format(?o, ?c) != ?SIZES[0]) { ret 1; }
+    a.dtype = B.DType.bfloat{};
+    if (packed_format(?o, ?c) != ?SIZES[3]) { ret 2; }
+    a.dtype = B.DType.single{};
+    if (packed_format(?o, ?c) != nil) { ret 3; }
+    ret 0;
+}
+
+test packed_way__gates_size_alias_and_work {
+    var a:    B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    var b:    B.Buffer  = B.Buffer{dtype: B.DType.uint8{}};
+    var y:    B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    val size: *Size     = ?SIZES[0];
+    var c:    B.Command = dense(?a, ?b, ?y, 100, 2048, 100);
+    if (!packed_way(?c, size)) { ret 1; }
+    if (packed_way(?c, nil))   { ret 2; }
+
+    # aliasing output with either operand disables cooperative path
+    c.a.buffer = ?y;
+    if (packed_way(?c, size)) { ret 3; }
+    c.a.buffer = ?a;
+    c.b.buffer = ?y;
+    if (packed_way(?c, size)) { ret 4; }
+    c.b.buffer = ?b;
+
+    # non-real output, single row/col, zero inner, or too little work
+    y.dtype = B.DType.int32{};
+    if (packed_way(?c, size)) { ret 5; }
+    y.dtype = B.DType.half{};
+    c       = dense(?a, ?b, ?y, 1, 2048, 100);
+    if (packed_way(?c, size)) { ret 6; }
+    c = dense(?a, ?b, ?y, 100, 0, 100);
+    if (packed_way(?c, size)) { ret 7; }
+    c = dense(?a, ?b, ?y, 32, 32, 32);
+    if (packed_way(?c, size)) { ret 8; }
+    c = dense(?a, ?b, ?y, 16, 2048, 16);
+    if (packed_way(?c, size)) { ret 9; }
     ret 0;
 }

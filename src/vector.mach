@@ -20,6 +20,7 @@ use smll_be_vk.operand.real;
 use smll_be_vk.operand.right;
 use smll_be_vk.operand.s;
 use smll_be_vk.operand.storage;
+use smll_be_vk.operand.store_pair;
 use smll_be_vk.operand.store_real;
 
 rec Quads {
@@ -336,6 +337,23 @@ fun shared_rows($packs: u1) {
         }
     }
     barrier();
+
+    val pair_ok: u1 = (each & 1) == 0 && s.y3 == 1 && ((s.y | s.y0 | s.y1 | s.y2 | s.d3) & 1) == 0 &&
+        ((bits(L.A) | bits(L.B)) & L.ALIASED) == 0 && storage(L.Y) != L.INT32;
+    if (pair_ok) {
+        if (lane >= each / 2 || base + lane * 2 >= count) { ret; }
+        var sum0: f32 = 0.0;
+        var sum1: f32 = 0.0;
+        var i:    u32 = 0;
+        for (i < s.chunk) {
+            sum0 = sum0 + parts[(lane * 2) * s.chunk + i];
+            sum1 = sum1 + parts[(lane * 2 + 1) * s.chunk + i];
+            i    = i + 1;
+        }
+        val p: Place = place(base + lane * 2);
+        store_pair(p.y, sum0, sum1);
+        ret;
+    }
 
     if (lane >= each || base + lane >= count) { ret; }
     var sum: f32 = 0.0;

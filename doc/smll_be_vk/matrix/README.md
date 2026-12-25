@@ -11,4 +11,5 @@
 | [`half_16x16x16`](half_16x16x16.md) | products in half by cooperative matrices of 16 rows, 16 contracted elements and 16 columns |
 | [`half_16x8x16`](half_16x8x16.md) | products in half by cooperative matrices of 16 rows, 16 contracted elements and 8 columns |
 | [`half_8x8x16`](half_8x8x16.md) | products in half by cooperative matrices of 8 rows, 16 contracted elements and 8 columns |
+| [`packed`](packed.md) | products of 16-bit activations with packed four-bit or eight-bit weights on cooperative matrices |
 
