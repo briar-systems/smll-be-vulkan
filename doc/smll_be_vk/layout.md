@@ -39,6 +39,8 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `QUANT_SMALL` | `Blocking` | `Blocking{...}` |  |
 | `QUANT_MEDIUM_SPLIT` | `Blocking` | `Blocking{...}` |  |
 | `QUANT_SMALL_SPLIT` | `Blocking` | `Blocking{...}` |  |
+| `NORM_RMS` | `Blocking` | `Blocking{...}` | specialization of norm.mach selecting rms (0) or centered layer (1) normalization |
+| `NORM_LAYER` | `Blocking` | `Blocking{...}` |  |
 | `BROAD` | `Blocking` | `Blocking{...}` | blockings of a sweep, by maps and places |
 | `NARROW` | `Blocking` | `Blocking{...}` |  |
 | `LARGE_DEEP` | `Blocking` | `Blocking{...}` |  |

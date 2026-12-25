@@ -120,6 +120,12 @@ entry = "quant.mach"
 out = "{project.work}/shader/quant{artifact.suffix}"
 targets = ["gpu"]
 
+[artifact.norm]
+kind = "module"
+entry = "norm.mach"
+out = "{project.work}/shader/norm{artifact.suffix}"
+targets = ["gpu"]
+
 [artifact.matrix_half_16x16x16]
 kind = "module"
 entry = "matrix/half_16x16x16.mach"
@@ -158,7 +164,7 @@ targets = ["matrix_bfloat"]
 
 [artifact.smll_be_vk]
 default = true
-need = ["artifact.compute", "artifact.tile", "artifact.vector", "artifact.conv", "artifact.thin", "artifact.pool", "artifact.softmax", "artifact.settle", "artifact.adam", "artifact.quant", "artifact.matrix_half_16x16x16", "artifact.matrix_half_16x8x16", "artifact.matrix_half_8x8x16", "artifact.matrix_bfloat_16x16x16", "artifact.matrix_bfloat_16x8x16", "artifact.matrix_bfloat_8x8x16"]
+need = ["artifact.compute", "artifact.tile", "artifact.vector", "artifact.conv", "artifact.thin", "artifact.pool", "artifact.softmax", "artifact.settle", "artifact.adam", "artifact.quant", "artifact.norm", "artifact.matrix_half_16x16x16", "artifact.matrix_half_16x8x16", "artifact.matrix_half_8x8x16", "artifact.matrix_bfloat_16x16x16", "artifact.matrix_bfloat_16x8x16", "artifact.matrix_bfloat_8x8x16"]
 kind = "static"
 export = true
 entry = "device.mach"

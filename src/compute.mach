@@ -274,55 +274,37 @@ fun row_fold(x: f32, maximum: u1) f32 {
     ret result;
 }
 
+# the sparse cross-entropy of a row of scores, or its gradient
 fun row() {
     val index: u32 = group[1] * groups[0] + group[0];
     if (index >= s.d0 * s.d1 * s.d2) { ret; }
-    val p:      Place = place(index);
-    val loss:   u1    = s.op == L.ENTROPY || s.op == L.ENTROPY_GRAD;
-    var center: f32   = 0.0;
-    var i:      u32   = lane;
-    if (loss || s.op == L.LAYER) {
-        if (loss) { center = NEG_INFINITY:~f32; }
-        for (i < s.inner) {
-            val x: f32 = real(L.A, p.a + i);
-            if (loss) { center = larger[f32](center, x); }
-            or        { center = center + x; }
-            i = i + L.GROUP;
-        }
-        center = row_fold(center, loss);
-        if (!loss) { center = center / s.inner::f32; }
+    val p:    Place = place(index);
+    var peak: f32   = NEG_INFINITY:~f32;
+    var i:    u32   = lane;
+    for (i < s.inner) {
+        peak = larger[f32](peak, real(L.A, p.a + i));
+        i    = i + L.GROUP;
     }
+    peak = row_fold(peak, 1);
 
     var sum: f32 = 0.0;
     i = lane;
     for (i < s.inner) {
-        val z: f32 = real(L.A, p.a + i) - center;
-        if (loss) { sum = sum + math.exp(z); }
-        or        { sum = sum + z * z; }
-        i = i + L.GROUP;
+        sum = sum + math.exp(real(L.A, p.a + i) - peak);
+        i   = i + L.GROUP;
     }
     sum = row_fold(sum, 0);
 
-    if (loss) {
-        val label: u32 = word(L.B, p.b);
-        if (s.op == L.ENTROPY) {
-            if (lane == 0) { store_real(p.y, math.log(sum) - (real(L.A, p.a + label) - center)); }
-            ret;
-        }
-        i = lane;
-        for (i < s.inner) {
-            var g: f32 = math.exp(real(L.A, p.a + i) - center) / sum;
-            if (i == label) { g = g - 1.0; }
-            store_real(p.y + i, g);
-            i = i + L.GROUP;
-        }
+    val label: u32 = word(L.B, p.b);
+    if (s.op == L.ENTROPY) {
+        if (lane == 0) { store_real(p.y, math.log(sum) - (real(L.A, p.a + label) - peak)); }
         ret;
     }
-
-    val scale: f32 = 1.0 / math.sqrt(sum / s.inner::f32 + s.chunk:~f32);
     i = lane;
     for (i < s.inner) {
-        store_real(p.y + i, (real(L.A, p.a + i) - center) * scale * real(L.B, p.b + i));
+        var g: f32 = math.exp(real(L.A, p.a + i) - peak) / sum;
+        if (i == label) { g = g - 1.0; }
+        store_real(p.y + i, g);
         i = i + L.GROUP;
     }
 }

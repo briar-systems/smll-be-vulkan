@@ -1,0 +1,378 @@
+# row normalization (RMSNorm and LayerNorm) with one workgroup of 256 invocations per row
+#
+# rows up to 4096 elements stay cached in four f32x4 registers per invocation so the input is read once, reduced with a
+# two-barrier radix-16 tree in shared memory (Vulkan 1.1, no optional features), and stored without atomic read-modify-
+# writes on aligned single and 16-bit outputs. longer rows fall back to a streaming pass over the same reduction
+
+use shader.math;
+use L: smll_be_vk.layout;
+use smll_be_vk.operand.HALF_BITS;
+use smll_be_vk.operand.HALF_MASK;
+use smll_be_vk.operand.Place;
+use smll_be_vk.operand.barrier;
+use smll_be_vk.operand.element;
+use smll_be_vk.operand.four;
+use smll_be_vk.operand.group;
+use smll_be_vk.operand.groups;
+use smll_be_vk.operand.lane;
+use smll_be_vk.operand.place;
+use smll_be_vk.operand.raise;
+use smll_be_vk.operand.s;
+use smll_be_vk.operand.storage;
+use smll_be_vk.operand.store_pair;
+use smll_be_vk.operand.store_real;
+
+val RADIX:  u32 = 16;              # partial sums reduced together (16 * 16 = L.THREADS)
+val CACHED: u32 = L.THREADS * 16;  # longest row held in registers (4096 elements)
+
+rec Quads {
+    values: []u32x4;
+}
+
+#[gpu.storage(0, 0, "readonly")]
+var left_q:   Quads;
+#[gpu.storage(0, 1, "readonly")]
+var right_q:  Quads;
+#[gpu.storage(0, 2)]
+var output_q: Quads;
+
+# 0 for rms normalization, 1 for centered layer normalization
+#[gpu.spec(0)]
+var layer: u32 = 0;
+
+#[gpu.shared]
+var sums: [L.THREADS]f32;
+
+# two-barrier sum across the 256-invocation workgroup, leaving shared storage ready for reuse
+fun reduce_sum(x: f32) f32 {
+    sums[lane] = x;
+    barrier();
+
+    if (lane < RADIX) {
+        var part: f32 = x;
+        var i:    u32 = 1;
+        for (i < RADIX) {
+            part = part + sums[lane + i * RADIX];
+            i    = i + 1;
+        }
+        sums[lane] = part;
+    }
+    barrier();
+
+    var all: f32 = sums[0];
+    var i:   u32 = 1;
+    for (i < RADIX) {
+        all = all + sums[i];
+        i   = i + 1;
+    }
+    barrier();
+    ret all;
+}
+
+fun unpack_lo($code: u32, w: u32x4) f32x4 {
+    val lo: u32x4 = u32x4{w[0] << HALF_BITS, w[0], w[1] << HALF_BITS, w[1]};
+    $if (code == L.HALF) { ret raise(lo); }
+    $or                  { ret (lo & four(~HALF_MASK)):~f32x4; }
+}
+
+fun unpack_hi($code: u32, w: u32x4) f32x4 {
+    val hi: u32x4 = u32x4{w[2] << HALF_BITS, w[2], w[3] << HALF_BITS, w[3]};
+    $if (code == L.HALF) { ret raise(hi); }
+    $or                  { ret (hi & four(~HALF_MASK)):~f32x4; }
+}
+
+fun load_four($code: u32, operand: u32, at: u32, base: u32, aligned: u1) f32x4 {
+    if (base >= s.inner) { ret f32x4{0.0, 0.0, 0.0, 0.0}; }
+    $if (code == L.SINGLE) {
+        if (aligned && base + 4 <= s.inner) {
+            if (operand == L.A) { ret left_q.values[(at + base) >> 2]:~f32x4; }
+            ret right_q.values[(at + base) >> 2]:~f32x4;
+        }
+    }
+    var x0: f32 = element(code, operand, at + base);
+    var x1: f32 = 0.0;
+    var x2: f32 = 0.0;
+    var x3: f32 = 0.0;
+    if (base + 1 < s.inner) { x1 = element(code, operand, at + base + 1); }
+    if (base + 2 < s.inner) { x2 = element(code, operand, at + base + 2); }
+    if (base + 3 < s.inner) { x3 = element(code, operand, at + base + 3); }
+    ret f32x4{x0, x1, x2, x3};
+}
+
+fun sum_four(v: f32x4, base: u32) f32 {
+    if (base >= s.inner)     { ret 0.0; }
+    if (base + 4 <= s.inner) { ret (v[0] + v[1]) + (v[2] + v[3]); }
+    var acc: f32 = v[0];
+    if (base + 1 < s.inner) { acc = acc + v[1]; }
+    if (base + 2 < s.inner) { acc = acc + v[2]; }
+    if (base + 3 < s.inner) { acc = acc + v[3]; }
+    ret acc;
+}
+
+fun sum_sq_four(v: f32x4, center: f32, base: u32) f32 {
+    if (base >= s.inner) { ret 0.0; }
+    if (base + 4 <= s.inner) {
+        val d0: f32 = v[0] - center;
+        val d1: f32 = v[1] - center;
+        val d2: f32 = v[2] - center;
+        val d3: f32 = v[3] - center;
+        ret (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
+    }
+    val d0:  f32 = v[0] - center;
+    var acc: f32 = d0 * d0;
+    if (base + 1 < s.inner) {
+        val d1: f32 = v[1] - center;
+        acc = acc + d1 * d1;
+    }
+    if (base + 2 < s.inner) {
+        val d2: f32 = v[2] - center;
+        acc = acc + d2 * d2;
+    }
+    if (base + 3 < s.inner) {
+        val d3: f32 = v[3] - center;
+        acc = acc + d3 * d3;
+    }
+    ret acc;
+}
+
+fun store_four($code: u32, y_at: u32, base: u32, out: f32x4, vec_y: u1, pair_y: u1) {
+    if (base >= s.inner) { ret; }
+    $if (code == L.SINGLE) {
+        if (vec_y && base + 4 <= s.inner) {
+            val a: f32 = s.alpha:~f32;
+            output_q.values[(y_at + base) >> 2] = (out * f32x4{a, a, a, a}):~u32x4;
+            ret;
+        }
+    }
+    $or (code == L.HALF || code == L.BFLOAT) {
+        if (pair_y) {
+            if (base + 1 < s.inner) { store_pair(y_at + base, out[0], out[1]); }
+            or                      { store_real(y_at + base, out[0]); }
+            if (base + 3 < s.inner) { store_pair(y_at + base + 2, out[2], out[3]); }
+            or (base + 2 < s.inner) { store_real(y_at + base + 2, out[2]); }
+            ret;
+        }
+    }
+    store_real(y_at + base, out[0]);
+    if (base + 1 < s.inner) { store_real(y_at + base + 1, out[1]); }
+    if (base + 2 < s.inner) { store_real(y_at + base + 2, out[2]); }
+    if (base + 3 < s.inner) { store_real(y_at + base + 3, out[3]); }
+}
+
+fun emit_four($code: u32, p: Place, v: f32x4, center: f32, scale: f32, base: u32, b_aligned: u1, vec_y: u1, pair_y: u1) {
+    if (base >= s.inner) { ret; }
+    val b:   f32x4 = load_four(code, L.B, p.b, base, b_aligned);
+    val c:   f32x4 = f32x4{center, center, center, center};
+    val sc:  f32x4 = f32x4{scale, scale, scale, scale};
+    val out: f32x4 = (v - c) * sc * b;
+    store_four(code, p.y, base, out, vec_y, pair_y);
+}
+
+fun emit_pair_out($code: u32, p: Place, v: f32x4, g: f32x4, center: f32, scale: f32, base: u32, pair_y: u1) {
+    if (base >= s.inner) { ret; }
+    val c:   f32x4 = f32x4{center, center, center, center};
+    val sc:  f32x4 = f32x4{scale, scale, scale, scale};
+    val out: f32x4 = (v - c) * sc * g;
+    store_four(code, p.y, base, out, 0, pair_y);
+}
+
+# cached fast path for rows up to 4096 elements
+fun norm_cached($code: u32, p: Place) {
+    var v0: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var v1: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var v2: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var v3: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+
+    val y_store: u32 = storage(L.Y);
+    val pair_y:  u1  = (y_store == L.HALF || y_store == L.BFLOAT) && (p.y & 1) == 0;
+
+    $if (code == L.HALF || code == L.BFLOAT) {
+        val a_vec: u1  = (p.a & 7) == 0;
+        val b_vec: u1  = (p.b & 7) == 0;
+        val o0:    u32 = lane * 8;
+        val o1:    u32 = (lane + L.THREADS) * 8;
+
+        if (o0 < s.inner) {
+            if (a_vec && o0 + 8 <= s.inner) {
+                val w0: u32x4 = left_q.values[(p.a + o0) >> 3];
+                v0 = unpack_lo(code, w0);
+                v1 = unpack_hi(code, w0);
+            }
+            or {
+                v0 = load_four(code, L.A, p.a, o0, 0);
+                v1 = load_four(code, L.A, p.a, o0 + 4, 0);
+            }
+        }
+        if (o1 < s.inner) {
+            if (a_vec && o1 + 8 <= s.inner) {
+                val w1: u32x4 = left_q.values[(p.a + o1) >> 3];
+                v2 = unpack_lo(code, w1);
+                v3 = unpack_hi(code, w1);
+            }
+            or {
+                v2 = load_four(code, L.A, p.a, o1, 0);
+                v3 = load_four(code, L.A, p.a, o1 + 4, 0);
+            }
+        }
+
+        var center: f32 = 0.0;
+        var sq:     f32 = 0.0;
+        if (layer != 0) {
+            var acc: f32 = sum_four(v0, o0) + sum_four(v1, o0 + 4);
+            acc    = acc + sum_four(v2, o1) + sum_four(v3, o1 + 4);
+            center = reduce_sum(acc) / s.inner::f32;
+            sq     = sum_sq_four(v0, center, o0) + sum_sq_four(v1, center, o0 + 4);
+            sq     = sq + sum_sq_four(v2, center, o1) + sum_sq_four(v3, center, o1 + 4);
+        }
+        or {
+            sq = sum_sq_four(v0, 0.0, o0) + sum_sq_four(v1, 0.0, o0 + 4);
+            sq = sq + sum_sq_four(v2, 0.0, o1) + sum_sq_four(v3, 0.0, o1 + 4);
+        }
+        val scale: f32 = 1.0 / math.sqrt(reduce_sum(sq) / s.inner::f32 + s.chunk:~f32);
+
+        if (o0 < s.inner) {
+            if (b_vec && o0 + 8 <= s.inner) {
+                val gw0: u32x4 = right_q.values[(p.b + o0) >> 3];
+                emit_pair_out(code, p, v0, unpack_lo(code, gw0), center, scale, o0, pair_y);
+                emit_pair_out(code, p, v1, unpack_hi(code, gw0), center, scale, o0 + 4, pair_y);
+            }
+            or {
+                emit_four(code, p, v0, center, scale, o0, 0, 0, pair_y);
+                emit_four(code, p, v1, center, scale, o0 + 4, 0, 0, pair_y);
+            }
+        }
+        if (o1 < s.inner) {
+            if (b_vec && o1 + 8 <= s.inner) {
+                val gw1: u32x4 = right_q.values[(p.b + o1) >> 3];
+                emit_pair_out(code, p, v2, unpack_lo(code, gw1), center, scale, o1, pair_y);
+                emit_pair_out(code, p, v3, unpack_hi(code, gw1), center, scale, o1 + 4, pair_y);
+            }
+            or {
+                emit_four(code, p, v2, center, scale, o1, 0, 0, pair_y);
+                emit_four(code, p, v3, center, scale, o1 + 4, 0, 0, pair_y);
+            }
+        }
+        ret;
+    }
+
+    $or {
+        val b0: u32 = lane * 4;
+        val b1: u32 = (lane + L.THREADS) * 4;
+        val b2: u32 = (lane + 2 * L.THREADS) * 4;
+        val b3: u32 = (lane + 3 * L.THREADS) * 4;
+
+        var a_aligned: u1 = 0;
+        var b_aligned: u1 = 0;
+        var vec_y:     u1 = 0;
+        $if (code == L.SINGLE) {
+            a_aligned = (p.a & 3) == 0;
+            b_aligned = (p.b & 3) == 0;
+            vec_y     = y_store == L.SINGLE && (p.y & 3) == 0 && s.beta == 0;
+        }
+
+        v0 = load_four(code, L.A, p.a, b0, a_aligned);
+        v1 = load_four(code, L.A, p.a, b1, a_aligned);
+        v2 = load_four(code, L.A, p.a, b2, a_aligned);
+        v3 = load_four(code, L.A, p.a, b3, a_aligned);
+
+        var center: f32 = 0.0;
+        var sq:     f32 = 0.0;
+        if (layer != 0) {
+            var acc: f32 = sum_four(v0, b0) + sum_four(v1, b1);
+            acc    = acc + sum_four(v2, b2) + sum_four(v3, b3);
+            center = reduce_sum(acc) / s.inner::f32;
+            sq     = sum_sq_four(v0, center, b0) + sum_sq_four(v1, center, b1);
+            sq     = sq + sum_sq_four(v2, center, b2) + sum_sq_four(v3, center, b3);
+        }
+        or {
+            sq = sum_sq_four(v0, 0.0, b0) + sum_sq_four(v1, 0.0, b1);
+            sq = sq + sum_sq_four(v2, 0.0, b2) + sum_sq_four(v3, 0.0, b3);
+        }
+        val scale: f32 = 1.0 / math.sqrt(reduce_sum(sq) / s.inner::f32 + s.chunk:~f32);
+
+        emit_four(code, p, v0, center, scale, b0, b_aligned, vec_y, 0);
+        emit_four(code, p, v1, center, scale, b1, b_aligned, vec_y, 0);
+        emit_four(code, p, v2, center, scale, b2, b_aligned, vec_y, 0);
+        emit_four(code, p, v3, center, scale, b3, b_aligned, vec_y, 0);
+    }
+}
+
+# streaming fallback for rows wider than 4096 elements
+fun norm_stream($code: u32, p: Place) {
+    var center: f32 = 0.0;
+    var i:      u32 = lane;
+    if (layer != 0) {
+        for (i < s.inner) {
+            center = center + element(code, L.A, p.a + i);
+            i      = i + L.THREADS;
+        }
+        center = reduce_sum(center) / s.inner::f32;
+    }
+
+    var sq: f32 = 0.0;
+    i = lane;
+    for (i < s.inner) {
+        val z: f32 = element(code, L.A, p.a + i) - center;
+        sq = sq + z * z;
+        i  = i + L.THREADS;
+    }
+    val scale: f32 = 1.0 / math.sqrt(reduce_sum(sq) / s.inner::f32 + s.chunk:~f32);
+
+    val y_store: u32 = storage(L.Y);
+    val pair_y:  u1  = (y_store == L.HALF || y_store == L.BFLOAT) && (p.y & 1) == 0;
+    $if (code == L.HALF || code == L.BFLOAT) {
+        if (pair_y) {
+            i = lane * 2;
+            for (i < s.inner) {
+                val o0: f32 = (element(code, L.A, p.a + i) - center) * scale * element(code, L.B, p.b + i);
+                if (i + 1 < s.inner) {
+                    val o1: f32 = (element(code, L.A, p.a + i + 1) - center) * scale * element(code, L.B, p.b + i + 1);
+                    store_pair(p.y + i, o0, o1);
+                }
+                or {
+                    store_real(p.y + i, o0);
+                }
+                i = i + L.THREADS * 2;
+            }
+            ret;
+        }
+    }
+
+    i = lane;
+    for (i < s.inner) {
+        store_real(p.y + i, (element(code, L.A, p.a + i) - center) * scale * element(code, L.B, p.b + i));
+        i = i + L.THREADS;
+    }
+}
+
+fun normalize($code: u32) {
+    val index: u32 = group[1] * groups[0] + group[0];
+    if (index >= s.d0 * s.d1 * s.d2) { ret; }
+    val p: Place = place(index);
+    if (s.inner <= CACHED) { norm_cached(code, p); }
+    or                     { norm_stream(code, p); }
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun single() {
+    normalize(L.SINGLE);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun half() {
+    normalize(L.HALF);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun bfloat() {
+    normalize(L.BFLOAT);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun mixed() {
+    normalize(L.MIXED);
+}
