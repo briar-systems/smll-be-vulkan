@@ -4,7 +4,9 @@
 
 convolutions tiled like products, one workgroup per block of maps and places
 
-a slab of filters and of the source elements they meet is staged at a time, so no patch is ever stored
+single-precision sweeps dispatch separate single-buffered entry points per tile shape and staging layout using
+flat scalar shared memory (8.7 KiB for high occupancy), zero in-loop function calls and strided bank-conflict-free
+reads. half, bfloat and mixed sweeps share the compact gpu.spec-parameterized generic kernel
 
 Source: [`src/conv.mach`](../../src/conv.mach)
 

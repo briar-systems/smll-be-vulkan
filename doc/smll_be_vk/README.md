@@ -15,6 +15,7 @@ Version 0.11.0.
 | `adam` | `module` | [`smll_be_vk.adam`](adam.md) |
 | `quant` | `module` | [`smll_be_vk.quant`](quant.md) |
 | `norm` | `module` | [`smll_be_vk.norm`](norm.md) |
+| `winograd` | `module` | [`smll_be_vk.winograd`](winograd.md) |
 | `matrix_half_16x16x16` | `module` | [`smll_be_vk.matrix.half_16x16x16`](matrix/half_16x16x16.md) |
 | `matrix_half_16x8x16` | `module` | [`smll_be_vk.matrix.half_16x8x16`](matrix/half_16x8x16.md) |
 | `matrix_half_8x8x16` | `module` | [`smll_be_vk.matrix.half_8x8x16`](matrix/half_8x8x16.md) |
@@ -48,5 +49,6 @@ Version 0.11.0.
 | [`tile`](tile.md) | tiled products, one workgroup per block of outputs |
 | [`vector`](vector.md) | products without tiles, most of them one row through a matrix, read a vector of elements at a time |
 | [`walk`](walk.md) | how the kernels of a convolution walk the sweep they are given, see Sweep in the layout |
+| [`winograd`](winograd.md) | Winograd F(2x2, 3x3) transforms for 3x3 stride-1 pitch-1 convolutions |
 
 Depends on `std`, `smll`, `vk`, `shader`.

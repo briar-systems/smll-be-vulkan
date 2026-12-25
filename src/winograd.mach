@@ -1,0 +1,371 @@
+# Winograd F(2x2, 3x3) transforms for 3x3 stride-1 pitch-1 convolutions
+#
+# uses only {0, +1, -1, +0.5, -0.5} transform coefficients so exact integer inputs stay bit-exact in binary32.
+# filter and input write the 16 transformed matrices U and V into scratch; tile.mach multiplies them into M;
+# output transforms M back to the spatial output and adds any bias
+
+use smll_be_vk.bias.biased;
+use smll_be_vk.bias.term;
+use L: smll_be_vk.layout;
+use smll_be_vk.operand.group;
+use smll_be_vk.operand.lane;
+use smll_be_vk.operand.left;
+use dst: smll_be_vk.operand.output;
+use smll_be_vk.operand.s;
+use smll_be_vk.operand.storage;
+use smll_be_vk.operand.store_real;
+
+val UNIT_ALPHA: u32 = 0x3f800000;
+val HALF:       f32 = 0.5;
+
+rec Pairs {
+    values: []u32x2;
+}
+
+#[gpu.storage(0, 2)]
+var dst_p: Pairs;
+
+# transform 3x3 filters g into 4x4 Winograd matrices U = G * g * G^T
+# push constants: d0=groups, d1=O, d2=I, a=offset, a0=group, a1=oc, a2=ic, a3=sy, astep=sx, y=u_offset
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun filter() {
+    val idx:   u32 = group[0] * L.GROUP + lane;
+    val total: u32 = s.d0 * s.d1 * s.d2;
+    if (idx >= total) { ret; }
+
+    val ic:   u32 = idx % s.d2;
+    val tmp:  u32 = idx / s.d2;
+    val oc:   u32 = tmp % s.d1;
+    val g:    u32 = tmp / s.d1;
+    val sy:   u32 = s.a3;
+    val sx:   u32 = s.astep;
+    val base: u32 = s.a + g * s.a0 + oc * s.a1 + ic * s.a2;
+
+    val g00: f32 = left.values[base]:~f32;
+    val g01: f32 = left.values[base + sx]:~f32;
+    val g02: f32 = left.values[base + 2 * sx]:~f32;
+    val g10: f32 = left.values[base + sy]:~f32;
+    val g11: f32 = left.values[base + sy + sx]:~f32;
+    val g12: f32 = left.values[base + sy + 2 * sx]:~f32;
+    val g20: f32 = left.values[base + 2 * sy]:~f32;
+    val g21: f32 = left.values[base + 2 * sy + sx]:~f32;
+    val g22: f32 = left.values[base + 2 * sy + 2 * sx]:~f32;
+
+    # t = G * g
+    val t00: f32 = g00;
+    val t01: f32 = g01;
+    val t02: f32 = g02;
+    val t10: f32 = (g00 + g10 + g20) * HALF;
+    val t11: f32 = (g01 + g11 + g21) * HALF;
+    val t12: f32 = (g02 + g12 + g22) * HALF;
+    val t20: f32 = (g00 - g10 + g20) * HALF;
+    val t21: f32 = (g01 - g11 + g21) * HALF;
+    val t22: f32 = (g02 - g12 + g22) * HALF;
+    val t30: f32 = g20;
+    val t31: f32 = g21;
+    val t32: f32 = g22;
+
+    # U = t * G^T, stored at ((g * 16 + alpha) * O + oc) * I + ic
+    val plane: u32 = s.d1 * s.d2;
+    var at:    u32 = s.y + g * 16 * plane + oc * s.d2 + ic;
+
+    dst.values[at] = t00:~u32;
+    at             = at + plane;
+    dst.values[at] = ((t00 + t01 + t02) * HALF):~u32;
+    at             = at + plane;
+    dst.values[at] = ((t00 - t01 + t02) * HALF):~u32;
+    at             = at + plane;
+    dst.values[at] = t02:~u32;
+    at             = at + plane;
+    dst.values[at] = t10:~u32;
+    at             = at + plane;
+    dst.values[at] = ((t10 + t11 + t12) * HALF):~u32;
+    at             = at + plane;
+    dst.values[at] = ((t10 - t11 + t12) * HALF):~u32;
+    at             = at + plane;
+    dst.values[at] = t12:~u32;
+    at             = at + plane;
+    dst.values[at] = t20:~u32;
+    at             = at + plane;
+    dst.values[at] = ((t20 + t21 + t22) * HALF):~u32;
+    at             = at + plane;
+    dst.values[at] = ((t20 - t21 + t22) * HALF):~u32;
+    at             = at + plane;
+    dst.values[at] = t22:~u32;
+    at             = at + plane;
+    dst.values[at] = t30:~u32;
+    at             = at + plane;
+    dst.values[at] = ((t30 + t31 + t32) * HALF):~u32;
+    at             = at + plane;
+    dst.values[at] = ((t30 - t31 + t32) * HALF):~u32;
+    at             = at + plane;
+    dst.values[at] = t32:~u32;
+}
+
+# read one input pixel, returning zero outside the image extent
+#[inline("always")]
+#[relax("float-contract")]
+fun pixel(base: u32, y: i32, x: i32, height: u32, width: u32, sy: u32, sx: u32) f32 {
+    val yu: u32 = y:~u32;
+    val xu: u32 = x:~u32;
+    if (yu < height && xu < width) { ret left.values[base + yu * sy + xu * sx]:~f32; }
+    ret 0.0;
+}
+
+# transform 4x4 overlapping input tiles d into V = B^T * d * B
+# push constants: d1=batch, d2=I, d3=P_s, chunk=tiles_y, chunks=tiles_x, inner=top, mode=left, alpha=height, beta=width,
+#                 a=offset, a0=group, a1=batch, a2=ic, a3=sy, astep=sx, y=v_offset
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun input() {
+    val p:       u32 = group[0] * L.THREADS + lane;
+    val tiles_y: u32 = s.chunk;
+    val tiles_x: u32 = s.chunks;
+    val total_p: u32 = s.d1 * tiles_y * tiles_x;
+    if (p >= total_p) { ret; }
+
+    val ic:     u32 = group[1];
+    val g:      u32 = group[2];
+    val tx:     u32 = p % tiles_x;
+    val tmp:    u32 = p / tiles_x;
+    val ty:     u32 = tmp % tiles_y;
+    val n:      u32 = tmp / tiles_y;
+    val iy0:    i32 = (ty * 2):~i32 - s.inner:~i32;
+    val ix0:    i32 = (tx * 2):~i32 - s.mode:~i32;
+    val height: u32 = s.alpha;
+    val width:  u32 = s.beta;
+    val sy:     u32 = s.a3;
+    val sx:     u32 = s.astep;
+    val base:   u32 = s.a + g * s.a0 + n * s.a1 + ic * s.a2;
+
+    var d00: f32 = 0.0;
+    var d01: f32 = 0.0;
+    var d02: f32 = 0.0;
+    var d03: f32 = 0.0;
+    var d10: f32 = 0.0;
+    var d11: f32 = 0.0;
+    var d12: f32 = 0.0;
+    var d13: f32 = 0.0;
+    var d20: f32 = 0.0;
+    var d21: f32 = 0.0;
+    var d22: f32 = 0.0;
+    var d23: f32 = 0.0;
+    var d30: f32 = 0.0;
+    var d31: f32 = 0.0;
+    var d32: f32 = 0.0;
+    var d33: f32 = 0.0;
+
+    if (iy0 >= 0 && (iy0 + 3):~u32 < height && ix0 >= 0 && (ix0 + 3):~u32 < width) {
+        val r0: u32 = base + iy0:~u32 * sy + ix0:~u32 * sx;
+        val r1: u32 = r0 + sy;
+        val r2: u32 = r1 + sy;
+        val r3: u32 = r2 + sy;
+        d00 = left.values[r0]:~f32;
+        d01 = left.values[r0 + sx]:~f32;
+        d02 = left.values[r0 + 2 * sx]:~f32;
+        d03 = left.values[r0 + 3 * sx]:~f32;
+        d10 = left.values[r1]:~f32;
+        d11 = left.values[r1 + sx]:~f32;
+        d12 = left.values[r1 + 2 * sx]:~f32;
+        d13 = left.values[r1 + 3 * sx]:~f32;
+        d20 = left.values[r2]:~f32;
+        d21 = left.values[r2 + sx]:~f32;
+        d22 = left.values[r2 + 2 * sx]:~f32;
+        d23 = left.values[r2 + 3 * sx]:~f32;
+        d30 = left.values[r3]:~f32;
+        d31 = left.values[r3 + sx]:~f32;
+        d32 = left.values[r3 + 2 * sx]:~f32;
+        d33 = left.values[r3 + 3 * sx]:~f32;
+    }
+    or {
+        d00 = pixel(base, iy0, ix0, height, width, sy, sx);
+        d01 = pixel(base, iy0, ix0 + 1, height, width, sy, sx);
+        d02 = pixel(base, iy0, ix0 + 2, height, width, sy, sx);
+        d03 = pixel(base, iy0, ix0 + 3, height, width, sy, sx);
+        d10 = pixel(base, iy0 + 1, ix0, height, width, sy, sx);
+        d11 = pixel(base, iy0 + 1, ix0 + 1, height, width, sy, sx);
+        d12 = pixel(base, iy0 + 1, ix0 + 2, height, width, sy, sx);
+        d13 = pixel(base, iy0 + 1, ix0 + 3, height, width, sy, sx);
+        d20 = pixel(base, iy0 + 2, ix0, height, width, sy, sx);
+        d21 = pixel(base, iy0 + 2, ix0 + 1, height, width, sy, sx);
+        d22 = pixel(base, iy0 + 2, ix0 + 2, height, width, sy, sx);
+        d23 = pixel(base, iy0 + 2, ix0 + 3, height, width, sy, sx);
+        d30 = pixel(base, iy0 + 3, ix0, height, width, sy, sx);
+        d31 = pixel(base, iy0 + 3, ix0 + 1, height, width, sy, sx);
+        d32 = pixel(base, iy0 + 3, ix0 + 2, height, width, sy, sx);
+        d33 = pixel(base, iy0 + 3, ix0 + 3, height, width, sy, sx);
+    }
+
+    # t = B^T * d
+    val t00: f32 = d00 - d20;
+    val t01: f32 = d01 - d21;
+    val t02: f32 = d02 - d22;
+    val t03: f32 = d03 - d23;
+    val t10: f32 = d10 + d20;
+    val t11: f32 = d11 + d21;
+    val t12: f32 = d12 + d22;
+    val t13: f32 = d13 + d23;
+    val t20: f32 = d20 - d10;
+    val t21: f32 = d21 - d11;
+    val t22: f32 = d22 - d12;
+    val t23: f32 = d23 - d13;
+    val t30: f32 = d10 - d30;
+    val t31: f32 = d11 - d31;
+    val t32: f32 = d12 - d32;
+    val t33: f32 = d13 - d33;
+
+    # V = t * B, stored at ((g * 16 + alpha) * I + ic) * P_s + p
+    val plane: u32 = s.d2 * s.d3;
+    var at:    u32 = s.y + g * 16 * plane + ic * s.d3 + p;
+
+    dst.values[at] = (t00 - t02):~u32;
+    at             = at + plane;
+    dst.values[at] = (t01 + t02):~u32;
+    at             = at + plane;
+    dst.values[at] = (t02 - t01):~u32;
+    at             = at + plane;
+    dst.values[at] = (t01 - t03):~u32;
+    at             = at + plane;
+    dst.values[at] = (t10 - t12):~u32;
+    at             = at + plane;
+    dst.values[at] = (t11 + t12):~u32;
+    at             = at + plane;
+    dst.values[at] = (t12 - t11):~u32;
+    at             = at + plane;
+    dst.values[at] = (t11 - t13):~u32;
+    at             = at + plane;
+    dst.values[at] = (t20 - t22):~u32;
+    at             = at + plane;
+    dst.values[at] = (t21 + t22):~u32;
+    at             = at + plane;
+    dst.values[at] = (t22 - t21):~u32;
+    at             = at + plane;
+    dst.values[at] = (t21 - t23):~u32;
+    at             = at + plane;
+    dst.values[at] = (t30 - t32):~u32;
+    at             = at + plane;
+    dst.values[at] = (t31 + t32):~u32;
+    at             = at + plane;
+    dst.values[at] = (t32 - t31):~u32;
+    at             = at + plane;
+    dst.values[at] = (t31 - t33):~u32;
+}
+
+#[inline("always")]
+#[relax("float-contract")]
+fun emit(at: u32, v: f32, direct_y: u1) {
+    if (direct_y) { dst.values[at] = v:~u32; }
+    or            { store_real(at, v); }
+}
+
+# transform 4x4 products M into 2x2 spatial outputs Y = A^T * M * A and add any bias
+# push constants: d1=batch, d2=O, d3=P_s, chunk=tiles_y, chunks=tiles_x, inner=rows, mode=cols,
+#                 a=m_offset, y=offset, y0=group, y1=batch, y2=oc, y3=sy, bstep=sx
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun output() {
+    val p:       u32 = group[0] * L.THREADS + lane;
+    val tiles_y: u32 = s.chunk;
+    val tiles_x: u32 = s.chunks;
+    val total_p: u32 = s.d1 * tiles_y * tiles_x;
+    if (p >= total_p) { ret; }
+
+    val oc:    u32 = group[1];
+    val g:     u32 = group[2];
+    val tx:    u32 = p % tiles_x;
+    val tmp:   u32 = p / tiles_x;
+    val ty:    u32 = tmp % tiles_y;
+    val n:     u32 = tmp / tiles_y;
+    val rows:  u32 = s.inner;
+    val cols:  u32 = s.mode;
+    val plane: u32 = s.d2 * s.d3;
+    var at:    u32 = s.a + g * 16 * plane + oc * s.d3 + p;
+
+    val m00: f32 = left.values[at]:~f32;
+    at = at + plane;
+    val m01: f32 = left.values[at]:~f32;
+    at = at + plane;
+    val m02: f32 = left.values[at]:~f32;
+    at = at + plane;
+    val m03: f32 = left.values[at]:~f32;
+    at = at + plane;
+    val m10: f32 = left.values[at]:~f32;
+    at = at + plane;
+    val m11: f32 = left.values[at]:~f32;
+    at = at + plane;
+    val m12: f32 = left.values[at]:~f32;
+    at = at + plane;
+    val m13: f32 = left.values[at]:~f32;
+    at = at + plane;
+    val m20: f32 = left.values[at]:~f32;
+    at = at + plane;
+    val m21: f32 = left.values[at]:~f32;
+    at = at + plane;
+    val m22: f32 = left.values[at]:~f32;
+    at = at + plane;
+    val m23: f32 = left.values[at]:~f32;
+    at = at + plane;
+    val m30: f32 = left.values[at]:~f32;
+    at = at + plane;
+    val m31: f32 = left.values[at]:~f32;
+    at = at + plane;
+    val m32: f32 = left.values[at]:~f32;
+    at = at + plane;
+    val m33: f32 = left.values[at]:~f32;
+
+    # t = A^T * M
+    val t00: f32 = m00 + m10 + m20;
+    val t01: f32 = m01 + m11 + m21;
+    val t02: f32 = m02 + m12 + m22;
+    val t03: f32 = m03 + m13 + m23;
+    val t10: f32 = m10 - m20 - m30;
+    val t11: f32 = m11 - m21 - m31;
+    val t12: f32 = m12 - m22 - m32;
+    val t13: f32 = m13 - m23 - m33;
+
+    # Y = t * A
+    var y00: f32 = t00 + t01 + t02;
+    var y01: f32 = t01 - t02 - t03;
+    var y10: f32 = t10 + t11 + t12;
+    var y11: f32 = t11 - t12 - t13;
+
+    if (biased()) {
+        val bv: f32 = term(g * s.d2 + oc);
+        y00 = y00 + bv;
+        y01 = y01 + bv;
+        y10 = y10 + bv;
+        y11 = y11 + bv;
+    }
+
+    val r0:       u32 = ty * 2;
+    val c0:       u32 = tx * 2;
+    val sy:       u32 = s.y3;
+    val sx:       u32 = s.bstep;
+    val base:     u32 = s.y + g * s.y0 + n * s.y1 + oc * s.y2;
+    val direct_y: u1  = storage(L.Y) == L.SINGLE && s.beta == 0 && s.alpha == UNIT_ALPHA;
+
+    if (r0 < rows) {
+        val p0: u32 = base + r0 * sy;
+        if (direct_y && sx == 1 && c0 + 1 < cols && ((p0 + c0) & 1) == 0) {
+            dst_p.values[(p0 + c0) >> 1] = u32x2{y00:~u32, y01:~u32};
+        }
+        or {
+            if (c0 < cols)     { emit(p0 + c0 * sx, y00, direct_y); }
+            if (c0 + 1 < cols) { emit(p0 + (c0 + 1) * sx, y01, direct_y); }
+        }
+    }
+    if (r0 + 1 < rows) {
+        val p1: u32 = base + (r0 + 1) * sy;
+        if (direct_y && sx == 1 && c0 + 1 < cols && ((p1 + c0) & 1) == 0) {
+            dst_p.values[(p1 + c0) >> 1] = u32x2{y10:~u32, y11:~u32};
+        }
+        or {
+            if (c0 < cols)     { emit(p1 + c0 * sx, y10, direct_y); }
+            if (c0 + 1 < cols) { emit(p1 + (c0 + 1) * sx, y11, direct_y); }
+        }
+    }
+}

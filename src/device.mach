@@ -27,7 +27,7 @@ val NEWEST:          u32   = (1u32 << 22) | (3u32 << 12);  # version whose featu
 val BINDINGS:        u32   = 3;
 val ADAM_BINDINGS:   u32   = 5;  # storage buffers of the fused Adam/AdamW kernel
 val ADAM_SLOTS:      u32   = 6;  # those five plus its dynamic uniform block
-val PIPELINES:       u32   = NORM_LAYER + 1;
+val PIPELINES:       u32   = WINOGRAD_OUTPUT + 1;
 val ADAM_PIPELINE:   u32   = PIPELINES * VARIANTS;
 val BESIDE:          u32   = 2;  # bindings of the second set, a plan and scratch or a bias
 val LAYOUTS:         u32   = 2;
@@ -41,7 +41,7 @@ val SUBMIT:          u32   = 128;          # most dispatches a frame records bef
 val EARLY:           u32   = 16;           # the same for the first frame after a wait, so the device starts early
 val SETS:            u32   = 2 * SUBMIT;   # descriptor sets of a frame, as many as its dispatches can need
 val BUDGET:          usize = 17179869184;  # multiplications of convolutions a frame records, so a submission stays short
-val STAGING:         usize = 4194304;
+val STAGING:         usize = 16777216;
 val FOREVER:         u64   = 0xffffffffffffffff;
 val WORD:            usize = 4;
 val TRACKED:         u32   = 32;
@@ -84,27 +84,29 @@ val MANY: usize = 4096;
 val ALONE: [_]usize = [_]usize{64, 64, 32};
 
 #[embed("{artifact.compute.out}")]
-val COMPUTE_CODE: [_]u8;
+val COMPUTE_CODE:  [_]u8;
 #[embed("{artifact.tile.out}")]
-val TILE_CODE:    [_]u8;
+val TILE_CODE:     [_]u8;
 #[embed("{artifact.vector.out}")]
-val VECTOR_CODE:  [_]u8;
+val VECTOR_CODE:   [_]u8;
 #[embed("{artifact.conv.out}")]
-val CONV_CODE:    [_]u8;
+val CONV_CODE:     [_]u8;
 #[embed("{artifact.thin.out}")]
-val THIN_CODE:    [_]u8;
+val THIN_CODE:     [_]u8;
 #[embed("{artifact.pool.out}")]
-val POOL_CODE:    [_]u8;
+val POOL_CODE:     [_]u8;
 #[embed("{artifact.softmax.out}")]
-val SOFTMAX_CODE: [_]u8;
+val SOFTMAX_CODE:  [_]u8;
 #[embed("{artifact.settle.out}")]
-val SETTLE_CODE:  [_]u8;
+val SETTLE_CODE:   [_]u8;
 #[embed("{artifact.adam.out}")]
-val ADAM_CODE:    [_]u8;
+val ADAM_CODE:     [_]u8;
 #[embed("{artifact.quant.out}")]
-val QUANT_CODE:   [_]u8;
+val QUANT_CODE:    [_]u8;
 #[embed("{artifact.norm.out}")]
-val NORM_CODE:    [_]u8;
+val NORM_CODE:     [_]u8;
+#[embed("{artifact.winograd.out}")]
+val WINOGRAD_CODE: [_]u8;
 
 # one SPIR-V module
 # ---
@@ -122,20 +124,22 @@ val MODULES: [SHADERS]Shader = [SHADERS]Shader{
     Shader{code: ?THIN_CODE, size: $length_of(THIN_CODE)}, Shader{code: ?SOFTMAX_CODE, size: $length_of(SOFTMAX_CODE)},
     Shader{code: ?POOL_CODE, size: $length_of(POOL_CODE)}, Shader{code: ?SETTLE_CODE, size: $length_of(SETTLE_CODE)},
     Shader{code: ?ADAM_CODE, size: $length_of(ADAM_CODE)}, Shader{code: ?QUANT_CODE, size: $length_of(QUANT_CODE)},
-    Shader{code: ?NORM_CODE, size: $length_of(NORM_CODE)}, Shader{}, Shader{}
+    Shader{code: ?NORM_CODE, size: $length_of(NORM_CODE)}, Shader{code: ?WINOGRAD_CODE, size: $length_of(WINOGRAD_CODE)},
+    Shader{}, Shader{}
 };
-val COMPUTE_MODULE: u32 = 0;
-val TILE_MODULE:    u32 = 1;
-val VECTOR_MODULE:  u32 = 2;
-val CONV_MODULE:    u32 = 3;
-val THIN_MODULE:    u32 = 4;
-val SOFTMAX_MODULE: u32 = 5;
-val POOL_MODULE:    u32 = 6;
-val SETTLE_MODULE:  u32 = 7;
-val ADAM_MODULE:    u32 = 8;
-val QUANT_MODULE:   u32 = 9;
-val NORM_MODULE:    u32 = 10;
-val MATRIX_MODULE:  u32 = 11;  # first of those the device multiplies matrices by, one for each format
+val COMPUTE_MODULE:  u32 = 0;
+val TILE_MODULE:     u32 = 1;
+val VECTOR_MODULE:   u32 = 2;
+val CONV_MODULE:     u32 = 3;
+val THIN_MODULE:     u32 = 4;
+val SOFTMAX_MODULE:  u32 = 5;
+val POOL_MODULE:     u32 = 6;
+val SETTLE_MODULE:   u32 = 7;
+val ADAM_MODULE:     u32 = 8;
+val QUANT_MODULE:    u32 = 9;
+val NORM_MODULE:     u32 = 10;
+val WINOGRAD_MODULE: u32 = 11;
+val MATRIX_MODULE:   u32 = 12;  # first of those the device multiplies matrices by, one for each format
 
 # products with at least this many large blocks use them, smaller ones spread small blocks over more workgroups
 val LARGE_BLOCKS: usize = 64;
@@ -159,6 +163,9 @@ val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
     Entry{shader: COMPUTE_MODULE, name: "main"},
     Entry{shader: TILE_MODULE, name: "product", blocking: ?L.LARGE},
     Entry{shader: TILE_MODULE, name: "product", blocking: ?L.SMALL},
+    Entry{shader: TILE_MODULE, name: "large_nn", blocking: ?L.LARGE},
+    Entry{shader: TILE_MODULE, name: "broad_nn", blocking: ?L.BROAD},
+    Entry{shader: TILE_MODULE, name: "small_nn", blocking: ?L.SMALL},
     Entry{shader: VECTOR_MODULE, name: "rows"},
     Entry{shader: VECTOR_MODULE, name: "columns"},
     Entry{shader: VECTOR_MODULE, name: "blocks"},
@@ -194,10 +201,18 @@ val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
     Entry{shader: POOL_MODULE, blocking: ?L.WINDOW_JOINED, typed: 1, joins: 1},
     Entry{shader: CONV_MODULE, blocking: ?L.LARGE, typed: 1},
     Entry{shader: CONV_MODULE, blocking: ?L.BROAD, typed: 1},
+    Entry{shader: CONV_MODULE, blocking: ?L.MEDIUM, typed: 1},
     Entry{shader: CONV_MODULE, blocking: ?L.NARROW, typed: 1},
+    Entry{shader: CONV_MODULE, blocking: ?L.CONV_SMALL, typed: 1},
+    Entry{shader: CONV_MODULE, blocking: ?L.SLIM, typed: 1},
+    Entry{shader: CONV_MODULE, blocking: ?L.TINY, typed: 1},
     Entry{shader: CONV_MODULE, blocking: ?L.LARGE_DEEP, typed: 1},
     Entry{shader: CONV_MODULE, blocking: ?L.BROAD_DEEP, typed: 1},
+    Entry{shader: CONV_MODULE, blocking: ?L.MEDIUM_DEEP, typed: 1},
     Entry{shader: CONV_MODULE, blocking: ?L.NARROW_DEEP, typed: 1},
+    Entry{shader: CONV_MODULE, blocking: ?L.CONV_SMALL_DEEP, typed: 1},
+    Entry{shader: CONV_MODULE, blocking: ?L.SLIM_DEEP, typed: 1},
+    Entry{shader: CONV_MODULE, blocking: ?L.TINY_DEEP, typed: 1},
     Entry{shader: THIN_MODULE, blocking: ?L.FEWER, typed: 1},
     Entry{shader: THIN_MODULE, blocking: ?L.SINGLY, typed: 1},
     Entry{shader: POOL_MODULE, blocking: ?L.WINDOW_MAXIMA, typed: 1},
@@ -211,26 +226,36 @@ val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
     Entry{shader: QUANT_MODULE, blocking: ?L.QUANT_MEDIUM_SPLIT, typed: 1},
     Entry{shader: QUANT_MODULE, blocking: ?L.QUANT_SMALL_SPLIT, typed: 1},
     Entry{shader: NORM_MODULE, blocking: ?L.NORM_RMS, typed: 1},
-    Entry{shader: NORM_MODULE, blocking: ?L.NORM_LAYER, typed: 1}
+    Entry{shader: NORM_MODULE, blocking: ?L.NORM_LAYER, typed: 1},
+    Entry{shader: WINOGRAD_MODULE, name: "filter"},
+    Entry{shader: WINOGRAD_MODULE, name: "input"},
+    Entry{shader: WINOGRAD_MODULE, name: "output", blocking: ?L.WINOGRAD}
 };
 # entry points of the typed kernels by storage code, with none for integers alone
 val STORED:              [STORAGES]*u8 = [STORAGES]*u8{"single", "mixed", "half", "bfloat", "mixed"};
 val SMALL_STORED:        [STORAGES]*u8 = [STORAGES]*u8{"single", "mixed", "half_small", "bfloat_small", "mixed"};
 val PACKED_STORED:       [STORAGES]*u8 = [STORAGES]*u8{"single", "mixed", "half_packed", "bfloat_packed", "mixed"};
 val PACKED_SMALL_STORED: [STORAGES]*u8 = [STORAGES]*u8{"single", "mixed", "half_packed_small", "bfloat_packed_small", "mixed"};
-val QUANT_MID_STORED:    [STORAGES]*u8 = [STORAGES]*u8{"mid_single", "mid_mixed", "mid_half", "mid_bfloat", "mid_mixed"};
-val QUANT_TINY_STORED:   [STORAGES]*u8 = [STORAGES]*u8{"tiny_single", "tiny_mixed", "tiny_half", "tiny_bfloat", "tiny_mixed"};
+val CONV_SINGLE_NAMES:   [14]*u8       = [14]*u8{
+    "large_single", "broad_single", "medium_single", "narrow_single", "small_single", "slim_single", "tiny_single",
+    "large_deep_single", "broad_deep_single", "medium_deep_single", "narrow_deep_single", "small_deep_single", "slim_deep_single", "tiny_deep_single"
+};
+val QUANT_MID_STORED:  [STORAGES]*u8 = [STORAGES]*u8{"mid_single", "mid_mixed", "mid_half", "mid_bfloat", "mid_mixed"};
+val QUANT_TINY_STORED: [STORAGES]*u8 = [STORAGES]*u8{"tiny_single", "tiny_mixed", "tiny_half", "tiny_bfloat", "tiny_mixed"};
 # those of the typed kernels that join what they left in scratch
 val JOINED: [STORAGES]*u8 = [STORAGES]*u8{"joined_single", "joined_mixed", "joined_half", "joined_bfloat", "joined_mixed"};
 
 val GENERAL:             u32 = 0;
 val LARGE:               u32 = 1;
 val SMALL:               u32 = 2;
-val ROWS:                u32 = 3;
-val COLUMNS:             u32 = 4;
-val PACKED:              u32 = 5;
-val AFFINE:              u32 = 6;
-val SOFTMAX:             u32 = 7;                        # first kernel of the rows of a softmax, the ways of each kind being neighbours
+val LARGE_NN:            u32 = 3;
+val BROAD_NN:            u32 = 4;
+val SMALL_NN:            u32 = 5;
+val ROWS:                u32 = 6;
+val COLUMNS:             u32 = 7;
+val PACKED:              u32 = 8;
+val AFFINE:              u32 = 9;
+val SOFTMAX:             u32 = 10;                       # first kernel of the rows of a softmax, the ways of each kind being neighbours
 val MATRIX:              u32 = SOFTMAX + 3 * L.WAYS;     # first way of reading cooperative matrices (large tile)
 val MATRIX_SMALL:        u32 = MATRIX + C.WAYS;          # first way of reading cooperative matrices (small tile)
 val MATRIX_SPLIT:        u32 = MATRIX_SMALL + C.WAYS;    # first way of reading cooperative matrices (small tile, split-K)
@@ -247,6 +272,9 @@ val QUANT_MEDIUM_SPLIT:  u32 = QUANT_SMALL + 1;
 val QUANT_SMALL_SPLIT:   u32 = QUANT_MEDIUM_SPLIT + 1;
 val NORM_RMS:            u32 = QUANT_SMALL_SPLIT + 1;
 val NORM_LAYER:          u32 = NORM_RMS + 1;
+val WINOGRAD_FILTER:     u32 = NORM_LAYER + 1;
+val WINOGRAD_INPUT:      u32 = WINOGRAD_FILTER + 1;
+val WINOGRAD_OUTPUT:     u32 = WINOGRAD_INPUT + 1;
 
 # one allocation of driver memory, shared out to buffers of its memory type as regions
 # ---
@@ -789,6 +817,9 @@ fun pipeline(d: *Device, number: u32) vk.Pipeline {
         if (entry_idx == MATRIX_PACKED_LARGE)                                     { name = PACKED_STORED[part % STORAGES]; }
         or (entry_idx == MATRIX_PACKED_SMALL || entry_idx == MATRIX_PACKED_SPLIT) { name = PACKED_SMALL_STORED[part % STORAGES]; }
         or (entry_idx >= MATRIX_SMALL)                                            { name = SMALL_STORED[part % STORAGES]; }
+    }
+    if (e.shader == CONV_MODULE && part % STORAGES == L.SINGLE) {
+        name = CONV_SINGLE_NAMES[entry_idx - SWEEP];
     }
     if (e.shader == QUANT_MODULE) {
         if (entry_idx == QUANT_MEDIUM || entry_idx == QUANT_MEDIUM_SPLIT) { name = QUANT_MID_STORED[part % STORAGES]; }
@@ -2323,13 +2354,160 @@ fun convolve_mode(target: B.ConvolveTarget) S.Mode {
     or (sel target.filter) { ret S.Mode.conv_filter{}; }
 }
 
-# run a convolution as the product it is, or as a sweep whose long contractions pass through scratch
+fun winograd_entry(groups: usize, outputs: usize, p: usize) u32 {
+    val g16: usize = groups * 16;
+    if (outputs <= 64 && p > 64 && g16 * ceil(outputs, 64) * ceil(p, 128) >= 32) { ret BROAD_NN; }
+    or (outputs > 64 && p > 64 && g16 * ceil(outputs, 128) * ceil(p, 128) >= 48) { ret LARGE_NN; }
+    ret SMALL_NN;
+}
+
+fun winograd_fits(g16: usize, inputs: usize, outputs: usize, u_words: usize, p_s: usize, max_words: usize, out_v: *usize, out_m: *usize) u1 {
+    if (p_s > S.HELD / (g16 * inputs)) { ret 0; }
+    val v_words: usize = g16 * inputs * p_s;
+    val go16:    usize = g16 * outputs;
+    if (p_s > S.HELD / go16) { ret 0; }
+    val m_words: usize = go16 * p_s;
+    if (u_words > S.HELD - v_words || u_words + v_words > S.HELD - m_words) { ret 0; }
+    if (u_words + v_words + m_words > max_words)                            { ret 0; }
+    @out_v = v_words;
+    @out_m = m_words;
+    ret 1;
+}
+
+# whether a convolution can run through Winograd F(2x2, 3x3) using the device scratch buffer
+fun can_winograd(d: *Device, c: *B.Command, mode: S.Mode, k: *B.Convolution, out_p: *usize, out_ps: *usize, out_u: *usize, out_v: *usize, out_m: *usize) u1 {
+    if (!sel mode.conv_output)                                                                          { ret 0; }
+    if (k.taps_y != 3 || k.taps_x != 3 || k.stride_y != 1 || k.stride_x != 1)                           { ret 0; }
+    if (k.pitch_y != 1 || k.pitch_x != 1)                                                               { ret 0; }
+    if (c.a.buffer == nil || c.b.buffer == nil || c.y.buffer == nil)                                    { ret 0; }
+    if (!sel c.a.buffer.dtype.single || !sel c.b.buffer.dtype.single)                                   { ret 0; }
+    if (c.a.buffer == c.y.buffer || c.b.buffer == c.y.buffer)                                           { ret 0; }
+    if (c.bias.buffer != nil && c.bias.buffer == c.y.buffer)                                            { ret 0; }
+    if (k.groups == 0 || k.inputs < 32 || k.outputs < 32 || k.batch == 0 || k.rows == 0 || k.cols == 0) { ret 0; }
+
+    val tiles_y: usize = ceil(k.rows, 2);
+    val tiles_x: usize = ceil(k.cols, 2);
+    if (tiles_y > INVALID::usize / tiles_x) { ret 0; }
+    val per_img: usize = tiles_y * tiles_x;
+    if (k.batch > INVALID::usize / per_img) { ret 0; }
+    val p: usize = k.batch * per_img;
+    if (p < 16) { ret 0; }
+
+    if (k.groups > S.HELD / 16) { ret 0; }
+    val g16: usize = k.groups * 16;
+    if (k.outputs > S.HELD / g16) { ret 0; }
+    val go16: usize = g16 * k.outputs;
+    if (k.inputs > S.HELD / go16) { ret 0; }
+    val u_words:   usize = go16 * k.inputs;
+    val max_words: usize = d.limits.maxStorageBufferRange::usize / WORD;
+
+    # pad p_s to the GEMM tile width when scratch allows so every workgroup takes full_aligned
+    val entry:   u32   = winograd_entry(k.groups, k.outputs, p);
+    val tn_tile: usize = ENTRIES[entry].blocking.n::usize;
+    var p_s:     usize = ceil(p, 4) * 4;
+    var v_words: usize = 0;
+    var m_words: usize = 0;
+    var fitted:  u1    = 0;
+    if (p <= S.HELD - tn_tile) {
+        val p_pad: usize = ceil(p, tn_tile) * tn_tile;
+        if (winograd_fits(g16, k.inputs, k.outputs, u_words, p_pad, max_words, ?v_words, ?m_words)) {
+            p_s    = p_pad;
+            fitted = 1;
+        }
+    }
+    if (!fitted && !winograd_fits(g16, k.inputs, k.outputs, u_words, p_s, max_words, ?v_words, ?m_words)) { ret 0; }
+
+    if (ceil(k.groups * k.outputs * k.inputs, L.GROUP::usize) > d.limits.maxComputeWorkGroupCount[0]::usize)               { ret 0; }
+    if (ceil(p, L.THREADS::usize) > d.limits.maxComputeWorkGroupCount[0]::usize)                                           { ret 0; }
+    if (ceil(p_s, tn_tile) > d.limits.maxComputeWorkGroupCount[0]::usize)                                                  { ret 0; }
+    if (k.inputs > d.limits.maxComputeWorkGroupCount[1]::usize || k.outputs > d.limits.maxComputeWorkGroupCount[1]::usize) { ret 0; }
+    if (g16 > d.limits.maxComputeWorkGroupCount[2]::usize)                                                                 { ret 0; }
+
+    @out_p  = p;
+    @out_ps = p_s;
+    @out_u  = u_words;
+    @out_v  = v_words;
+    @out_m  = m_words;
+    ret 1;
+}
+
+# run a 3x3 stride-1 pitch-1 convolution through Winograd F(2x2, 3x3) and tiled single-precision GEMM
+fun winograd(d: *Device, c: *B.Command, k: *B.Convolution, s: *L.Shape, a: *Allocation, b: *Allocation, y: *Allocation, p: usize, p_s: usize, u_words: usize, v_words: usize, m_words: usize) u1 {
+    if (!reserve(d, (u_words + v_words + m_words) * WORD)) { ret 0; }
+
+    val tiles_y: usize = ceil(k.rows, 2);
+    val tiles_x: usize = ceil(k.cols, 2);
+    val single3: u32   = (L.SINGLE << (L.A * L.TYPE_WIDTH)) | (L.SINGLE << (L.B * L.TYPE_WIDTH)) | (L.SINGLE << (L.Y * L.TYPE_WIDTH));
+
+    val fs: L.Shape = L.Shape{
+        types: single3,
+        d0:    k.groups::u32, d1: k.outputs::u32, d2: k.inputs::u32,
+        a:     c.b.offset::u32, a0: (c.b.strides[0] * k.outputs)::u32, a1: c.b.strides[0]::u32, a2: c.b.strides[1]::u32, a3: c.b.strides[2]::u32, astep: c.b.strides[3]::u32,
+        y:     0
+    };
+    if (!record(d, WINOGRAD_FILTER, ?fs, b, b, nil, ?d.scratch, ceil(k.groups * k.outputs * k.inputs, L.GROUP::usize)::u32, 1, 1, 0)) { ret 0; }
+
+    val ins: L.Shape = L.Shape{
+        types: single3,
+        mode:  k.left::u32, inner: k.top::u32,
+        d1:    k.batch::u32, d2: k.inputs::u32, d3: p_s::u32,
+        chunk: tiles_y::u32, chunks: tiles_x::u32,
+        alpha: k.height::u32, beta: k.width::u32,
+        a:     c.a.offset::u32, a0: (c.a.strides[1] * k.inputs)::u32, a1: c.a.strides[0]::u32, a2: c.a.strides[1]::u32, a3: c.a.strides[2]::u32, astep: c.a.strides[3]::u32,
+        y:     u_words::u32
+    };
+    if (!record(d, WINOGRAD_INPUT, ?ins, a, a, nil, ?d.scratch, ceil(p, L.THREADS::usize)::u32, k.inputs::u32, k.groups::u32, 0)) { ret 0; }
+
+    val g16:   usize       = k.groups * 16;
+    val entry: u32         = winograd_entry(k.groups, k.outputs, p);
+    val tk:    *L.Blocking = ENTRIES[entry].blocking;
+    val gs:    L.Shape     = L.Shape{
+        op:     L.PRODUCT, types: single3, number: L.REAL,
+        inner:  k.inputs::u32,
+        d0:     k.groups::u32, d1: 16, d2: k.outputs::u32, d3: p_s::u32,
+        chunks: 1,
+        alpha:  scale(1.0, L.REAL), beta: 0,
+        a:      0, a0: (16 * k.outputs * k.inputs)::u32, a1: (k.outputs * k.inputs)::u32, a2: k.inputs::u32, astep: 1,
+        b:      u_words::u32, b0: (16 * k.inputs * p_s)::u32, b1: (k.inputs * p_s)::u32, b3: 1, bstep: p_s::u32,
+        y:      (u_words + v_words)::u32, y0: (16 * k.outputs * p_s)::u32, y1: (k.outputs * p_s)::u32, y2: p_s::u32, y3: 1
+    };
+    if (!record(d, entry, ?gs, ?d.scratch, ?d.scratch, nil, ?d.scratch, ceil(p_s, tk.n::usize)::u32, ceil(k.outputs, tk.m::usize)::u32, g16::u32, 0)) { ret 0; }
+
+    var os: L.Shape = @s;
+    os.mode   = k.cols::u32;
+    os.inner  = k.rows::u32;
+    os.d1     = k.batch::u32;
+    os.d2     = k.outputs::u32;
+    os.d3     = p_s::u32;
+    os.chunk  = tiles_y::u32;
+    os.chunks = tiles_x::u32;
+    os.a      = (u_words + v_words)::u32;
+    os.y      = c.y.offset::u32;
+    os.y0     = (c.y.strides[1] * k.outputs)::u32;
+    os.y1     = c.y.strides[0]::u32;
+    os.y2     = c.y.strides[1]::u32;
+    os.y3     = c.y.strides[2]::u32;
+    os.bstep  = c.y.strides[3]::u32;
+    os.ystep  = c.bias.strides[1]::u32;
+    ret record(d, WINOGRAD_OUTPUT, ?os, ?d.scratch, ?d.scratch, bias_of(c), y, ceil(p, L.THREADS::usize)::u32, k.outputs::u32, k.groups::u32, 0);
+}
+
+# run a convolution as the product it is, Winograd F(2x2, 3x3), or a sweep whose long contractions pass through scratch
 #
 # the maxima of windows are always a sweep
 fun convolve(d: *Device, c: *B.Command, mode: S.Mode, k: *B.Convolution, s: *L.Shape, a: *Allocation, b: *Allocation, y: *Allocation) u1 {
     var product: B.Command;
     if (sel mode.conv_output && S.product(c, B.ConvolveTarget.output{}, k, ?product) && tiled(d, ?product)) { ret dispatch_inner(d, ?product); }
     if (sel mode.conv_image && S.product(c, B.ConvolveTarget.image{}, k, ?product) && tiled(d, ?product))   { ret dispatch_inner(d, ?product); }
+
+    var p_cnt:   usize = 0;
+    var p_s:     usize = 0;
+    var u_words: usize = 0;
+    var v_words: usize = 0;
+    var m_words: usize = 0;
+    if (can_winograd(d, c, mode, k, ?p_cnt, ?p_s, ?u_words, ?v_words, ?m_words)) {
+        ret winograd(d, c, k, s, a, b, y, p_cnt, p_s, u_words, v_words, m_words);
+    }
 
     var p: S.Plan;
     if (!S.plan(c, mode, k, 1, ?p)) { ret 0; }
@@ -2942,7 +3120,17 @@ fun dispatch_inner(d: *Device, command: *B.Command) u1 {
 
             val batches: usize = c.dims[0] * c.dims[1];
             var entry:   u32   = LARGE;
-            if (c.dims[2] <= 64 || c.dims[3] <= 64 || blocks(c, ?L.LARGE) * batches < LARGE_BLOCKS) { entry = SMALL; }
+            val sa:      u32   = storage(c.a.buffer.dtype);
+            val sb:      u32   = storage(c.b.buffer.dtype);
+            val aliased: u1    = c.a.buffer == c.y.buffer || c.b.buffer == c.y.buffer;
+            if (s.number == L.REAL && sa == L.SINGLE && sb == L.SINGLE && !aliased && c.a.step == 1 && c.b.strides[3] == 1) {
+                if (c.dims[2] <= 64 && c.dims[3] > 64 && batches * ceil(c.dims[2], 64) * ceil(c.dims[3], 128) >= 32) { entry = BROAD_NN; }
+                or (c.dims[2] > 64 && c.dims[3] > 64 && batches * ceil(c.dims[2], 128) * ceil(c.dims[3], 128) >= 48) { entry = LARGE_NN; }
+                or                                                                                                   { entry = SMALL_NN; }
+            }
+            or (c.dims[2] <= 64 || c.dims[3] <= 64 || blocks(c, ?L.LARGE) * batches < LARGE_BLOCKS) {
+                entry = SMALL;
+            }
             val k: *L.Blocking = ENTRIES[entry].blocking;
 
             # a bias has one term for each row
@@ -5046,4 +5234,67 @@ test profiler__start_stages_and_group_clamp {
     if (samples[1].start_ns != 0 || samples[1].duration_ns != 80)   { ret 13; }
     if (samples[2].start_ns != 110 || samples[2].duration_ns != 30) { ret 14; }
     if (samples[3].start_ns != 150 || samples[3].duration_ns != 20) { ret 17; }
+}
+
+test winograd__checks_eligibility {
+    var d: Device;
+    d.limits.maxStorageBufferRange    = 512 * 1024 * 1024;
+    d.limits.maxComputeWorkGroupCount = [3]u32{65535, 65535, 65535};
+    var ba: B.Buffer      = B.Buffer{dtype: B.DType.single{}};
+    var bb: B.Buffer      = B.Buffer{dtype: B.DType.single{}};
+    var by: B.Buffer      = B.Buffer{dtype: B.DType.single{}};
+    var c:  B.Command     = B.Command{a: B.View{buffer: ?ba}, b: B.View{buffer: ?bb}, y: B.View{buffer: ?by}};
+    var k:  B.Convolution = B.Convolution{batch: 16, groups: 1, inputs: 64, outputs: 64, height: 56, width: 56,
+        taps_y: 3, taps_x: 3, rows: 56, cols: 56, stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 1, left: 1};
+
+    var p:   usize = 0;
+    var p_s: usize = 0;
+    var u:   usize = 0;
+    var v:   usize = 0;
+    var m:   usize = 0;
+    if (!can_winograd(?d, ?c, S.Mode.conv_output{}, ?k, ?p, ?p_s, ?u, ?v, ?m)) { ret 1; }
+    if (p != 12544 || p_s != 12544)                                            { ret 2; }
+
+    # rejects conv_image, stride != 1, pitch != 1, 1x1, aliased, small channels, and oversized scratch
+    if (can_winograd(?d, ?c, S.Mode.conv_image{}, ?k, ?p, ?p_s, ?u, ?v, ?m)) { ret 3; }
+    k.stride_y = 2;
+    if (can_winograd(?d, ?c, S.Mode.conv_output{}, ?k, ?p, ?p_s, ?u, ?v, ?m)) { ret 4; }
+    k.stride_y = 1;
+    k.pitch_x  = 2;
+    if (can_winograd(?d, ?c, S.Mode.conv_output{}, ?k, ?p, ?p_s, ?u, ?v, ?m)) { ret 5; }
+    k.pitch_x = 1;
+    k.taps_x  = 1;
+    if (can_winograd(?d, ?c, S.Mode.conv_output{}, ?k, ?p, ?p_s, ?u, ?v, ?m)) { ret 6; }
+    k.taps_x   = 3;
+    c.a.buffer = ?by;
+    if (can_winograd(?d, ?c, S.Mode.conv_output{}, ?k, ?p, ?p_s, ?u, ?v, ?m)) { ret 7; }
+    c.a.buffer = ?ba;
+    k.inputs   = 16;
+    if (can_winograd(?d, ?c, S.Mode.conv_output{}, ?k, ?p, ?p_s, ?u, ?v, ?m)) { ret 8; }
+    k.inputs = 64;
+    k.height = 224;
+    k.width  = 224;
+    k.rows   = 224;
+    k.cols   = 224;
+    if (can_winograd(?d, ?c, S.Mode.conv_output{}, ?k, ?p, ?p_s, ?u, ?v, ?m)) { ret 9; }
+
+    # ResNet-18 layer4 shape (odd spatial 7x7 -> 4x4 tiles, P=256)
+    k.inputs  = 512;
+    k.outputs = 512;
+    k.height  = 7;
+    k.width   = 7;
+    k.rows    = 7;
+    k.cols    = 7;
+    if (!can_winograd(?d, ?c, S.Mode.conv_output{}, ?k, ?p, ?p_s, ?u, ?v, ?m)) { ret 10; }
+    if (p != 256 || p_s != 256)                                                { ret 11; }
+
+    # ResNet-18 layer3 shape (14x14 -> 7x7 tiles, P=784 padded to 896 for LARGE_NN)
+    k.inputs  = 256;
+    k.outputs = 256;
+    k.height  = 14;
+    k.width   = 14;
+    k.rows    = 14;
+    k.cols    = 14;
+    if (!can_winograd(?d, ?c, S.Mode.conv_output{}, ?k, ?p, ?p_s, ?u, ?v, ?m)) { ret 12; }
+    if (p != 784 || p_s != 896)                                                { ret 13; }
 }
