@@ -27,7 +27,7 @@ val NEWEST:          u32   = (1u32 << 22) | (3u32 << 12);  # version whose featu
 val BINDINGS:        u32   = 3;
 val ADAM_BINDINGS:   u32   = 5;  # storage buffers of the fused Adam/AdamW kernel
 val ADAM_SLOTS:      u32   = 6;  # those five plus its dynamic uniform block
-val PIPELINES:       u32   = QUANT_SMALL_SPLIT + 1;
+val PIPELINES:       u32   = NORM_LAYER + 1;
 val ADAM_PIPELINE:   u32   = PIPELINES * VARIANTS;
 val BESIDE:          u32   = 2;  # bindings of the second set, a plan and scratch or a bias
 val LAYOUTS:         u32   = 2;
@@ -102,6 +102,8 @@ val SETTLE_CODE:  [_]u8;
 val ADAM_CODE:    [_]u8;
 #[embed("{artifact.quant.out}")]
 val QUANT_CODE:   [_]u8;
+#[embed("{artifact.norm.out}")]
+val NORM_CODE:    [_]u8;
 
 # one SPIR-V module
 # ---
@@ -119,7 +121,7 @@ val MODULES: [SHADERS]Shader = [SHADERS]Shader{
     Shader{code: ?THIN_CODE, size: $length_of(THIN_CODE)}, Shader{code: ?SOFTMAX_CODE, size: $length_of(SOFTMAX_CODE)},
     Shader{code: ?POOL_CODE, size: $length_of(POOL_CODE)}, Shader{code: ?SETTLE_CODE, size: $length_of(SETTLE_CODE)},
     Shader{code: ?ADAM_CODE, size: $length_of(ADAM_CODE)}, Shader{code: ?QUANT_CODE, size: $length_of(QUANT_CODE)},
-    Shader{}, Shader{}
+    Shader{code: ?NORM_CODE, size: $length_of(NORM_CODE)}, Shader{}, Shader{}
 };
 val COMPUTE_MODULE: u32 = 0;
 val TILE_MODULE:    u32 = 1;
@@ -131,7 +133,8 @@ val POOL_MODULE:    u32 = 6;
 val SETTLE_MODULE:  u32 = 7;
 val ADAM_MODULE:    u32 = 8;
 val QUANT_MODULE:   u32 = 9;
-val MATRIX_MODULE:  u32 = 10;  # first of those the device multiplies matrices by, one for each format
+val NORM_MODULE:    u32 = 10;
+val MATRIX_MODULE:  u32 = 11;  # first of those the device multiplies matrices by, one for each format
 
 # products with at least this many large blocks use them, smaller ones spread small blocks over more workgroups
 val LARGE_BLOCKS: usize = 64;
@@ -202,7 +205,9 @@ val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
     Entry{shader: QUANT_MODULE, blocking: ?L.QUANT_MEDIUM, typed: 1},
     Entry{shader: QUANT_MODULE, blocking: ?L.QUANT_SMALL, typed: 1},
     Entry{shader: QUANT_MODULE, blocking: ?L.QUANT_MEDIUM_SPLIT, typed: 1},
-    Entry{shader: QUANT_MODULE, blocking: ?L.QUANT_SMALL_SPLIT, typed: 1}
+    Entry{shader: QUANT_MODULE, blocking: ?L.QUANT_SMALL_SPLIT, typed: 1},
+    Entry{shader: NORM_MODULE, blocking: ?L.NORM_RMS, typed: 1},
+    Entry{shader: NORM_MODULE, blocking: ?L.NORM_LAYER, typed: 1}
 };
 # entry points of the typed kernels by storage code, with none for integers alone
 val STORED:            [STORAGES]*u8 = [STORAGES]*u8{"single", "mixed", "half", "bfloat", "mixed"};
@@ -231,6 +236,8 @@ val QUANT_MEDIUM:       u32 = QUANT_LARGE + 1;
 val QUANT_SMALL:        u32 = QUANT_MEDIUM + 1;
 val QUANT_MEDIUM_SPLIT: u32 = QUANT_SMALL + 1;
 val QUANT_SMALL_SPLIT:  u32 = QUANT_MEDIUM_SPLIT + 1;
+val NORM_RMS:           u32 = QUANT_SMALL_SPLIT + 1;
+val NORM_LAYER:         u32 = NORM_RMS + 1;
 
 # one allocation of driver memory, shared out to buffers of its memory type as regions
 # ---
@@ -2790,9 +2797,10 @@ fun dispatch_inner(d: *Device, command: *B.Command) u1 {
         ret rows(d, L.SCORES, ?s, a, b, y, count);
     }
     or (sel c.kind.norm) {
-        s.mode  = L.ROW;
         s.chunk = c.kind.norm.epsilon::f32:~u32;
-        ret spread(d, GENERAL, ?s, a, b, y, count);
+        var entry: u32 = NORM_LAYER;
+        if (sel c.kind.norm.kind.rms) { entry = NORM_RMS; }
+        ret spread(d, entry, ?s, a, b, y, count);
     }
     or (sel c.kind.entropy) {
         s.mode = L.ROW;

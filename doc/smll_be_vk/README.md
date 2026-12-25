@@ -14,6 +14,7 @@ Version 0.10.0.
 | `settle` | `module` | [`smll_be_vk.settle`](settle.md) |
 | `adam` | `module` | [`smll_be_vk.adam`](adam.md) |
 | `quant` | `module` | [`smll_be_vk.quant`](quant.md) |
+| `norm` | `module` | [`smll_be_vk.norm`](norm.md) |
 | `matrix_half_16x16x16` | `module` | [`smll_be_vk.matrix.half_16x16x16`](matrix/half_16x16x16.md) |
 | `matrix_half_16x8x16` | `module` | [`smll_be_vk.matrix.half_16x8x16`](matrix/half_16x8x16.md) |
 | `matrix_half_8x8x16` | `module` | [`smll_be_vk.matrix.half_8x8x16`](matrix/half_8x8x16.md) |
@@ -35,6 +36,7 @@ Version 0.10.0.
 | [`cooperative`](cooperative.md) | cooperative matrices of a device, which products of 16-bit operands run on where it has a size the shaders are built for |
 | [`device`](device.md) | independent Vulkan compute devices |
 | [`layout`](layout.md) | shared host and SPIR-V command encoding |
+| [`norm`](norm.md) | row normalization (RMSNorm and LayerNorm) with one workgroup of 256 invocations per row |
 | [`operand`](operand.md) | operands of a device command as every kernel sees them: their bindings, storage formats and positions |
 | [`pool`](pool.md) | maxima of windows and their gradient, one invocation for a few places |
 | [`quant`](quant.md) | tiled products with packed four-bit (symmetric or scale+min) and eight-bit weights |
