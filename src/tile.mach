@@ -1,18 +1,36 @@
 # tiled products, one workgroup per block of outputs
 #
-# both operands are staged a slab at a time through workgroup memory, in the blocking its pipeline is specialized to
+# non-aliased single-precision row-major (NN) products use dedicated double-buffered kernels with flat scalar A,
+# whole-vector f32x4 B (STS.128/LDS.128), u32x4 global loads, and a constant-bound inner K loop when the device
+# exposes at least 25.1 KiB of compute shared memory. all other layouts, precisions, integer products and smaller
+# devices share the generic blocked[T] entry point
 
 use smll_be_vk.bias.biased;
 use smll_be_vk.bias.term;
 use L: smll_be_vk.layout;
-use smll_be_vk.operand.barrier;
 use smll_be_vk.operand.group;
 use smll_be_vk.operand.lane;
+use smll_be_vk.operand.left;
 use smll_be_vk.operand.load;
+use smll_be_vk.operand.output;
+use smll_be_vk.operand.right;
 use smll_be_vk.operand.s;
+use smll_be_vk.operand.storage;
 use smll_be_vk.operand.store;
+use smll_be_vk.operand.store_real;
 
-# blocking of this pipeline, sized by the largest so storage fits every specialization
+rec Quads {
+    values: []u32x4;
+}
+
+#[gpu.storage(0, 0, "readonly")]
+var left_q:   Quads;
+#[gpu.storage(0, 1, "readonly")]
+var right_q:  Quads;
+#[gpu.storage(0, 2)]
+var output_q: Quads;
+
+# blocking of the generic product pipeline, sized by the largest so storage fits every specialization
 #[gpu.spec(0)]
 var block_m:  u32 = L.BLOCK_M;
 #[gpu.spec(1)]
@@ -24,26 +42,31 @@ var thread_m: u32 = L.THREAD_M;
 #[gpu.spec(4)]
 var thread_n: u32 = L.THREAD_N;
 
-val LOADS: u32 = L.BLOCK_M * L.BLOCK_K / L.THREADS;
+#[intrinsic("spirv", "core", "OpControlBarrier")]
+fun control_barrier(execution: u32, memory: u32, semantics: u32);
 
-# panel rows are padded so slab stores along the inner axis fall in distinct banks
-val PADDING: u32 = 4;
-val PANEL_A: u32 = L.BLOCK_M + PADDING;
-val PANEL_B: u32 = L.BLOCK_N + PADDING;
+val WORKGROUP:              u32 = 2;
+val SHARED_ACQUIRE_RELEASE: u32 = 0x108;
+val UNIT_ALPHA:             u32 = 0x3f800000;
+val LOADS:                  u32 = L.BLOCK_M * L.BLOCK_K / L.THREADS;
 
+# generic product layout inside panel_a (2 * 8 * 132 = 2112 <= 2176)
+val GEN_STRIDE: u32 = 132;
+val GEN_B_OFF:  u32 = L.BLOCK_K * GEN_STRIDE;
+
+# 25.1 KiB shared memory: flat scalar panel_a holds double-buffered A for NN (or both A and B for generic product),
+# whole-vector panel_b holds double-buffered B for NN with STS.128 writes and LDS.128 reads
 #[gpu.shared]
-var panel_a: [L.BLOCK_K * PANEL_A]u32;
+var panel_a: [2176]f32;
 #[gpu.shared]
-var panel_b: [L.BLOCK_K * PANEL_B]u32;
+var panel_b: [1024]f32x4;
 
-# operand slabs one invocation moves from storage into workgroup memory
 rec Slabs {
     a: [LOADS]u32;
     b: [LOADS]u32;
 }
 
-# read the slabs starting at inner element k into registers, zero beyond the operands.
-# contiguous operands load along their contiguous axis
+# read the slabs starting at inner element k into registers, zero beyond the operands
 #[relax("float-contract")]
 fun fetch[T](into: *Slabs, a: u32, b: u32, r0: u32, c0: u32, k: u32) {
     var t: u32 = 0;
@@ -76,7 +99,7 @@ fun fetch[T](into: *Slabs, a: u32, b: u32, r0: u32, c0: u32, k: u32) {
     }
 }
 
-# write fetched slabs into the panels, in the same placement fetch read them
+# write fetched slabs into flat scalar panel_a
 #[relax("float-contract")]
 fun stage(from: *Slabs) {
     var t: u32 = 0;
@@ -88,8 +111,8 @@ fun stage(from: *Slabs) {
             r  = n % block_m;
             kk = n / block_m;
         }
-        panel_a[kk * PANEL_A + r] = from.a[t];
-        t                         = t + 1;
+        panel_a[kk * GEN_STRIDE + r] = from.a[t]:~f32;
+        t                            = t + 1;
     }
     t = 0;
     for (t < block_k * block_n / L.THREADS) {
@@ -100,8 +123,8 @@ fun stage(from: *Slabs) {
             c  = n / block_k;
             kk = n % block_k;
         }
-        panel_b[kk * PANEL_B + c] = from.b[t];
-        t                         = t + 1;
+        panel_a[GEN_B_OFF + kk * GEN_STRIDE + c] = from.b[t]:~f32;
+        t                                        = t + 1;
     }
 }
 
@@ -125,9 +148,7 @@ fun lift[T](acc: *[L.THREAD_M * L.THREAD_N]T, first: u32) {
     }
 }
 
-# one output block of one batch. both operands are staged a slab at a time through workgroup memory, the next
-# slab loading into registers while the current one is multiplied, and each invocation accumulates a block of
-# outputs spread across the tile so neighbours read and write neighbours
+# generic tiled product for integer, mixed, half, bfloat, transposed and aliased operands
 #[relax("float-contract")]
 fun blocked[T]() {
     val tx: u32 = lane % (block_n / thread_n);
@@ -146,35 +167,35 @@ fun blocked[T]() {
     var k: u32 = 0;
     for (k < s.inner) {
         stage(?next);
-        barrier();
+        control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
         if (k + block_k < s.inner) { fetch[T](?next, a, b, r0, c0, k + block_k); }
 
         var kk: u32 = 0;
         for (kk < block_k) {
-            var left:  [L.THREAD_M]T;
-            var right: [L.THREAD_N]T;
-            var i:     u32 = 0;
+            var left_v:  [L.THREAD_M]T;
+            var right_v: [L.THREAD_N]T;
+            var i:       u32 = 0;
             for (i < thread_m) {
-                left[i] = panel_a[kk * PANEL_A + ty + i * (block_m / thread_m)]:~T;
-                i       = i + 1;
+                left_v[i] = panel_a[kk * GEN_STRIDE + ty + i * (block_m / thread_m)]:~T;
+                i         = i + 1;
             }
             var j: u32 = 0;
             for (j < thread_n) {
-                right[j] = panel_b[kk * PANEL_B + tx + j * (block_n / thread_n)]:~T;
-                j        = j + 1;
+                right_v[j] = panel_a[GEN_B_OFF + kk * GEN_STRIDE + tx + j * (block_n / thread_n)]:~T;
+                j          = j + 1;
             }
             i = 0;
             for (i < thread_m) {
                 j = 0;
                 for (j < thread_n) {
-                    acc[i * thread_n + j] = acc[i * thread_n + j] + left[i] * right[j];
+                    acc[i * thread_n + j] = acc[i * thread_n + j] + left_v[i] * right_v[j];
                     j                     = j + 1;
                 }
                 i = i + 1;
             }
             kk = kk + 1;
         }
-        barrier();
+        control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
         k = k + block_k;
     }
 
@@ -194,10 +215,540 @@ fun blocked[T]() {
     }
 }
 
+# non-inlined scalar fallback for unaligned or tail rows in gemm_nn epilogue
+#[relax("float-contract")]
+fun write_row_slow(y_base: u32, row: u32, col_base: u32, vec: f32x4, direct_y: u1) {
+    if (row >= s.d2) { ret; }
+    val row_off: u32 = y_base + row * s.y2;
+    if (direct_y) {
+        if (col_base < s.d3)     { output.values[row_off + col_base * s.y3] = vec[0]:~u32; }
+        if (col_base + 1 < s.d3) { output.values[row_off + (col_base + 1) * s.y3] = vec[1]:~u32; }
+        if (col_base + 2 < s.d3) { output.values[row_off + (col_base + 2) * s.y3] = vec[2]:~u32; }
+        if (col_base + 3 < s.d3) { output.values[row_off + (col_base + 3) * s.y3] = vec[3]:~u32; }
+        ret;
+    }
+    if (col_base < s.d3)     { store_real(row_off + col_base * s.y3, vec[0]); }
+    if (col_base + 1 < s.d3) { store_real(row_off + (col_base + 1) * s.y3, vec[1]); }
+    if (col_base + 2 < s.d3) { store_real(row_off + (col_base + 2) * s.y3, vec[2]); }
+    if (col_base + 3 < s.d3) { store_real(row_off + (col_base + 3) * s.y3, vec[3]); }
+}
+
+# double-buffered NN FP32 GEMM specialized by tile geometry (s.astep == 1 && s.b3 == 1)
+#[relax("float-contract")]
+fun gemm_nn($bm: u32, $bn: u32, $bk: u32, $tm: u32, $tn: u32) {
+    val tx:       u32 = lane & 15;
+    val ty:       u32 = lane >> 4;
+    val r0:       u32 = group[1] * bm;
+    val c0:       u32 = group[0] * bn;
+    val i0:       u32 = group[2] / s.d1;
+    val i1:       u32 = group[2] % s.d1;
+    val a_base:   u32 = s.a + i0 * s.a0 + i1 * s.a1;
+    val b_base:   u32 = s.b + i0 * s.b0 + i1 * s.b1;
+    val d2:       u32 = s.d2;
+    val d3:       u32 = s.d3;
+    val inner:    u32 = s.inner;
+    val a2:       u32 = s.a2;
+    val bstep:    u32 = s.bstep;
+    val a_stride: u32 = bm + 4;
+    val a_buf:    u32 = bk * a_stride;
+    val b_v4:     u32 = bn / 4;
+    val b_buf:    u32 = bk * b_v4;
+
+    val k_quads: u32 = bk / 4;
+    val ar:      u32 = lane / k_quads;
+    val ak0:     u32 = (lane % k_quads) * 4;
+    val a_act:   u1  = lane < bm * bk / 4;
+
+    val n_quads: u32 = bn / 4;
+    val bc_q:    u32 = lane % n_quads;
+    val bc0:     u32 = bc_q * 4;
+    val bk_i:    u32 = lane / n_quads;
+    val bk_step: u32 = L.THREADS / n_quads;
+
+    val full_aligned: u1 = ((a_base | a2 | b_base | bstep) & 3) == 0 && r0 + bm <= d2 && c0 + bn <= d3 && (inner & (bk - 1)) == 0;
+
+    var c00: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var c01: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var c10: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var c11: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var c20: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var c21: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var c30: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var c31: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var c40: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var c41: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var c50: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var c51: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var c60: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var c61: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var c70: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var c71: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+
+    if (inner > 0) {
+        if (full_aligned) {
+            var a_q:     u32   = (a_base + (r0 + ar) * a2 + ak0) >> 2;
+            var b_q:     u32   = (b_base + bk_i * bstep + c0 + bc0) >> 2;
+            val a_qstep: u32   = bk >> 2;
+            val b_qstep: u32   = (bk * bstep) >> 2;
+            var va:      f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+            var vb:      f32x4 = right_q.values[b_q]:~f32x4;
+            var vb1:     f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+            var b_q1:    u32   = 0;
+            $if (bk * bn / 4 > L.THREADS) {
+                b_q1 = b_q + ((bk_step * bstep) >> 2);
+                vb1  = right_q.values[b_q1]:~f32x4;
+                b_q1 = b_q1 + b_qstep;
+            }
+            b_q = b_q + b_qstep;
+            if (a_act) {
+                va                                 = left_q.values[a_q]:~f32x4;
+                a_q                                = a_q + a_qstep;
+                panel_a[ak0 * a_stride + ar]       = va[0];
+                panel_a[(ak0 + 1) * a_stride + ar] = va[1];
+                panel_a[(ak0 + 2) * a_stride + ar] = va[2];
+                panel_a[(ak0 + 3) * a_stride + ar] = va[3];
+            }
+            panel_b[bk_i * b_v4 + bc_q] = vb;
+            $if (bk * bn / 4 > L.THREADS) {
+                panel_b[(bk_i + bk_step) * b_v4 + bc_q] = vb1;
+            }
+            control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+
+            val ty4: u32 = ty * 4;
+            var buf: u32 = 0;
+            var k:   u32 = 0;
+            for (k < inner) {
+                val nk:       u32 = k + bk;
+                val has_next: u1  = nk < inner;
+
+                # issue next slab vector loads before computing current slab FMAs
+                if (has_next) {
+                    if (a_act) {
+                        va  = left_q.values[a_q]:~f32x4;
+                        a_q = a_q + a_qstep;
+                    }
+                    vb  = right_q.values[b_q]:~f32x4;
+                    b_q = b_q + b_qstep;
+                    $if (bk * bn / 4 > L.THREADS) {
+                        vb1  = right_q.values[b_q1]:~f32x4;
+                        b_q1 = b_q1 + b_qstep;
+                    }
+                }
+
+                var a_cur: u32 = buf * a_buf + ty4;
+                var b_cur: u32 = buf * b_buf + tx;
+                var kk:    u32 = 0;
+                for (kk < bk) {
+                    val a0:  f32   = panel_a[a_cur];
+                    val a1:  f32   = panel_a[a_cur + 1];
+                    val a2v: f32   = panel_a[a_cur + 2];
+                    val a3:  f32   = panel_a[a_cur + 3];
+                    val b0:  f32x4 = panel_b[b_cur];
+                    val s0:  f32x4 = f32x4{a0, a0, a0, a0};
+                    val s1:  f32x4 = f32x4{a1, a1, a1, a1};
+                    val s2:  f32x4 = f32x4{a2v, a2v, a2v, a2v};
+                    val s3:  f32x4 = f32x4{a3, a3, a3, a3};
+                    c00 = c00 + s0 * b0;
+                    c10 = c10 + s1 * b0;
+                    c20 = c20 + s2 * b0;
+                    c30 = c30 + s3 * b0;
+                    $if (tn == 8) {
+                        val b1: f32x4 = panel_b[b_cur + 16];
+                        c01 = c01 + s0 * b1;
+                        c11 = c11 + s1 * b1;
+                        c21 = c21 + s2 * b1;
+                        c31 = c31 + s3 * b1;
+                        $if (tm == 8) {
+                            val a4: f32   = panel_a[a_cur + 64];
+                            val a5: f32   = panel_a[a_cur + 65];
+                            val a6: f32   = panel_a[a_cur + 66];
+                            val a7: f32   = panel_a[a_cur + 67];
+                            val s4: f32x4 = f32x4{a4, a4, a4, a4};
+                            val s5: f32x4 = f32x4{a5, a5, a5, a5};
+                            val s6: f32x4 = f32x4{a6, a6, a6, a6};
+                            val s7: f32x4 = f32x4{a7, a7, a7, a7};
+                            c40 = c40 + s4 * b0;
+                            c41 = c41 + s4 * b1;
+                            c50 = c50 + s5 * b0;
+                            c51 = c51 + s5 * b1;
+                            c60 = c60 + s6 * b0;
+                            c61 = c61 + s6 * b1;
+                            c70 = c70 + s7 * b0;
+                            c71 = c71 + s7 * b1;
+                        }
+                    }
+                    a_cur = a_cur + a_stride;
+                    b_cur = b_cur + b_v4;
+                    kk    = kk + 1;
+                }
+
+                if (has_next) {
+                    val nbuf:   u32 = 1 - buf;
+                    val na_off: u32 = nbuf * a_buf;
+                    val nb_off: u32 = nbuf * b_buf;
+                    if (a_act) {
+                        panel_a[na_off + ak0 * a_stride + ar]       = va[0];
+                        panel_a[na_off + (ak0 + 1) * a_stride + ar] = va[1];
+                        panel_a[na_off + (ak0 + 2) * a_stride + ar] = va[2];
+                        panel_a[na_off + (ak0 + 3) * a_stride + ar] = va[3];
+                    }
+                    panel_b[nb_off + bk_i * b_v4 + bc_q] = vb;
+                    $if (bk * bn / 4 > L.THREADS) {
+                        panel_b[nb_off + (bk_i + bk_step) * b_v4 + bc_q] = vb1;
+                    }
+                    control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+                    buf = nbuf;
+                }
+                k = nk;
+            }
+        }
+        or {
+            val a_row_g: u32   = r0 + ar;
+            val b_col_g: u32   = c0 + bc0;
+            var va:      f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+            var vb:      f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+            var vb1:     f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+
+            if (a_act) {
+                var x0: f32 = 0.0;
+                var x1: f32 = 0.0;
+                var x2: f32 = 0.0;
+                var x3: f32 = 0.0;
+                if (a_row_g < d2) {
+                    val row_p: u32 = a_base + a_row_g * a2 + ak0;
+                    if (ak0 < inner)     { x0 = left.values[row_p]:~f32; }
+                    if (ak0 + 1 < inner) { x1 = left.values[row_p + 1]:~f32; }
+                    if (ak0 + 2 < inner) { x2 = left.values[row_p + 2]:~f32; }
+                    if (ak0 + 3 < inner) { x3 = left.values[row_p + 3]:~f32; }
+                }
+                va                                 = f32x4{x0, x1, x2, x3};
+                panel_a[ak0 * a_stride + ar]       = va[0];
+                panel_a[(ak0 + 1) * a_stride + ar] = va[1];
+                panel_a[(ak0 + 2) * a_stride + ar] = va[2];
+                panel_a[(ak0 + 3) * a_stride + ar] = va[3];
+            }
+            {
+                var x0: f32 = 0.0;
+                var x1: f32 = 0.0;
+                var x2: f32 = 0.0;
+                var x3: f32 = 0.0;
+                if (bk_i < inner) {
+                    val row_p: u32 = b_base + bk_i * bstep + b_col_g;
+                    if (b_col_g < d3)     { x0 = right.values[row_p]:~f32; }
+                    if (b_col_g + 1 < d3) { x1 = right.values[row_p + 1]:~f32; }
+                    if (b_col_g + 2 < d3) { x2 = right.values[row_p + 2]:~f32; }
+                    if (b_col_g + 3 < d3) { x3 = right.values[row_p + 3]:~f32; }
+                }
+                vb                          = f32x4{x0, x1, x2, x3};
+                panel_b[bk_i * b_v4 + bc_q] = vb;
+            }
+            $if (bk * bn / 4 > L.THREADS) {
+                var x0: f32 = 0.0;
+                var x1: f32 = 0.0;
+                var x2: f32 = 0.0;
+                var x3: f32 = 0.0;
+                if (bk_i + bk_step < inner) {
+                    val row_p: u32 = b_base + (bk_i + bk_step) * bstep + b_col_g;
+                    if (b_col_g < d3)     { x0 = right.values[row_p]:~f32; }
+                    if (b_col_g + 1 < d3) { x1 = right.values[row_p + 1]:~f32; }
+                    if (b_col_g + 2 < d3) { x2 = right.values[row_p + 2]:~f32; }
+                    if (b_col_g + 3 < d3) { x3 = right.values[row_p + 3]:~f32; }
+                }
+                vb1                                     = f32x4{x0, x1, x2, x3};
+                panel_b[(bk_i + bk_step) * b_v4 + bc_q] = vb1;
+            }
+            control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+
+            val ty4: u32 = ty * 4;
+            var buf: u32 = 0;
+            var k:   u32 = 0;
+            for (k < inner) {
+                val nk:       u32 = k + bk;
+                val has_next: u1  = nk < inner;
+
+                if (has_next) {
+                    if (a_act) {
+                        var x0:   f32 = 0.0;
+                        var x1:   f32 = 0.0;
+                        var x2:   f32 = 0.0;
+                        var x3:   f32 = 0.0;
+                        val ak_n: u32 = nk + ak0;
+                        if (a_row_g < d2) {
+                            val row_p: u32 = a_base + a_row_g * a2 + ak_n;
+                            if (ak_n < inner)     { x0 = left.values[row_p]:~f32; }
+                            if (ak_n + 1 < inner) { x1 = left.values[row_p + 1]:~f32; }
+                            if (ak_n + 2 < inner) { x2 = left.values[row_p + 2]:~f32; }
+                            if (ak_n + 3 < inner) { x3 = left.values[row_p + 3]:~f32; }
+                        }
+                        va = f32x4{x0, x1, x2, x3};
+                    }
+                    {
+                        var x0:   f32 = 0.0;
+                        var x1:   f32 = 0.0;
+                        var x2:   f32 = 0.0;
+                        var x3:   f32 = 0.0;
+                        val bk_n: u32 = nk + bk_i;
+                        if (bk_n < inner) {
+                            val row_p: u32 = b_base + bk_n * bstep + b_col_g;
+                            if (b_col_g < d3)     { x0 = right.values[row_p]:~f32; }
+                            if (b_col_g + 1 < d3) { x1 = right.values[row_p + 1]:~f32; }
+                            if (b_col_g + 2 < d3) { x2 = right.values[row_p + 2]:~f32; }
+                            if (b_col_g + 3 < d3) { x3 = right.values[row_p + 3]:~f32; }
+                        }
+                        vb = f32x4{x0, x1, x2, x3};
+                    }
+                    $if (bk * bn / 4 > L.THREADS) {
+                        var x0:    f32 = 0.0;
+                        var x1:    f32 = 0.0;
+                        var x2:    f32 = 0.0;
+                        var x3:    f32 = 0.0;
+                        val bk_n1: u32 = nk + bk_i + bk_step;
+                        if (bk_n1 < inner) {
+                            val row_p: u32 = b_base + bk_n1 * bstep + b_col_g;
+                            if (b_col_g < d3)     { x0 = right.values[row_p]:~f32; }
+                            if (b_col_g + 1 < d3) { x1 = right.values[row_p + 1]:~f32; }
+                            if (b_col_g + 2 < d3) { x2 = right.values[row_p + 2]:~f32; }
+                            if (b_col_g + 3 < d3) { x3 = right.values[row_p + 3]:~f32; }
+                        }
+                        vb1 = f32x4{x0, x1, x2, x3};
+                    }
+                }
+
+                var a_cur: u32 = buf * a_buf + ty4;
+                var b_cur: u32 = buf * b_buf + tx;
+                var kk:    u32 = 0;
+                for (kk < bk) {
+                    val a0:  f32   = panel_a[a_cur];
+                    val a1:  f32   = panel_a[a_cur + 1];
+                    val a2v: f32   = panel_a[a_cur + 2];
+                    val a3:  f32   = panel_a[a_cur + 3];
+                    val b0:  f32x4 = panel_b[b_cur];
+                    val s0:  f32x4 = f32x4{a0, a0, a0, a0};
+                    val s1:  f32x4 = f32x4{a1, a1, a1, a1};
+                    val s2:  f32x4 = f32x4{a2v, a2v, a2v, a2v};
+                    val s3:  f32x4 = f32x4{a3, a3, a3, a3};
+                    c00 = c00 + s0 * b0;
+                    c10 = c10 + s1 * b0;
+                    c20 = c20 + s2 * b0;
+                    c30 = c30 + s3 * b0;
+                    $if (tn == 8) {
+                        val b1: f32x4 = panel_b[b_cur + 16];
+                        c01 = c01 + s0 * b1;
+                        c11 = c11 + s1 * b1;
+                        c21 = c21 + s2 * b1;
+                        c31 = c31 + s3 * b1;
+                        $if (tm == 8) {
+                            val a4: f32   = panel_a[a_cur + 64];
+                            val a5: f32   = panel_a[a_cur + 65];
+                            val a6: f32   = panel_a[a_cur + 66];
+                            val a7: f32   = panel_a[a_cur + 67];
+                            val s4: f32x4 = f32x4{a4, a4, a4, a4};
+                            val s5: f32x4 = f32x4{a5, a5, a5, a5};
+                            val s6: f32x4 = f32x4{a6, a6, a6, a6};
+                            val s7: f32x4 = f32x4{a7, a7, a7, a7};
+                            c40 = c40 + s4 * b0;
+                            c41 = c41 + s4 * b1;
+                            c50 = c50 + s5 * b0;
+                            c51 = c51 + s5 * b1;
+                            c60 = c60 + s6 * b0;
+                            c61 = c61 + s6 * b1;
+                            c70 = c70 + s7 * b0;
+                            c71 = c71 + s7 * b1;
+                        }
+                    }
+                    a_cur = a_cur + a_stride;
+                    b_cur = b_cur + b_v4;
+                    kk    = kk + 1;
+                }
+
+                if (has_next) {
+                    val nbuf:   u32 = 1 - buf;
+                    val na_off: u32 = nbuf * a_buf;
+                    val nb_off: u32 = nbuf * b_buf;
+                    if (a_act) {
+                        panel_a[na_off + ak0 * a_stride + ar]       = va[0];
+                        panel_a[na_off + (ak0 + 1) * a_stride + ar] = va[1];
+                        panel_a[na_off + (ak0 + 2) * a_stride + ar] = va[2];
+                        panel_a[na_off + (ak0 + 3) * a_stride + ar] = va[3];
+                    }
+                    panel_b[nb_off + bk_i * b_v4 + bc_q] = vb;
+                    $if (bk * bn / 4 > L.THREADS) {
+                        panel_b[nb_off + (bk_i + bk_step) * b_v4 + bc_q] = vb1;
+                    }
+                    control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+                    buf = nbuf;
+                }
+                k = nk;
+            }
+        }
+    }
+
+    val row0: u32 = r0 + ty * 4;
+    if (biased()) {
+        val bias_base: u32 = i0 * d2;
+        if (row0 < d2) {
+            val xv: f32   = term(bias_base + row0);
+            val x4: f32x4 = f32x4{xv, xv, xv, xv};
+            c00 = c00 + x4;
+            $if (tn == 8) { c01 = c01 + x4; }
+        }
+        if (row0 + 1 < d2) {
+            val xv: f32   = term(bias_base + row0 + 1);
+            val x4: f32x4 = f32x4{xv, xv, xv, xv};
+            c10 = c10 + x4;
+            $if (tn == 8) { c11 = c11 + x4; }
+        }
+        if (row0 + 2 < d2) {
+            val xv: f32   = term(bias_base + row0 + 2);
+            val x4: f32x4 = f32x4{xv, xv, xv, xv};
+            c20 = c20 + x4;
+            $if (tn == 8) { c21 = c21 + x4; }
+        }
+        if (row0 + 3 < d2) {
+            val xv: f32   = term(bias_base + row0 + 3);
+            val x4: f32x4 = f32x4{xv, xv, xv, xv};
+            c30 = c30 + x4;
+            $if (tn == 8) { c31 = c31 + x4; }
+        }
+        $if (tm == 8) {
+            if (row0 + 64 < d2) {
+                val xv: f32   = term(bias_base + row0 + 64);
+                val x4: f32x4 = f32x4{xv, xv, xv, xv};
+                c40 = c40 + x4;
+                c41 = c41 + x4;
+            }
+            if (row0 + 65 < d2) {
+                val xv: f32   = term(bias_base + row0 + 65);
+                val x4: f32x4 = f32x4{xv, xv, xv, xv};
+                c50 = c50 + x4;
+                c51 = c51 + x4;
+            }
+            if (row0 + 66 < d2) {
+                val xv: f32   = term(bias_base + row0 + 66);
+                val x4: f32x4 = f32x4{xv, xv, xv, xv};
+                c60 = c60 + x4;
+                c61 = c61 + x4;
+            }
+            if (row0 + 67 < d2) {
+                val xv: f32   = term(bias_base + row0 + 67);
+                val x4: f32x4 = f32x4{xv, xv, xv, xv};
+                c70 = c70 + x4;
+                c71 = c71 + x4;
+            }
+        }
+    }
+
+    val y_base:   u32 = s.y + i0 * s.y0 + i1 * s.y1;
+    val direct_y: u1  = storage(L.Y) == L.SINGLE && s.beta == 0 && s.alpha == UNIT_ALPHA;
+    val direct_q: u1  = direct_y && s.y3 == 1 && ((y_base + c0) & 3) == 0 && (s.y2 & 3) == 0;
+    val col0:     u32 = c0 + tx * 4;
+    if (direct_q && row0 + 4 <= d2 && col0 + 4 <= d3) {
+        val yp: u32 = y_base + row0 * s.y2 + col0;
+        output_q.values[yp >> 2]              = c00:~u32x4;
+        output_q.values[(yp + s.y2) >> 2]     = c10:~u32x4;
+        output_q.values[(yp + 2 * s.y2) >> 2] = c20:~u32x4;
+        output_q.values[(yp + 3 * s.y2) >> 2] = c30:~u32x4;
+        $if (tn == 8) {
+            val col1: u32 = col0 + 64;
+            if (col1 + 4 <= d3) {
+                val yp1: u32 = yp + 64;
+                output_q.values[yp1 >> 2]              = c01:~u32x4;
+                output_q.values[(yp1 + s.y2) >> 2]     = c11:~u32x4;
+                output_q.values[(yp1 + 2 * s.y2) >> 2] = c21:~u32x4;
+                output_q.values[(yp1 + 3 * s.y2) >> 2] = c31:~u32x4;
+            }
+            or {
+                write_row_slow(y_base, row0, col1, c01, direct_y);
+                write_row_slow(y_base, row0 + 1, col1, c11, direct_y);
+                write_row_slow(y_base, row0 + 2, col1, c21, direct_y);
+                write_row_slow(y_base, row0 + 3, col1, c31, direct_y);
+            }
+        }
+        $if (tm == 8) {
+            val col2: u32 = col0 + 64;
+            if (row0 + 68 <= d2) {
+                val yp2: u32 = y_base + (row0 + 64) * s.y2 + col0;
+                output_q.values[yp2 >> 2]              = c40:~u32x4;
+                output_q.values[(yp2 + s.y2) >> 2]     = c50:~u32x4;
+                output_q.values[(yp2 + 2 * s.y2) >> 2] = c60:~u32x4;
+                output_q.values[(yp2 + 3 * s.y2) >> 2] = c70:~u32x4;
+                if (col2 + 4 <= d3) {
+                    val yp3: u32 = yp2 + 64;
+                    output_q.values[yp3 >> 2]              = c41:~u32x4;
+                    output_q.values[(yp3 + s.y2) >> 2]     = c51:~u32x4;
+                    output_q.values[(yp3 + 2 * s.y2) >> 2] = c61:~u32x4;
+                    output_q.values[(yp3 + 3 * s.y2) >> 2] = c71:~u32x4;
+                }
+                or {
+                    write_row_slow(y_base, row0 + 64, col2, c41, direct_y);
+                    write_row_slow(y_base, row0 + 65, col2, c51, direct_y);
+                    write_row_slow(y_base, row0 + 66, col2, c61, direct_y);
+                    write_row_slow(y_base, row0 + 67, col2, c71, direct_y);
+                }
+            }
+            or {
+                write_row_slow(y_base, row0 + 64, col0, c40, direct_y);
+                write_row_slow(y_base, row0 + 65, col0, c50, direct_y);
+                write_row_slow(y_base, row0 + 66, col0, c60, direct_y);
+                write_row_slow(y_base, row0 + 67, col0, c70, direct_y);
+                write_row_slow(y_base, row0 + 64, col2, c41, direct_y);
+                write_row_slow(y_base, row0 + 65, col2, c51, direct_y);
+                write_row_slow(y_base, row0 + 66, col2, c61, direct_y);
+                write_row_slow(y_base, row0 + 67, col2, c71, direct_y);
+            }
+        }
+    }
+    or {
+        write_row_slow(y_base, row0, col0, c00, direct_y);
+        write_row_slow(y_base, row0 + 1, col0, c10, direct_y);
+        write_row_slow(y_base, row0 + 2, col0, c20, direct_y);
+        write_row_slow(y_base, row0 + 3, col0, c30, direct_y);
+        $if (tn == 8) {
+            val col1: u32 = col0 + 64;
+            write_row_slow(y_base, row0, col1, c01, direct_y);
+            write_row_slow(y_base, row0 + 1, col1, c11, direct_y);
+            write_row_slow(y_base, row0 + 2, col1, c21, direct_y);
+            write_row_slow(y_base, row0 + 3, col1, c31, direct_y);
+        }
+        $if (tm == 8) {
+            val col2: u32 = col0 + 64;
+            write_row_slow(y_base, row0 + 64, col0, c40, direct_y);
+            write_row_slow(y_base, row0 + 65, col0, c50, direct_y);
+            write_row_slow(y_base, row0 + 66, col0, c60, direct_y);
+            write_row_slow(y_base, row0 + 67, col0, c70, direct_y);
+            write_row_slow(y_base, row0 + 64, col2, c41, direct_y);
+            write_row_slow(y_base, row0 + 65, col2, c51, direct_y);
+            write_row_slow(y_base, row0 + 66, col2, c61, direct_y);
+            write_row_slow(y_base, row0 + 67, col2, c71, direct_y);
+        }
+    }
+}
+
 #[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.THREADS, 1, 1)]
 fun product() {
     if (s.number == L.INTEGER) { blocked[i32](); }
     or                         { blocked[f32](); }
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun large_nn() {
+    gemm_nn(128, 128, 8, 8, 8);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun broad_nn() {
+    gemm_nn(64, 128, 16, 4, 8);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun small_nn() {
+    gemm_nn(64, 64, 16, 4, 4);
 }

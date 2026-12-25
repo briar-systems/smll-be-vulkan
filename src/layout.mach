@@ -48,13 +48,24 @@ pub val QUANT_SMALL_SPLIT:  Blocking = Blocking{m: 16, n: 64, k: 32, rows: 2, co
 pub val NORM_RMS:   Blocking = Blocking{m: 0};
 pub val NORM_LAYER: Blocking = Blocking{m: 1};
 
-# blockings of a sweep, by maps and places
-pub val BROAD:  Blocking = Blocking{m: 64, n: 128, k: 8, rows: 8, cols: 4};
-pub val NARROW: Blocking = Blocking{m: 32, n: 128, k: 8, rows: 4, cols: 4};
+# specialization of winograd.mach output stage (bias selected via spec id 6)
+pub val WINOGRAD: Blocking = Blocking{};
 
-pub val LARGE_DEEP:  Blocking = Blocking{m: 128, n: 128, k: 8, rows: 8, cols: 8, deep: 1};
-pub val BROAD_DEEP:  Blocking = Blocking{m: 64, n: 128, k: 8, rows: 8, cols: 4, deep: 1};
-pub val NARROW_DEEP: Blocking = Blocking{m: 32, n: 128, k: 8, rows: 4, cols: 4, deep: 1};
+# blockings of a sweep, by maps and places
+pub val BROAD:      Blocking = Blocking{m: 64, n: 128, k: 8, rows: 4, cols: 8};
+pub val MEDIUM:     Blocking = Blocking{m: 64, n: 64, k: 16, rows: 4, cols: 4};
+pub val NARROW:     Blocking = Blocking{m: 32, n: 128, k: 8, rows: 2, cols: 8};
+pub val CONV_SMALL: Blocking = Blocking{m: 32, n: 64, k: 16, rows: 2, cols: 4};
+pub val SLIM:       Blocking = Blocking{m: 16, n: 128, k: 8, rows: 1, cols: 8};
+pub val TINY:       Blocking = Blocking{m: 16, n: 32, k: 16, rows: 1, cols: 2};
+
+pub val LARGE_DEEP:      Blocking = Blocking{m: 128, n: 128, k: 8, rows: 8, cols: 8, deep: 1};
+pub val BROAD_DEEP:      Blocking = Blocking{m: 64, n: 128, k: 8, rows: 4, cols: 8, deep: 1};
+pub val MEDIUM_DEEP:     Blocking = Blocking{m: 64, n: 64, k: 16, rows: 4, cols: 4, deep: 1};
+pub val NARROW_DEEP:     Blocking = Blocking{m: 32, n: 128, k: 8, rows: 2, cols: 8, deep: 1};
+pub val CONV_SMALL_DEEP: Blocking = Blocking{m: 32, n: 64, k: 16, rows: 2, cols: 4, deep: 1};
+pub val SLIM_DEEP:       Blocking = Blocking{m: 16, n: 128, k: 8, rows: 1, cols: 8, deep: 1};
+pub val TINY_DEEP:       Blocking = Blocking{m: 16, n: 32, k: 16, rows: 1, cols: 2, deep: 1};
 
 # maps of an untiled sweep's invocation, which uses no other field except deep for summing a tap's channels first
 pub val SINGLY:      Blocking = Blocking{m: 1};

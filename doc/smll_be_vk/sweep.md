@@ -27,19 +27,27 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
 | `LARGE` | `u32` | `0` | kernels of a sweep, in the order of their pipelines |
-| `BROAD` | `u32` | `1` | tiled, many maps |
-| `NARROW` | `u32` | `2` | tiled, some maps |
-| `LARGE_DEEP` | `u32` | `3` | the tiled ones again, staging the source along the contraction |
-| `BROAD_DEEP` | `u32` | `4` |  |
-| `NARROW_DEEP` | `u32` | `5` |  |
-| `FEWER` | `u32` | `6` | untiled, few maps |
-| `SINGLY` | `u32` | `7` | untiled, one map |
-| `MAXIMA` | `u32` | `8` | untiled, windows without weights |
-| `MEASURED` | `u32` | `9` |  |
-| `GIVEN` | `u32` | `10` |  |
-| `FEWER_DEEP` | `u32` | `11` | untiled, few maps, channels of a tap summed first |
-| `SINGLY_DEEP` | `u32` | `12` | untiled, one map, channels of a tap summed first |
-| `KERNELS` | `u32` | `13` |  |
+| `BROAD` | `u32` | `1` | tiled, 64x128x8 |
+| `MEDIUM` | `u32` | `2` | tiled, 64x64x16 |
+| `NARROW` | `u32` | `3` | tiled, 32x128x8 |
+| `SMALL` | `u32` | `4` | tiled, 32x64x16 |
+| `SLIM` | `u32` | `5` | tiled, 16x128x8 |
+| `TINY` | `u32` | `6` | tiled, 16x32x16 |
+| `LARGE_DEEP` | `u32` | `7` | the tiled ones again, staging the source along the contraction |
+| `BROAD_DEEP` | `u32` | `8` |  |
+| `MEDIUM_DEEP` | `u32` | `9` |  |
+| `NARROW_DEEP` | `u32` | `10` |  |
+| `SMALL_DEEP` | `u32` | `11` |  |
+| `SLIM_DEEP` | `u32` | `12` |  |
+| `TINY_DEEP` | `u32` | `13` |  |
+| `FEWER` | `u32` | `14` | untiled, few maps |
+| `SINGLY` | `u32` | `15` | untiled, one map |
+| `MAXIMA` | `u32` | `16` | untiled, windows without weights |
+| `MEASURED` | `u32` | `17` |  |
+| `GIVEN` | `u32` | `18` |  |
+| `FEWER_DEEP` | `u32` | `19` | untiled, few maps, channels of a tap summed first |
+| `SINGLY_DEEP` | `u32` | `20` | untiled, one map, channels of a tap summed first |
+| `KERNELS` | `u32` | `21` |  |
 | `HELD` | `usize` | `33554432` | words of scratch held at once at most, 128 MiB of them |
 
 ## Types

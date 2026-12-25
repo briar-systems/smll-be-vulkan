@@ -41,11 +41,20 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `QUANT_SMALL_SPLIT` | `Blocking` | `Blocking{...}` |  |
 | `NORM_RMS` | `Blocking` | `Blocking{...}` | specialization of norm.mach selecting rms (0) or centered layer (1) normalization |
 | `NORM_LAYER` | `Blocking` | `Blocking{...}` |  |
+| `WINOGRAD` | `Blocking` | `Blocking{...}` | specialization of winograd.mach output stage (bias selected via spec id 6) |
 | `BROAD` | `Blocking` | `Blocking{...}` | blockings of a sweep, by maps and places |
+| `MEDIUM` | `Blocking` | `Blocking{...}` |  |
 | `NARROW` | `Blocking` | `Blocking{...}` |  |
+| `CONV_SMALL` | `Blocking` | `Blocking{...}` |  |
+| `SLIM` | `Blocking` | `Blocking{...}` |  |
+| `TINY` | `Blocking` | `Blocking{...}` |  |
 | `LARGE_DEEP` | `Blocking` | `Blocking{...}` |  |
 | `BROAD_DEEP` | `Blocking` | `Blocking{...}` |  |
+| `MEDIUM_DEEP` | `Blocking` | `Blocking{...}` |  |
 | `NARROW_DEEP` | `Blocking` | `Blocking{...}` |  |
+| `CONV_SMALL_DEEP` | `Blocking` | `Blocking{...}` |  |
+| `SLIM_DEEP` | `Blocking` | `Blocking{...}` |  |
+| `TINY_DEEP` | `Blocking` | `Blocking{...}` |  |
 | `SINGLY` | `Blocking` | `Blocking{...}` | maps of an untiled sweep's invocation, which uses no other field except deep for summing a tap's channels first |
 | `FEWER` | `Blocking` | `Blocking{...}` |  |
 | `SINGLY_DEEP` | `Blocking` | `Blocking{...}` |  |

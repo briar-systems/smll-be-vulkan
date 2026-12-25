@@ -6,20 +6,28 @@ use L: smll_be_vk.layout;
 use std.types.size.usize;
 
 # kernels of a sweep, in the order of their pipelines
-pub val LARGE:       u32 = 0;  # tiled, most maps
-pub val BROAD:       u32 = 1;  # tiled, many maps
-pub val NARROW:      u32 = 2;  # tiled, some maps
-pub val LARGE_DEEP:  u32 = 3;  # the tiled ones again, staging the source along the contraction
-pub val BROAD_DEEP:  u32 = 4;
-pub val NARROW_DEEP: u32 = 5;
-pub val FEWER:       u32 = 6;  # untiled, few maps
-pub val SINGLY:      u32 = 7;  # untiled, one map
-pub val MAXIMA:      u32 = 8;  # untiled, windows without weights
-pub val MEASURED:    u32 = 9;
-pub val GIVEN:       u32 = 10;
-pub val FEWER_DEEP:  u32 = 11;  # untiled, few maps, channels of a tap summed first
-pub val SINGLY_DEEP: u32 = 12;  # untiled, one map, channels of a tap summed first
-pub val KERNELS:     u32 = 13;
+pub val LARGE:       u32 = 0;  # tiled, 128x128x8
+pub val BROAD:       u32 = 1;  # tiled, 64x128x8
+pub val MEDIUM:      u32 = 2;  # tiled, 64x64x16
+pub val NARROW:      u32 = 3;  # tiled, 32x128x8
+pub val SMALL:       u32 = 4;  # tiled, 32x64x16
+pub val SLIM:        u32 = 5;  # tiled, 16x128x8
+pub val TINY:        u32 = 6;  # tiled, 16x32x16
+pub val LARGE_DEEP:  u32 = 7;  # the tiled ones again, staging the source along the contraction
+pub val BROAD_DEEP:  u32 = 8;
+pub val MEDIUM_DEEP: u32 = 9;
+pub val NARROW_DEEP: u32 = 10;
+pub val SMALL_DEEP:  u32 = 11;
+pub val SLIM_DEEP:   u32 = 12;
+pub val TINY_DEEP:   u32 = 13;
+pub val FEWER:       u32 = 14;  # untiled, few maps
+pub val SINGLY:      u32 = 15;  # untiled, one map
+pub val MAXIMA:      u32 = 16;  # untiled, windows without weights
+pub val MEASURED:    u32 = 17;
+pub val GIVEN:       u32 = 18;
+pub val FEWER_DEEP:  u32 = 19;  # untiled, few maps, channels of a tap summed first
+pub val SINGLY_DEEP: u32 = 20;  # untiled, one map, channels of a tap summed first
+pub val KERNELS:     u32 = 21;
 
 # most maps, or places, that are not worth a tile
 val FEW: usize = 8;
@@ -28,7 +36,7 @@ val FEW: usize = 8;
 val BUSY: usize = 256;
 
 # least contracted elements worth a chunk of their own, for a workgroup of tiles and for an invocation without
-val LEAST_TILED: usize = 1024;
+val LEAST_TILED: usize = 256;
 val LEAST:       usize = 64;
 
 # most contracted elements of one workgroup, so none runs long
@@ -281,23 +289,60 @@ pub fun plan(c: *B.Command, mode: Mode, k: *B.Convolution, wide: usize, p: *Plan
     var places: usize = L.RUN::usize;
     var held:   usize = L.GROUP::usize;
     var worth:  usize = LEAST;
+    var slab:   usize = L.BLOCK_K::usize;
     p.kernel = SINGLY;
     if (s.maps::usize > FEW && area > FEW) {
-        var tile: *L.Blocking = ?L.NARROW;
-        p.kernel = NARROW;
-        if (s.maps >= L.LARGE.m) {
-            tile     = ?L.LARGE;
-            p.kernel = LARGE;
+        var tile: *L.Blocking = ?L.LARGE;
+        if (s.maps <= 16) {
+            if (area <= 64) {
+                tile     = ?L.TINY;
+                p.kernel = TINY;
+            }
+            or {
+                tile     = ?L.SLIM;
+                p.kernel = SLIM;
+            }
         }
-        or (s.maps > L.NARROW.m) {
-            tile     = ?L.BROAD;
-            p.kernel = BROAD;
+        or (s.maps <= 32) {
+            if (area <= 512 || apart * ceil(s.maps::usize, 32) * ceil(area, 128) < 128) {
+                tile     = ?L.CONV_SMALL;
+                p.kernel = SMALL;
+            }
+            or {
+                tile     = ?L.NARROW;
+                p.kernel = NARROW;
+            }
+        }
+        or (s.maps < 128) {
+            if (apart * ceil(s.maps::usize, 64) * ceil(area, 128) < 64) {
+                tile     = ?L.MEDIUM;
+                p.kernel = MEDIUM;
+            }
+            or {
+                tile     = ?L.BROAD;
+                p.kernel = BROAD;
+            }
+        }
+        or {
+            if (apart * ceil(s.maps::usize, 128) * ceil(area, 128) >= 80) {
+                tile     = ?L.LARGE;
+                p.kernel = LARGE;
+            }
+            or (apart * ceil(s.maps::usize, 64) * ceil(area, 128) >= 48) {
+                tile     = ?L.BROAD;
+                p.kernel = BROAD;
+            }
+            or {
+                tile     = ?L.MEDIUM;
+                p.kernel = MEDIUM;
+            }
         }
 
         # the places of a filter are its few taps, so the source lies along the contraction
         if (sel mode.conv_filter) { p.kernel = p.kernel + LARGE_DEEP; }
         maps   = tile.m::usize;
         places = tile.n::usize;
+        slab   = tile.k::usize;
         held   = 1;
         worth  = LEAST_TILED;
     }
@@ -325,7 +370,6 @@ pub fun plan(c: *B.Command, mode: Mode, k: *B.Convolution, wide: usize, p: *Plan
     if (pooling(mode)) { parts = shares(c, mode, inner, parts, wide); }
 
     # whole slabs, but for the last
-    val slab:  usize = L.BLOCK_K::usize;
     val chunk: usize = ceil(ceil(inner, parts), slab) * slab;
     parts = ceil(inner, chunk);
     var chunks: usize = parts;
@@ -672,8 +716,8 @@ fun covers(mode: Mode, k: *B.Convolution, inner: usize, kernel: u32) u1 {
 test plan__divides_long_contractions {
     var k: B.Convolution = B.Convolution{batch: 16, groups: 1, inputs: 512, outputs: 512, height: 7, width: 7, taps_y: 3, taps_x: 3,
         rows: 7, cols: 7, stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 1, left: 1};
-    if (!covers(Mode.conv_output{}, ?k, 512 * 9, LARGE))      { ret 1; }
-    if (!covers(Mode.conv_image{}, ?k, 512 * 9, LARGE))       { ret 2; }
+    if (!covers(Mode.conv_output{}, ?k, 512 * 9, BROAD))      { ret 1; }
+    if (!covers(Mode.conv_image{}, ?k, 512 * 9, BROAD))       { ret 2; }
     if (!covers(Mode.conv_filter{}, ?k, 16 * 49, LARGE_DEEP)) { ret 3; }
 
     # so many partial sums of these filters would not fit at once
@@ -689,6 +733,23 @@ test plan__divides_long_contractions {
     k.outputs = 1;
     if (!covers(Mode.conv_output{}, ?k, 9, SINGLY))                { ret 5; }
     if (!covers(Mode.conv_filter{}, ?k, 16 * 1024 * 1024, SINGLY)) { ret 6; }
+
+    # specialized shapes across small, slim, tiny and medium convolutions
+    val slim_k: B.Convolution = B.Convolution{batch: 16, groups: 1, inputs: 1, outputs: 16, height: 28, width: 28, taps_y: 5, taps_x: 5,
+        rows: 28, cols: 28, stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 2, left: 2};
+    if (!covers(Mode.conv_output{}, ?slim_k, 25, SLIM)) { ret 7; }
+
+    val tiny_k: B.Convolution = B.Convolution{batch: 128, groups: 1, inputs: 1, outputs: 16, height: 28, width: 28, taps_y: 5, taps_x: 5,
+        rows: 28, cols: 28, stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 2, left: 2};
+    if (!covers(Mode.conv_filter{}, ?tiny_k, 128 * 28 * 28, TINY_DEEP)) { ret 8; }
+
+    val small_k: B.Convolution = B.Convolution{batch: 128, groups: 1, inputs: 16, outputs: 32, height: 14, width: 14, taps_y: 5, taps_x: 5,
+        rows: 10, cols: 10, stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1};
+    if (!covers(Mode.conv_filter{}, ?small_k, 128 * 10 * 10, SMALL_DEEP)) { ret 9; }
+
+    val med_k: B.Convolution = B.Convolution{batch: 4, groups: 1, inputs: 256, outputs: 256, height: 7, width: 7, taps_y: 3, taps_x: 3,
+        rows: 7, cols: 7, stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 1, left: 1};
+    if (!covers(Mode.conv_output{}, ?med_k, 256 * 9, MEDIUM)) { ret 10; }
 }
 
 test plan__refuses_positions_beyond_a_word {
