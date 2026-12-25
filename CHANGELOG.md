@@ -9,6 +9,20 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-25
+
+### Added
+
+- Cooperative matrices of 16 by 8 by 16 and 8 by 8 by 16, for devices that do not multiply 16 by 16 by 16. Of the sizes a device lists, the backend takes the one with the most multiplications in an instruction ([#48](https://github.com/briar-systems/smll-be-vulkan/issues/48)).
+
+### Changed
+
+- Dense products in 16 bits take less time. On an RTX 2080 SUPER one of 2048 by 2048 takes 0.58 ms instead of 1.02. SmolLM2-1.7B in `half` reads 512 tokens in 130 ms instead of 181, and 44 in 23 ms instead of 59 ([#48](https://github.com/briar-systems/smll-be-vulkan/issues/48)).
+- Products of several rows with packed weights have a kernel of their own. The same model reads 512 tokens in 388 ms instead of 480 in `int8`, and in 382 instead of 487 in `int4` ([#48](https://github.com/briar-systems/smll-be-vulkan/issues/48)).
+- RMS and layer normalization have a kernel of their own. SmolLM2-360M generates 92 tokens a second instead of 88 ([#66](https://github.com/briar-systems/smll-be-vulkan/issues/66)).
+- Cooperative matrices need a device with 20 KB of shared memory and four subgroups in a workgroup. Other devices multiply by the tiled kernel ([#68](https://github.com/briar-systems/smll-be-vulkan/issues/68)).
+- The backend moves to SMLL 0.11.
+
 ## [0.10.0] - 2026-12-25
 
 ### Changed
