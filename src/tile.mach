@@ -1,8 +1,9 @@
 # tiled products, one workgroup per block of outputs
 #
 # non-aliased single-precision row-major (NN) products use dedicated double-buffered kernels with flat scalar A,
-# whole-vector f32x4 B (STS.128/LDS.128), u32x4 global loads, explicitly unrolled K slabs and zero in-loop calls.
-# all other layouts, precisions and integer products share the generic blocked[T] entry point
+# whole-vector f32x4 B (STS.128/LDS.128), u32x4 global loads, and a constant-bound inner K loop when the device
+# exposes at least 25.1 KiB of compute shared memory. all other layouts, precisions, integer products and smaller
+# devices share the generic blocked[T] entry point
 
 use smll_be_vk.bias.biased;
 use smll_be_vk.bias.term;
@@ -336,346 +337,49 @@ fun gemm_nn($bm: u32, $bn: u32, $bk: u32, $tm: u32, $tn: u32) {
 
                 var a_cur: u32 = buf * a_buf + ty4;
                 var b_cur: u32 = buf * b_buf + tx;
-                var k0:    u32 = 0;
-                for (k0 < bk) {
-                    # explicitly unrolled 8-step inner K slab
-                    {
-                        val a0:  f32   = panel_a[a_cur];
-                        val a1:  f32   = panel_a[a_cur + 1];
-                        val a2v: f32   = panel_a[a_cur + 2];
-                        val a3:  f32   = panel_a[a_cur + 3];
-                        val b0:  f32x4 = panel_b[b_cur];
-                        val s0:  f32x4 = f32x4{a0, a0, a0, a0};
-                        val s1:  f32x4 = f32x4{a1, a1, a1, a1};
-                        val s2:  f32x4 = f32x4{a2v, a2v, a2v, a2v};
-                        val s3:  f32x4 = f32x4{a3, a3, a3, a3};
-                        c00 = c00 + s0 * b0;
-                        c10 = c10 + s1 * b0;
-                        c20 = c20 + s2 * b0;
-                        c30 = c30 + s3 * b0;
-                        $if (tn == 8) {
-                            val b1: f32x4 = panel_b[b_cur + 16];
-                            c01 = c01 + s0 * b1;
-                            c11 = c11 + s1 * b1;
-                            c21 = c21 + s2 * b1;
-                            c31 = c31 + s3 * b1;
-                            $if (tm == 8) {
-                                val a4: f32   = panel_a[a_cur + 64];
-                                val a5: f32   = panel_a[a_cur + 65];
-                                val a6: f32   = panel_a[a_cur + 66];
-                                val a7: f32   = panel_a[a_cur + 67];
-                                val s4: f32x4 = f32x4{a4, a4, a4, a4};
-                                val s5: f32x4 = f32x4{a5, a5, a5, a5};
-                                val s6: f32x4 = f32x4{a6, a6, a6, a6};
-                                val s7: f32x4 = f32x4{a7, a7, a7, a7};
-                                c40 = c40 + s4 * b0;
-                                c41 = c41 + s4 * b1;
-                                c50 = c50 + s5 * b0;
-                                c51 = c51 + s5 * b1;
-                                c60 = c60 + s6 * b0;
-                                c61 = c61 + s6 * b1;
-                                c70 = c70 + s7 * b0;
-                                c71 = c71 + s7 * b1;
-                            }
+                var kk:    u32 = 0;
+                for (kk < bk) {
+                    val a0:  f32   = panel_a[a_cur];
+                    val a1:  f32   = panel_a[a_cur + 1];
+                    val a2v: f32   = panel_a[a_cur + 2];
+                    val a3:  f32   = panel_a[a_cur + 3];
+                    val b0:  f32x4 = panel_b[b_cur];
+                    val s0:  f32x4 = f32x4{a0, a0, a0, a0};
+                    val s1:  f32x4 = f32x4{a1, a1, a1, a1};
+                    val s2:  f32x4 = f32x4{a2v, a2v, a2v, a2v};
+                    val s3:  f32x4 = f32x4{a3, a3, a3, a3};
+                    c00 = c00 + s0 * b0;
+                    c10 = c10 + s1 * b0;
+                    c20 = c20 + s2 * b0;
+                    c30 = c30 + s3 * b0;
+                    $if (tn == 8) {
+                        val b1: f32x4 = panel_b[b_cur + 16];
+                        c01 = c01 + s0 * b1;
+                        c11 = c11 + s1 * b1;
+                        c21 = c21 + s2 * b1;
+                        c31 = c31 + s3 * b1;
+                        $if (tm == 8) {
+                            val a4: f32   = panel_a[a_cur + 64];
+                            val a5: f32   = panel_a[a_cur + 65];
+                            val a6: f32   = panel_a[a_cur + 66];
+                            val a7: f32   = panel_a[a_cur + 67];
+                            val s4: f32x4 = f32x4{a4, a4, a4, a4};
+                            val s5: f32x4 = f32x4{a5, a5, a5, a5};
+                            val s6: f32x4 = f32x4{a6, a6, a6, a6};
+                            val s7: f32x4 = f32x4{a7, a7, a7, a7};
+                            c40 = c40 + s4 * b0;
+                            c41 = c41 + s4 * b1;
+                            c50 = c50 + s5 * b0;
+                            c51 = c51 + s5 * b1;
+                            c60 = c60 + s6 * b0;
+                            c61 = c61 + s6 * b1;
+                            c70 = c70 + s7 * b0;
+                            c71 = c71 + s7 * b1;
                         }
-                        a_cur = a_cur + a_stride;
-                        b_cur = b_cur + b_v4;
                     }
-                    {
-                        val a0:  f32   = panel_a[a_cur];
-                        val a1:  f32   = panel_a[a_cur + 1];
-                        val a2v: f32   = panel_a[a_cur + 2];
-                        val a3:  f32   = panel_a[a_cur + 3];
-                        val b0:  f32x4 = panel_b[b_cur];
-                        val s0:  f32x4 = f32x4{a0, a0, a0, a0};
-                        val s1:  f32x4 = f32x4{a1, a1, a1, a1};
-                        val s2:  f32x4 = f32x4{a2v, a2v, a2v, a2v};
-                        val s3:  f32x4 = f32x4{a3, a3, a3, a3};
-                        c00 = c00 + s0 * b0;
-                        c10 = c10 + s1 * b0;
-                        c20 = c20 + s2 * b0;
-                        c30 = c30 + s3 * b0;
-                        $if (tn == 8) {
-                            val b1: f32x4 = panel_b[b_cur + 16];
-                            c01 = c01 + s0 * b1;
-                            c11 = c11 + s1 * b1;
-                            c21 = c21 + s2 * b1;
-                            c31 = c31 + s3 * b1;
-                            $if (tm == 8) {
-                                val a4: f32   = panel_a[a_cur + 64];
-                                val a5: f32   = panel_a[a_cur + 65];
-                                val a6: f32   = panel_a[a_cur + 66];
-                                val a7: f32   = panel_a[a_cur + 67];
-                                val s4: f32x4 = f32x4{a4, a4, a4, a4};
-                                val s5: f32x4 = f32x4{a5, a5, a5, a5};
-                                val s6: f32x4 = f32x4{a6, a6, a6, a6};
-                                val s7: f32x4 = f32x4{a7, a7, a7, a7};
-                                c40 = c40 + s4 * b0;
-                                c41 = c41 + s4 * b1;
-                                c50 = c50 + s5 * b0;
-                                c51 = c51 + s5 * b1;
-                                c60 = c60 + s6 * b0;
-                                c61 = c61 + s6 * b1;
-                                c70 = c70 + s7 * b0;
-                                c71 = c71 + s7 * b1;
-                            }
-                        }
-                        a_cur = a_cur + a_stride;
-                        b_cur = b_cur + b_v4;
-                    }
-                    {
-                        val a0:  f32   = panel_a[a_cur];
-                        val a1:  f32   = panel_a[a_cur + 1];
-                        val a2v: f32   = panel_a[a_cur + 2];
-                        val a3:  f32   = panel_a[a_cur + 3];
-                        val b0:  f32x4 = panel_b[b_cur];
-                        val s0:  f32x4 = f32x4{a0, a0, a0, a0};
-                        val s1:  f32x4 = f32x4{a1, a1, a1, a1};
-                        val s2:  f32x4 = f32x4{a2v, a2v, a2v, a2v};
-                        val s3:  f32x4 = f32x4{a3, a3, a3, a3};
-                        c00 = c00 + s0 * b0;
-                        c10 = c10 + s1 * b0;
-                        c20 = c20 + s2 * b0;
-                        c30 = c30 + s3 * b0;
-                        $if (tn == 8) {
-                            val b1: f32x4 = panel_b[b_cur + 16];
-                            c01 = c01 + s0 * b1;
-                            c11 = c11 + s1 * b1;
-                            c21 = c21 + s2 * b1;
-                            c31 = c31 + s3 * b1;
-                            $if (tm == 8) {
-                                val a4: f32   = panel_a[a_cur + 64];
-                                val a5: f32   = panel_a[a_cur + 65];
-                                val a6: f32   = panel_a[a_cur + 66];
-                                val a7: f32   = panel_a[a_cur + 67];
-                                val s4: f32x4 = f32x4{a4, a4, a4, a4};
-                                val s5: f32x4 = f32x4{a5, a5, a5, a5};
-                                val s6: f32x4 = f32x4{a6, a6, a6, a6};
-                                val s7: f32x4 = f32x4{a7, a7, a7, a7};
-                                c40 = c40 + s4 * b0;
-                                c41 = c41 + s4 * b1;
-                                c50 = c50 + s5 * b0;
-                                c51 = c51 + s5 * b1;
-                                c60 = c60 + s6 * b0;
-                                c61 = c61 + s6 * b1;
-                                c70 = c70 + s7 * b0;
-                                c71 = c71 + s7 * b1;
-                            }
-                        }
-                        a_cur = a_cur + a_stride;
-                        b_cur = b_cur + b_v4;
-                    }
-                    {
-                        val a0:  f32   = panel_a[a_cur];
-                        val a1:  f32   = panel_a[a_cur + 1];
-                        val a2v: f32   = panel_a[a_cur + 2];
-                        val a3:  f32   = panel_a[a_cur + 3];
-                        val b0:  f32x4 = panel_b[b_cur];
-                        val s0:  f32x4 = f32x4{a0, a0, a0, a0};
-                        val s1:  f32x4 = f32x4{a1, a1, a1, a1};
-                        val s2:  f32x4 = f32x4{a2v, a2v, a2v, a2v};
-                        val s3:  f32x4 = f32x4{a3, a3, a3, a3};
-                        c00 = c00 + s0 * b0;
-                        c10 = c10 + s1 * b0;
-                        c20 = c20 + s2 * b0;
-                        c30 = c30 + s3 * b0;
-                        $if (tn == 8) {
-                            val b1: f32x4 = panel_b[b_cur + 16];
-                            c01 = c01 + s0 * b1;
-                            c11 = c11 + s1 * b1;
-                            c21 = c21 + s2 * b1;
-                            c31 = c31 + s3 * b1;
-                            $if (tm == 8) {
-                                val a4: f32   = panel_a[a_cur + 64];
-                                val a5: f32   = panel_a[a_cur + 65];
-                                val a6: f32   = panel_a[a_cur + 66];
-                                val a7: f32   = panel_a[a_cur + 67];
-                                val s4: f32x4 = f32x4{a4, a4, a4, a4};
-                                val s5: f32x4 = f32x4{a5, a5, a5, a5};
-                                val s6: f32x4 = f32x4{a6, a6, a6, a6};
-                                val s7: f32x4 = f32x4{a7, a7, a7, a7};
-                                c40 = c40 + s4 * b0;
-                                c41 = c41 + s4 * b1;
-                                c50 = c50 + s5 * b0;
-                                c51 = c51 + s5 * b1;
-                                c60 = c60 + s6 * b0;
-                                c61 = c61 + s6 * b1;
-                                c70 = c70 + s7 * b0;
-                                c71 = c71 + s7 * b1;
-                            }
-                        }
-                        a_cur = a_cur + a_stride;
-                        b_cur = b_cur + b_v4;
-                    }
-                    {
-                        val a0:  f32   = panel_a[a_cur];
-                        val a1:  f32   = panel_a[a_cur + 1];
-                        val a2v: f32   = panel_a[a_cur + 2];
-                        val a3:  f32   = panel_a[a_cur + 3];
-                        val b0:  f32x4 = panel_b[b_cur];
-                        val s0:  f32x4 = f32x4{a0, a0, a0, a0};
-                        val s1:  f32x4 = f32x4{a1, a1, a1, a1};
-                        val s2:  f32x4 = f32x4{a2v, a2v, a2v, a2v};
-                        val s3:  f32x4 = f32x4{a3, a3, a3, a3};
-                        c00 = c00 + s0 * b0;
-                        c10 = c10 + s1 * b0;
-                        c20 = c20 + s2 * b0;
-                        c30 = c30 + s3 * b0;
-                        $if (tn == 8) {
-                            val b1: f32x4 = panel_b[b_cur + 16];
-                            c01 = c01 + s0 * b1;
-                            c11 = c11 + s1 * b1;
-                            c21 = c21 + s2 * b1;
-                            c31 = c31 + s3 * b1;
-                            $if (tm == 8) {
-                                val a4: f32   = panel_a[a_cur + 64];
-                                val a5: f32   = panel_a[a_cur + 65];
-                                val a6: f32   = panel_a[a_cur + 66];
-                                val a7: f32   = panel_a[a_cur + 67];
-                                val s4: f32x4 = f32x4{a4, a4, a4, a4};
-                                val s5: f32x4 = f32x4{a5, a5, a5, a5};
-                                val s6: f32x4 = f32x4{a6, a6, a6, a6};
-                                val s7: f32x4 = f32x4{a7, a7, a7, a7};
-                                c40 = c40 + s4 * b0;
-                                c41 = c41 + s4 * b1;
-                                c50 = c50 + s5 * b0;
-                                c51 = c51 + s5 * b1;
-                                c60 = c60 + s6 * b0;
-                                c61 = c61 + s6 * b1;
-                                c70 = c70 + s7 * b0;
-                                c71 = c71 + s7 * b1;
-                            }
-                        }
-                        a_cur = a_cur + a_stride;
-                        b_cur = b_cur + b_v4;
-                    }
-                    {
-                        val a0:  f32   = panel_a[a_cur];
-                        val a1:  f32   = panel_a[a_cur + 1];
-                        val a2v: f32   = panel_a[a_cur + 2];
-                        val a3:  f32   = panel_a[a_cur + 3];
-                        val b0:  f32x4 = panel_b[b_cur];
-                        val s0:  f32x4 = f32x4{a0, a0, a0, a0};
-                        val s1:  f32x4 = f32x4{a1, a1, a1, a1};
-                        val s2:  f32x4 = f32x4{a2v, a2v, a2v, a2v};
-                        val s3:  f32x4 = f32x4{a3, a3, a3, a3};
-                        c00 = c00 + s0 * b0;
-                        c10 = c10 + s1 * b0;
-                        c20 = c20 + s2 * b0;
-                        c30 = c30 + s3 * b0;
-                        $if (tn == 8) {
-                            val b1: f32x4 = panel_b[b_cur + 16];
-                            c01 = c01 + s0 * b1;
-                            c11 = c11 + s1 * b1;
-                            c21 = c21 + s2 * b1;
-                            c31 = c31 + s3 * b1;
-                            $if (tm == 8) {
-                                val a4: f32   = panel_a[a_cur + 64];
-                                val a5: f32   = panel_a[a_cur + 65];
-                                val a6: f32   = panel_a[a_cur + 66];
-                                val a7: f32   = panel_a[a_cur + 67];
-                                val s4: f32x4 = f32x4{a4, a4, a4, a4};
-                                val s5: f32x4 = f32x4{a5, a5, a5, a5};
-                                val s6: f32x4 = f32x4{a6, a6, a6, a6};
-                                val s7: f32x4 = f32x4{a7, a7, a7, a7};
-                                c40 = c40 + s4 * b0;
-                                c41 = c41 + s4 * b1;
-                                c50 = c50 + s5 * b0;
-                                c51 = c51 + s5 * b1;
-                                c60 = c60 + s6 * b0;
-                                c61 = c61 + s6 * b1;
-                                c70 = c70 + s7 * b0;
-                                c71 = c71 + s7 * b1;
-                            }
-                        }
-                        a_cur = a_cur + a_stride;
-                        b_cur = b_cur + b_v4;
-                    }
-                    {
-                        val a0:  f32   = panel_a[a_cur];
-                        val a1:  f32   = panel_a[a_cur + 1];
-                        val a2v: f32   = panel_a[a_cur + 2];
-                        val a3:  f32   = panel_a[a_cur + 3];
-                        val b0:  f32x4 = panel_b[b_cur];
-                        val s0:  f32x4 = f32x4{a0, a0, a0, a0};
-                        val s1:  f32x4 = f32x4{a1, a1, a1, a1};
-                        val s2:  f32x4 = f32x4{a2v, a2v, a2v, a2v};
-                        val s3:  f32x4 = f32x4{a3, a3, a3, a3};
-                        c00 = c00 + s0 * b0;
-                        c10 = c10 + s1 * b0;
-                        c20 = c20 + s2 * b0;
-                        c30 = c30 + s3 * b0;
-                        $if (tn == 8) {
-                            val b1: f32x4 = panel_b[b_cur + 16];
-                            c01 = c01 + s0 * b1;
-                            c11 = c11 + s1 * b1;
-                            c21 = c21 + s2 * b1;
-                            c31 = c31 + s3 * b1;
-                            $if (tm == 8) {
-                                val a4: f32   = panel_a[a_cur + 64];
-                                val a5: f32   = panel_a[a_cur + 65];
-                                val a6: f32   = panel_a[a_cur + 66];
-                                val a7: f32   = panel_a[a_cur + 67];
-                                val s4: f32x4 = f32x4{a4, a4, a4, a4};
-                                val s5: f32x4 = f32x4{a5, a5, a5, a5};
-                                val s6: f32x4 = f32x4{a6, a6, a6, a6};
-                                val s7: f32x4 = f32x4{a7, a7, a7, a7};
-                                c40 = c40 + s4 * b0;
-                                c41 = c41 + s4 * b1;
-                                c50 = c50 + s5 * b0;
-                                c51 = c51 + s5 * b1;
-                                c60 = c60 + s6 * b0;
-                                c61 = c61 + s6 * b1;
-                                c70 = c70 + s7 * b0;
-                                c71 = c71 + s7 * b1;
-                            }
-                        }
-                        a_cur = a_cur + a_stride;
-                        b_cur = b_cur + b_v4;
-                    }
-                    {
-                        val a0:  f32   = panel_a[a_cur];
-                        val a1:  f32   = panel_a[a_cur + 1];
-                        val a2v: f32   = panel_a[a_cur + 2];
-                        val a3:  f32   = panel_a[a_cur + 3];
-                        val b0:  f32x4 = panel_b[b_cur];
-                        val s0:  f32x4 = f32x4{a0, a0, a0, a0};
-                        val s1:  f32x4 = f32x4{a1, a1, a1, a1};
-                        val s2:  f32x4 = f32x4{a2v, a2v, a2v, a2v};
-                        val s3:  f32x4 = f32x4{a3, a3, a3, a3};
-                        c00 = c00 + s0 * b0;
-                        c10 = c10 + s1 * b0;
-                        c20 = c20 + s2 * b0;
-                        c30 = c30 + s3 * b0;
-                        $if (tn == 8) {
-                            val b1: f32x4 = panel_b[b_cur + 16];
-                            c01 = c01 + s0 * b1;
-                            c11 = c11 + s1 * b1;
-                            c21 = c21 + s2 * b1;
-                            c31 = c31 + s3 * b1;
-                            $if (tm == 8) {
-                                val a4: f32   = panel_a[a_cur + 64];
-                                val a5: f32   = panel_a[a_cur + 65];
-                                val a6: f32   = panel_a[a_cur + 66];
-                                val a7: f32   = panel_a[a_cur + 67];
-                                val s4: f32x4 = f32x4{a4, a4, a4, a4};
-                                val s5: f32x4 = f32x4{a5, a5, a5, a5};
-                                val s6: f32x4 = f32x4{a6, a6, a6, a6};
-                                val s7: f32x4 = f32x4{a7, a7, a7, a7};
-                                c40 = c40 + s4 * b0;
-                                c41 = c41 + s4 * b1;
-                                c50 = c50 + s5 * b0;
-                                c51 = c51 + s5 * b1;
-                                c60 = c60 + s6 * b0;
-                                c61 = c61 + s6 * b1;
-                                c70 = c70 + s7 * b0;
-                                c71 = c71 + s7 * b1;
-                            }
-                        }
-                        a_cur = a_cur + a_stride;
-                        b_cur = b_cur + b_v4;
-                    }
-                    k0 = k0 + 8;
+                    a_cur = a_cur + a_stride;
+                    b_cur = b_cur + b_v4;
+                    kk    = kk + 1;
                 }
 
                 if (has_next) {

@@ -4,9 +4,8 @@
 
 convolutions tiled like products, one workgroup per block of maps and places
 
-single-precision sweeps dispatch separate single-buffered entry points per tile shape and staging layout using
-flat scalar shared memory (8.7 KiB for high occupancy), zero in-loop function calls and strided bank-conflict-free
-reads. half, bfloat and mixed sweeps share the compact gpu.spec-parameterized generic kernel
+single, half, bfloat and mixed sweeps share the compact gpu.spec-parameterized single-buffered kernel using flat
+scalar shared memory (8.7 KiB for high occupancy) and padded panels to avoid bank conflicts
 
 Source: [`src/conv.mach`](../../src/conv.mach)
 
