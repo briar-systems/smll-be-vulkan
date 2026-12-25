@@ -9,6 +9,21 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-25
+
+### Changed
+
+- Convolutions of 3 by 3 filters in `single` with at least 32 channels run as Winograd F(2x2, 3x3), and other convolutions get more tile shapes. ResNet-18 takes 15.3 ms of device time for 16 images on an RTX 2080 SUPER instead of 20.4 ([#73](https://github.com/briar-systems/smll-be-vulkan/issues/73)).
+- Dense products in `single` take less time on a device with 25 KiB of shared memory. One of 2048 by 2048 takes 2.8 ms instead of 3.6 ([#73](https://github.com/briar-systems/smll-be-vulkan/issues/73)).
+- Products of several rows with packed weights run on cooperative matrices. SmolLM2-1.7B in `int8` reads 512 tokens in 153 ms instead of 402 ([#72](https://github.com/briar-systems/smll-be-vulkan/issues/72)).
+- The first commands after a wait are submitted sooner. A token of SmolLM2-135M takes 7.96 ms instead of 8.59, and one of 360M with `--compact` 11.42 instead of 12.16 ([#74](https://github.com/briar-systems/smll-be-vulkan/issues/74)).
+- Staging buffers hold 16 MiB instead of 4, three to a device ([#73](https://github.com/briar-systems/smll-be-vulkan/issues/73)).
+- The backend moves to SMLL 0.12.
+
+### Fixed
+
+- A buffer larger than 32 MiB no longer takes 64 MiB of device memory. 20 buffers of 33 MiB take 665 MiB instead of 1285 ([#79](https://github.com/briar-systems/smll-be-vulkan/issues/79)).
+
 ## [0.11.0] - 2026-12-25
 
 ### Added
