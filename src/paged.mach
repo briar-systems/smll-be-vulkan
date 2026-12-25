@@ -10,46 +10,11 @@ use L: smll_be_vk.layout;
 use F: std.math.float;
 use std.types.size.usize;
 
-val MAX_DEPTH:  usize = 256;
 val MAX_SPLITS: usize = 32;
-val G_TILE:     usize = 4;
-val PART_HEAD:  usize = 2;
 
 #[align(4)]
 #[embed("{artifact.paged_attention.out}")]
 val PAGED_CODE: [_]u8;
-
-# push-constant layout matching attend in paged_attention.mach
-rec AttendParams {
-    batch:        u32;
-    heads:        u32;
-    shared:       u32;
-    depth:        u32;
-    max_blocks:   u32;
-    splits:       u32;
-    q_offset:     u32;
-    k_offset:     u32;
-    v_offset:     u32;
-    table_offset: u32;
-    len_offset:   u32;
-    out_offset:   u32;
-    scale:        f32;
-    q_code:       u32;
-    kv_code:      u32;
-    g_tile:       u32;
-}
-
-# push-constant layout matching combine in paged_attention.mach
-rec CombineParams {
-    batch:      u32;
-    heads:      u32;
-    depth:      u32;
-    splits:     u32;
-    out_offset: u32;
-    out_code:   u32;
-    pad0:       u32;
-    pad1:       u32;
-}
 
 # compiled paged-KV decode attention kernels owned by the caller
 # ---
@@ -102,10 +67,10 @@ pub fun open(d: *B.Device, out: *Paged) u1 {
     if (d == nil) { ret 0; }
 
     var attend_prog: V.Program = V.Program{
-        code: ?PAGED_CODE[0], bytes: $length_of(PAGED_CODE), entry: "attend", bindings: 6, param_len: $size_of(AttendParams)
+        code: ?PAGED_CODE[0], bytes: $length_of(PAGED_CODE), entry: "attend", bindings: 6, param_len: $size_of(L.Attend)
     };
     var combine_prog: V.Program = V.Program{
-        code: ?PAGED_CODE[0], bytes: $length_of(PAGED_CODE), entry: "combine", bindings: 2, param_len: $size_of(CombineParams)
+        code: ?PAGED_CODE[0], bytes: $length_of(PAGED_CODE), entry: "combine", bindings: 2, param_len: $size_of(L.Combine)
     };
     if (!V.compile(d, ?attend_prog, ?out.attend)) { ret 0; }
     if (!V.compile(d, ?combine_prog, ?out.combine)) {
@@ -131,7 +96,7 @@ fun paged_accepts(context: ptr, device: *B.Device, dtype: B.DType, heads: usize,
     if (p == nil || p.attend.device == nil || p.combine.device == nil)    { ret 0; }
     if (p.attend.device != p.combine.device || device != p.attend.device) { ret 0; }
     if (heads == 0 || shared == 0 || heads % shared != 0)                 { ret 0; }
-    if (depth == 0 || depth > MAX_DEPTH || (depth & 1) != 0)              { ret 0; }
+    if (depth == 0 || depth > L.PAGE_DEPTH::usize || (depth & 1) != 0)    { ret 0; }
     var code: u32 = 0;
     ret storage_code(dtype, ?code);
 }
@@ -151,7 +116,7 @@ fun paged_attend(t: *T.Tape, context: ptr, req: *llama_batch.Decode) *T.Tensor {
     val heads:      usize = req.queries.dims[2];
     val depth:      usize = req.queries.dims[3];
     val max_blocks: usize = covering(req.longest);
-    if (batch == 0 || heads == 0 || req.shared == 0 || depth == 0 || depth > MAX_DEPTH || (depth & 1) != 0) {
+    if (batch == 0 || heads == 0 || req.shared == 0 || depth == 0 || depth > L.PAGE_DEPTH::usize || (depth & 1) != 0) {
         ret T.fail(t, T.Error.configuration{});
     }
     if (heads % req.shared != 0 || req.table.count != batch * max_blocks || req.lengths.count != batch) {
@@ -175,12 +140,12 @@ fun paged_attend(t: *T.Tape, context: ptr, req: *llama_batch.Decode) *T.Tensor {
 
     val group_size: usize = heads / req.shared;
     var g_tile:     usize = 1;
-    if (group_size > 1 && depth <= 128) { g_tile = G_TILE; }
+    if (group_size > 1 && depth <= 128) { g_tile = L.PAGE_HEADS::usize; }
     val tiles_per_kv: usize = (group_size + g_tile - 1) / g_tile;
     val y_groups:     usize = req.shared * tiles_per_kv;
     val splits:       usize = choose_splits(batch, y_groups, max_blocks);
 
-    var ap: AttendParams = AttendParams{
+    var ap: L.Attend = L.Attend{
         batch:        batch::u32, heads: heads::u32, shared: req.shared::u32, depth: depth::u32,
         max_blocks:   max_blocks::u32, splits: splits::u32,
         q_offset:     req.queries.offset::u32, k_offset: req.keys.offset::u32, v_offset: req.values.offset::u32,
@@ -197,14 +162,14 @@ fun paged_attend(t: *T.Tape, context: ptr, req: *llama_batch.Decode) *T.Tensor {
             K.Binding{tensor: req.lengths, access: B.Access.read{}},
             K.Binding{tensor: out, access: B.Access.write{}}
         };
-        if (!K.custom(?pk.attend, ?bindings[0], 6, [3]u32{1, y_groups::u32, batch::u32}, ?ap, $size_of(AttendParams))) {
+        if (!K.custom(?pk.attend, ?bindings[0], 6, [3]u32{1, y_groups::u32, batch::u32}, ?ap, $size_of(L.Attend))) {
             ret T.fail(t, T.Error.backend{});
         }
         ret out;
     }
 
     # split-K writes FP32 partial (m, l, acc[D]) slices, then combines into out
-    var part_dims: [4]usize  = [4]usize{batch, heads, splits, depth + PART_HEAD};
+    var part_dims: [4]usize  = [4]usize{batch, heads, splits, depth + L.PART_HEAD::usize};
     val parts:     *T.Tensor = T.blank_as(t, ?part_dims[0], 4, 0, B.DType.single{});
     if (parts == nil) { ret nil; }
     ap.out_offset = parts.offset::u32;
@@ -217,11 +182,11 @@ fun paged_attend(t: *T.Tape, context: ptr, req: *llama_batch.Decode) *T.Tensor {
         K.Binding{tensor: req.lengths, access: B.Access.read{}},
         K.Binding{tensor: parts, access: B.Access.write{}}
     };
-    if (!K.custom(?pk.attend, ?abind[0], 6, [3]u32{splits::u32, y_groups::u32, batch::u32}, ?ap, $size_of(AttendParams))) {
+    if (!K.custom(?pk.attend, ?abind[0], 6, [3]u32{splits::u32, y_groups::u32, batch::u32}, ?ap, $size_of(L.Attend))) {
         ret T.fail(t, T.Error.backend{});
     }
 
-    var cp: CombineParams = CombineParams{
+    var cp: L.Combine = L.Combine{
         batch:      batch::u32, heads: heads::u32, depth: depth::u32, splits: splits::u32,
         out_offset: out.offset::u32, out_code: q_code
     };
@@ -229,7 +194,7 @@ fun paged_attend(t: *T.Tape, context: ptr, req: *llama_batch.Decode) *T.Tensor {
         K.Binding{tensor: parts, access: B.Access.read{}},
         K.Binding{tensor: out, access: B.Access.write{}}
     };
-    if (!K.custom(?pk.combine, ?cbind[0], 2, [3]u32{1, heads::u32, batch::u32}, ?cp, $size_of(CombineParams))) {
+    if (!K.custom(?pk.combine, ?cbind[0], 2, [3]u32{1, heads::u32, batch::u32}, ?cp, $size_of(L.Combine))) {
         ret T.fail(t, T.Error.backend{});
     }
     ret out;
@@ -241,6 +206,11 @@ fun paged_attend(t: *T.Tape, context: ptr, req: *llama_batch.Decode) *T.Tensor {
 # ret: hook to assign to Batch.decode
 pub fun decode(p: *Paged) llama_batch.DecodeAttention {
     ret llama_batch.DecodeAttention{context: p, accepts: paged_accepts, attend: paged_attend};
+}
+
+# the kernel reads blocks of the size that a batch writes
+test paged_blocks_are_those_of_a_batch {
+    if (L.PAGE::usize != BLOCK) { ret 1; }
 }
 
 test paged_code_is_valid_spirv {

@@ -9,47 +9,13 @@ use shader.math;
 use L: smll_be_vk.layout;
 use O: smll_be_vk.operand;
 
-val BLOCK_SIZE: u32 = 16;
 val LANES:      u32 = 128;
 val WARP:       u32 = 32;
 val ROWS:       u32 = 4;
-val G_TILE:     u32 = 4;
-val MAX_DEPTH:  u32 = 256;
-val PART_HEAD:  u32 = 2;
 val RED_STRIDE: u32 = 512;  # 4 query heads * 128 lanes, double-buffered
 
 rec Words {
     values: []u32;
-}
-
-rec AttendParams {
-    batch:        u32;
-    heads:        u32;
-    shared:       u32;
-    depth:        u32;
-    max_blocks:   u32;
-    splits:       u32;
-    q_offset:     u32;
-    k_offset:     u32;
-    v_offset:     u32;
-    table_offset: u32;
-    len_offset:   u32;
-    out_offset:   u32;
-    scale:        f32;
-    q_code:       u32;
-    kv_code:      u32;
-    g_tile:       u32;
-}
-
-rec CombineParams {
-    batch:      u32;
-    heads:      u32;
-    depth:      u32;
-    splits:     u32;
-    out_offset: u32;
-    out_code:   u32;
-    pad0:       u32;
-    pad1:       u32;
 }
 
 #[gpu.storage(0, 0, "readonly")]
@@ -71,9 +37,9 @@ var part_buf:  Words;
 var final_buf: Words;
 
 #[gpu.push]
-var ap: AttendParams;
+var ap: L.Attend;
 #[gpu.push]
-var cp: CombineParams;
+var cp: L.Combine;
 
 #[gpu.builtin("workgroup_id")]
 var wg:   u32x3;
@@ -134,7 +100,7 @@ fun emit_item(j: u32, acc_j: f32, scale_r: f32, norm: f32, r: u32, t: u32, depth
                 or                         { s_out[d] = v; }
             }
             or {
-                out_buf.values[part_base + PART_HEAD + d] = v:~u32;
+                out_buf.values[part_base + L.PART_HEAD + d] = v:~u32;
             }
         }
         if ((j + 1u32) * WARP < depth) { O.barrier(); }
@@ -165,7 +131,7 @@ fun merge_and_emit(
     var m_max:   f32 = 0.0;
     var k:       u32 = 0u32;
     for (k < ROWS) {
-        if (s_l[base_ml + k] > 0.0) {
+        if (s_l[base_ml + k] != 0.0) {
             if (!has_any || s_m[base_ml + k] > m_max) { m_max = s_m[base_ml + k]; }
             has_any = 1;
         }
@@ -173,19 +139,19 @@ fun merge_and_emit(
     }
 
     var scale_r: f32 = 0.0;
-    if (l_r > 0.0) { scale_r = math.exp(m_r - m_max); }
+    if (l_r != 0.0) { scale_r = math.exp(m_r - m_max); }
     var l_total: f32 = 0.0;
     k = 0u32;
     for (k < ROWS) {
-        if (s_l[base_ml + k] > 0.0) { l_total = l_total + s_l[base_ml + k] * math.exp(s_m[base_ml + k] - m_max); }
+        if (s_l[base_ml + k] != 0.0) { l_total = l_total + s_l[base_ml + k] * math.exp(s_m[base_ml + k] - m_max); }
         k = k + 1u32;
     }
 
     val is_single: u1  = ap.splits == 1u32;
     val out_base:  u32 = ap.out_offset + (seq * ap.heads + head) * depth;
-    val part_base: u32 = ((seq * ap.heads + head) * ap.splits + split_id) * (depth + PART_HEAD);
+    val part_base: u32 = ((seq * ap.heads + head) * ap.splits + split_id) * (depth + L.PART_HEAD);
     var norm:      f32 = 0.0;
-    if (l_total > 0.0) { norm = 1.0 / l_total; }
+    if (l_total != 0.0) { norm = 1.0 / l_total; }
 
     emit_item(0u32, a0, scale_r, norm, r, t, depth, is_single, out_base, part_base);
     $if (items > 1u32) {
@@ -260,7 +226,7 @@ fun scan_one($kv_code: u32, $items: u32, seq: u32, head: u32, kv_head: u32, spli
     }
 
     val seq_len:          u32 = len_buf.values[ap.len_offset + seq];
-    val seq_blocks:       u32 = (seq_len + BLOCK_SIZE - 1u32) / BLOCK_SIZE;
+    val seq_blocks:       u32 = (seq_len + L.PAGE - 1u32) / L.PAGE;
     val blocks_per_split: u32 = (seq_blocks + ap.splits - 1u32) / ap.splits;
     val blk_begin:        u32 = split_id * blocks_per_split;
     var blk_end:          u32 = blk_begin + blocks_per_split;
@@ -274,10 +240,10 @@ fun scan_one($kv_code: u32, $items: u32, seq: u32, head: u32, kv_head: u32, spli
     var blk_idx: u32 = blk_begin;
     for (blk_idx < blk_end) {
         val phys_blk:  u32 = table_buf.values[tbl_row + blk_idx];
-        val pos_base:  u32 = blk_idx * BLOCK_SIZE;
+        val pos_base:  u32 = blk_idx * L.PAGE;
         var block_len: u32 = seq_len - pos_base;
-        if (block_len > BLOCK_SIZE) { block_len = BLOCK_SIZE; }
-        val blk_row_base: u32 = phys_blk * BLOCK_SIZE * width + kv_off;
+        if (block_len > L.PAGE) { block_len = L.PAGE; }
+        val blk_row_base: u32 = phys_blk * L.PAGE * width + kv_off;
 
         var step: u32 = 0u32;
         for (step < 4u32) {
@@ -479,7 +445,7 @@ fun scan_group($kv_code: u32, $items: u32, seq: u32, kv_head: u32, h_base: u32, 
     var h3: HeadState;
 
     val seq_len:          u32 = len_buf.values[ap.len_offset + seq];
-    val seq_blocks:       u32 = (seq_len + BLOCK_SIZE - 1u32) / BLOCK_SIZE;
+    val seq_blocks:       u32 = (seq_len + L.PAGE - 1u32) / L.PAGE;
     val blocks_per_split: u32 = (seq_blocks + ap.splits - 1u32) / ap.splits;
     val blk_begin:        u32 = split_id * blocks_per_split;
     var blk_end:          u32 = blk_begin + blocks_per_split;
@@ -491,10 +457,10 @@ fun scan_group($kv_code: u32, $items: u32, seq: u32, kv_head: u32, h_base: u32, 
     var blk_idx: u32 = blk_begin;
     for (blk_idx < blk_end) {
         val phys_blk:  u32 = table_buf.values[tbl_row + blk_idx];
-        val pos_base:  u32 = blk_idx * BLOCK_SIZE;
+        val pos_base:  u32 = blk_idx * L.PAGE;
         var block_len: u32 = seq_len - pos_base;
-        if (block_len > BLOCK_SIZE) { block_len = BLOCK_SIZE; }
-        val blk_row_base: u32 = phys_blk * BLOCK_SIZE * width + kv_off;
+        if (block_len > L.PAGE) { block_len = L.PAGE; }
+        val blk_row_base: u32 = phys_blk * L.PAGE * width + kv_off;
 
         var step: u32 = 0u32;
         for (step < 4u32) {
@@ -667,7 +633,7 @@ pub fun combine() {
 
     val depth:    u32 = cp.depth;
     val splits:   u32 = cp.splits;
-    val stride:   u32 = depth + PART_HEAD;
+    val stride:   u32 = depth + L.PART_HEAD;
     val seq_base: u32 = (seq * cp.heads + head) * splits * stride;
     val out_base: u32 = cp.out_offset + (seq * cp.heads + head) * depth;
 
@@ -677,7 +643,7 @@ pub fun combine() {
     for (s < splits) {
         val pb: u32 = seq_base + s * stride;
         val l:  f32 = part_buf.values[pb + 1u32]:~f32;
-        if (l > 0.0) {
+        if (l != 0.0) {
             val m: f32 = part_buf.values[pb]:~f32;
             if (!has_any || m > m_max) { m_max = m; }
             has_any = 1;
@@ -695,16 +661,16 @@ pub fun combine() {
             for (s < splits) {
                 val pb: u32 = seq_base + s * stride;
                 val l:  f32 = part_buf.values[pb + 1u32]:~f32;
-                if (l > 0.0) {
+                if (l != 0.0) {
                     val m: f32 = part_buf.values[pb]:~f32;
                     val w: f32 = l * math.exp(m - m_max);
                     l_sum = l_sum + w;
-                    acc   = acc + w * part_buf.values[pb + PART_HEAD + d]:~f32;
+                    acc   = acc + w * part_buf.values[pb + L.PART_HEAD + d]:~f32;
                 }
                 s = s + 1u32;
             }
             var v: f32 = 0.0;
-            if (l_sum > 0.0)             { v = acc / l_sum; }
+            if (l_sum != 0.0)            { v = acc / l_sum; }
             if (cp.out_code == L.SINGLE) { final_buf.values[out_base + d] = v:~u32; }
             or                           { s_out[d] = v; }
         }
