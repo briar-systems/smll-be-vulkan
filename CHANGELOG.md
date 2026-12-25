@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-25
+
+### Changed
+
+- The backend moves to SMLL 0.10, whose training updates and gradient clipping take less time on the device. The kernels are those of 0.9.0.
+
 ## [0.9.0] - 2026-12-24
 
 ### Added
