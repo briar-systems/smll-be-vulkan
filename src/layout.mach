@@ -9,7 +9,10 @@ pub val BLOCK_K:  u32 = 8;    # largest inner elements staged per step
 pub val THREAD_M: u32 = 8;    # largest product output rows per invocation
 pub val THREAD_N: u32 = 8;    # largest product output columns per invocation
 pub val THREADS:  u32 = 256;  # invocations per product workgroup in every blocking
-pub val BLOCK:    u32 = 4;    # cooperative matrices along each edge of the outputs of a workgroup
+# subgroups of a workgroup that multiplies cooperative matrices, by the size of its tile, and the words both share
+pub val SMALL_GROUPS: u32 = 4;
+pub val LARGE_GROUPS: u32 = 8;
+pub val STAGED:       u32 = 5120;
 
 # blocking of a tiled kernel, specialized per pipeline as constants numbered in field order.
 # rows divide m and cols divide n, with m / rows * n / cols equal to THREADS, and each field at most its maximum

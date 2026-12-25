@@ -29,7 +29,9 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `THREAD_M` | `u32` | `8` | largest product output rows per invocation |
 | `THREAD_N` | `u32` | `8` | largest product output columns per invocation |
 | `THREADS` | `u32` | `256` | invocations per product workgroup in every blocking |
-| `BLOCK` | `u32` | `4` | cooperative matrices along each edge of the outputs of a workgroup |
+| `SMALL_GROUPS` | `u32` | `4` | subgroups of a workgroup that multiplies cooperative matrices, by the size of its tile, and the words both share |
+| `LARGE_GROUPS` | `u32` | `8` |  |
+| `STAGED` | `u32` | `5120` |  |
 | `LARGE` | `Blocking` | `Blocking{...}` |  |
 | `SMALL` | `Blocking` | `Blocking{...}` |  |
 | `QUANT_LARGE` | `Blocking` | `Blocking{...}` | blockings of tiled quantized products (BK = 32 = P.GROUP) |
