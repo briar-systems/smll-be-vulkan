@@ -35,7 +35,7 @@ val STORAGES:        u32   = 5;             # storage codes both inputs may shar
 val VARIANTS:        u32   = 2 * STORAGES;  # those without a bias, then with one
 val SPECIALIZED:     u32   = 7;             # fields of a blocking
 val FRAMES:          u32   = 3;
-val BLOCK:           usize = 67108864;     # bytes of driver memory buffers share, a larger buffer taking a block of its own size
+val BLOCK:           usize = 67108864;     # bytes of driver memory buffers share, one larger than half of it taking a block of its own size
 val IDLE:            usize = 268435456;    # bytes of empty blocks kept for reuse at most
 val SUBMIT:          u32   = 128;          # most dispatches a frame records before it is submitted
 val EARLY:           u32   = 16;           # the same for the first frame after a wait, so the device starts early
@@ -1271,8 +1271,15 @@ fun free(d: *Device, w: *Allocation) {
     @w = Allocation{};
 }
 
+# bytes of the block to add for a region no block has room for: grain, or the region's size when two of it would not share
+# that many, since most of what one leaves would lie unused
+fun block_size(bytes: usize, grain: usize) usize {
+    if (bytes > grain / 2) { ret bytes; }
+    ret grain;
+}
+
 # take a region meeting the requirements from the first block of the memory type with room for it,
-# adding a block of grain bytes, or of the region's size when that is larger, when none has
+# adding a block when none has
 fun place(d: *Device, w: *Allocation, r: *vk.MemoryRequirements, type: u32, grain: usize) u1 {
     var b: *Block = d.blocks;
     for (b != nil) {
@@ -1280,8 +1287,7 @@ fun place(d: *Device, w: *Allocation, r: *vk.MemoryRequirements, type: u32, grai
         b = b.next;
     }
 
-    var size: usize = grain;
-    if (r.size > size) { size = r.size; }
+    val size: usize = block_size(r.size, grain);
     b = grow(d, type, size);
 
     # a driver with less memory left than a whole block still holds the buffer in a block of its own size
@@ -5254,6 +5260,15 @@ test profiler__start_stages_and_group_clamp {
     if (samples[1].start_ns != 0 || samples[1].duration_ns != 80)   { ret 13; }
     if (samples[2].start_ns != 110 || samples[2].duration_ns != 30) { ret 14; }
     if (samples[3].start_ns != 150 || samples[3].duration_ns != 20) { ret 17; }
+}
+
+test block_size__gives_large_buffers_their_own_block {
+    val mib: usize = 1048576;
+    if (block_size(4, BLOCK) != BLOCK || block_size(32 * mib, BLOCK) != BLOCK) { ret 1; }
+
+    # two of these would not share a block, and a pool of them would waste almost half of each
+    if (block_size(33 * mib, BLOCK) != 33 * mib || block_size(BLOCK, BLOCK) != BLOCK) { ret 2; }
+    if (block_size(100 * mib, BLOCK) != 100 * mib)                                    { ret 3; }
 }
 
 test winograd__checks_eligibility {
