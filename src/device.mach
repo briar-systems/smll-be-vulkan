@@ -23,6 +23,7 @@ val INVALID:              u32   = 0xffffffff;
 val INT32_LOW:            f64   = -2147483648.0;
 val INT32_HIGH:           f64   = 2147483647.0;
 val API_VERSION:          u32   = (1u32 << 22) | (1u32 << 12);
+val API_VERSION_1_2:      u32   = (1u32 << 22) | (2u32 << 12);
 val NEWEST:               u32   = (1u32 << 22) | (3u32 << 12);  # version whose features a device that has it may be asked for
 val BINDINGS:             u32   = 3;
 val ADAM_BINDINGS:        u32   = 5;  # storage buffers of the fused Adam/AdamW kernel
@@ -65,6 +66,12 @@ val EARLY:                u32   = 16;           # the same for the first frame a
 val SETS:                 u32   = 2 * SUBMIT;   # descriptor sets of a frame, as many as its dispatches can need
 val BUDGET:               usize = 17179869184;  # multiplications of convolutions a frame records, so a submission stays short
 val STAGING:              usize = 16777216;
+val TX_SLOTS:             u32   = 16;        # in-flight async transfer command submissions
+val TX_RING:              usize = 33554432;  # circular host-coherent staging ring for async transfers
+val TX_CHUNK:             usize = 4194304;   # largest single async transfer chunk and upload batch target
+val TX_MAX_COPIES:        u32   = 64;        # max copies batched into a single async transfer command buffer
+val TX_QUERIES:           u32   = 2 * TX_MAX_COPIES;
+val INLINE_UPLOAD:        usize = 4096;  # small aligned uploads use vkCmdUpdateBuffer inline on compute queue
 val FOREVER:              u64   = 0xffffffffffffffff;
 val WORD:                 usize = 4;
 val TRACKED:              u32   = 32;
@@ -355,21 +362,35 @@ rec Block {
 
 # one buffer bound to a region of a block
 # ---
-# buffer: storage buffer
-# block:  block holding its region
-# offset: first byte of the region in the block
-# extent: bytes of the region
-# mapped: host mapping of the region, nil for memory only the device reaches
-# size:   bytes of the buffer, whole words
-# owner:  allocator the record returns to, nil for a buffer the device keeps
+# buffer:      storage buffer
+# block:       block holding its region
+# offset:      first byte of the region in the block
+# extent:      bytes of the region
+# mapped:      host mapping of the region, nil for memory only the device reaches
+# size:        bytes of the buffer, whole words
+# owner:       allocator the record returns to, nil for a buffer the device keeps
+# needs_zero:  zero fill deferred until first compute or partial transfer access
+# comp_read:   compute timeline counter of the latest compute read
+# comp_write:  compute timeline counter of the latest compute write
+# tx_read:     transfer timeline counter of the latest async transfer read
+# tx_write:    transfer timeline counter of the latest async transfer write
+# tx_read_op:  per-copy counter of the latest async transfer read
+# tx_write_op: per-copy counter of the latest async transfer write
 rec Allocation {
-    buffer: vk.Buffer;
-    block:  *Block;
-    offset: usize;
-    extent: usize;
-    mapped: ptr;
-    size:   usize;
-    owner:  *A.Allocator;
+    buffer:      vk.Buffer;
+    block:       *Block;
+    offset:      usize;
+    extent:      usize;
+    mapped:      ptr;
+    size:        usize;
+    owner:       *A.Allocator;
+    needs_zero:  u1;
+    comp_read:   u64;
+    comp_write:  u64;
+    tx_read:     u64;
+    tx_write:    u64;
+    tx_read_op:  u64;
+    tx_write_op: u64;
 }
 
 # buffers accessed by commands recorded since the last barrier in a frame
@@ -452,6 +473,7 @@ rec Profile {
 # beside:      descriptor set bound with it, of a plan and of scratch or a bias
 # plan:        offset of that plan
 # staged:      bytes of the frame's staging range in use
+# wait_tx:     transfer timeline counter this submission waits for
 # hazards:     accesses not yet ordered by a barrier
 # recording:   commands are being recorded
 # pending:     submitted and not yet waited on
@@ -472,6 +494,7 @@ rec Frame {
     beside:      vk.DescriptorSet;
     plan:        u32;
     staged:      usize;
+    wait_tx:     u64;
     work:        usize;
     hazards:     Hazards;
     recording:   u1;
@@ -482,49 +505,101 @@ rec Frame {
     query_slots: [QUERY_PAIRS]QuerySlot;
 }
 
+# one async transfer command buffer submission bound to a circular staging ring range
+# ---
+# pool:        command pool reset before recording
+# cmd:         primary command buffer recorded for batched copies
+# queries:     timestamp query pool created lazily for async profiling
+# signal_val:  timeline semaphore counter signaled on completion
+# ring_start:  monotonic byte cursor at the start of this slot's staging slice
+# ring_end:    monotonic byte cursor at the end of this slot's staging slice
+# wait_comp:   compute timeline counter this transfer batch waits for
+# bytes:       staged bytes recorded into this slot
+# copies:      copy commands recorded into this slot
+# query_pairs: timestamp query pairs recorded into this slot
+# query_slots: caller sample indices owning each transfer timestamp pair
+# recording:   commands are currently being recorded into cmd
+# pending:     submitted and not yet retired
+rec TxSlot {
+    pool:        vk.CommandPool;
+    cmd:         vk.CommandBuffer;
+    queries:     vk.QueryPool;
+    signal_val:  u64;
+    ring_start:  u64;
+    ring_end:    u64;
+    wait_comp:   u64;
+    bytes:       usize;
+    copies:      u32;
+    query_pairs: u32;
+    query_slots: [TX_MAX_COPIES]usize;
+    recording:   u1;
+    pending:     u1;
+}
+
 rec Device {
-    allocator:       A.Allocator;
-    instance:        vk.Instance;
-    api:             vk.InstanceDispatch;
-    physical:        vk.PhysicalDevice;
-    device:          vk.Device;
-    commands:        vk.DeviceDispatch;
-    queue:           vk.Queue;
-    family:          u32;
-    shared:          u1;
-    timestamp_bits:  u32;
-    vendor_id:       u32;
-    device_id:       u32;
-    driver_version:  u32;
-    cache_uuid:      [16]u8;
-    cache:           vk.PipelineCache;
-    shader_hash:     u64;
-    has_shader_hash: u1;
-    matrices:        C.Offer;
-    limits:          vk.PhysicalDeviceLimits;
-    memory:          vk.PhysicalDeviceMemoryProperties;
-    set_layout:      vk.DescriptorSetLayout;
-    plan_layout:     vk.DescriptorSetLayout;
-    plan_pool:       vk.DescriptorPool;
-    plan_set:        vk.DescriptorSet;
-    plans:           Allocation;
-    stride:          usize;
-    layout:          vk.PipelineLayout;
-    modules:         [SHADERS]vk.ShaderModule;
-    pipelines:       [PIPELINES * VARIANTS]vk.Pipeline;
-    adam_set_layout: vk.DescriptorSetLayout;
-    adam_layout:     vk.PipelineLayout;
-    adam_pipeline:   vk.Pipeline;
-    sdpa_modules:    [C.FORMATS]vk.ShaderModule;
-    sdpa_pipelines:  [SDPA_PIPELINES]vk.Pipeline;
-    frames:          [FRAMES]Frame;
-    current:         u32;
-    share:           u32;
-    staging:         Allocation;
-    scratch:         Allocation;
-    capacity:        usize;
-    blocks:          *Block;
-    profile:         Profile;
+    allocator:         A.Allocator;
+    instance:          vk.Instance;
+    api:               vk.InstanceDispatch;
+    physical:          vk.PhysicalDevice;
+    device:            vk.Device;
+    commands:          vk.DeviceDispatch;
+    queue:             vk.Queue;
+    family:            u32;
+    tx_queue:          vk.Queue;
+    tx_family:         u32;
+    tx_timestamp_bits: u32;
+    has_async:         u1;
+    tx_can_profile:    u1;
+    comp_sem:          vk.Semaphore;
+    tx_sem:            vk.Semaphore;
+    comp_seq:          u64;
+    tx_seq:            u64;
+    comp_waited_tx:    u64;
+    tx_waited_comp:    u64;
+    tx_done:           u64;
+    tx_op_seq:         u64;
+    tx_barrier_op:     u64;
+    tx_slots:          [TX_SLOTS]TxSlot;
+    tx_head:           u32;
+    tx_tail:           u32;
+    tx_pending:        u32;
+    tx_staging:        Allocation;
+    tx_write_pos:      u64;
+    tx_free_pos:       u64;
+    shared:            u1;
+    timestamp_bits:    u32;
+    vendor_id:         u32;
+    device_id:         u32;
+    driver_version:    u32;
+    cache_uuid:        [16]u8;
+    cache:             vk.PipelineCache;
+    shader_hash:       u64;
+    has_shader_hash:   u1;
+    matrices:          C.Offer;
+    limits:            vk.PhysicalDeviceLimits;
+    memory:            vk.PhysicalDeviceMemoryProperties;
+    set_layout:        vk.DescriptorSetLayout;
+    plan_layout:       vk.DescriptorSetLayout;
+    plan_pool:         vk.DescriptorPool;
+    plan_set:          vk.DescriptorSet;
+    plans:             Allocation;
+    stride:            usize;
+    layout:            vk.PipelineLayout;
+    modules:           [SHADERS]vk.ShaderModule;
+    pipelines:         [PIPELINES * VARIANTS]vk.Pipeline;
+    adam_set_layout:   vk.DescriptorSetLayout;
+    adam_layout:       vk.PipelineLayout;
+    adam_pipeline:     vk.Pipeline;
+    sdpa_modules:      [C.FORMATS]vk.ShaderModule;
+    sdpa_pipelines:    [SDPA_PIPELINES]vk.Pipeline;
+    frames:            [FRAMES]Frame;
+    current:           u32;
+    share:             u32;
+    staging:           Allocation;
+    scratch:           Allocation;
+    capacity:          usize;
+    blocks:            *Block;
+    profile:           Profile;
 }
 
 fun instance(d: *Device, loader: vk.GetInstanceProcAddr) u1 {
@@ -728,6 +803,21 @@ fun enumerate_configured(context: ptr) usize {
     ret enumerate_loader(config.loader);
 }
 
+# find a dedicated transfer-only queue family distinct from compute_family, or INVALID if none exists
+fun find_transfer_family(queues: *vk.QueueFamilyProperties, count: u32, compute_family: u32) u32 {
+    var i: u32 = 0;
+    for (i < count) {
+        val flags: u32 = queues[i].queueFlags;
+        if (i != compute_family && queues[i].queueCount > 0 &&
+            (flags & vk.QUEUE_TRANSFER_BIT) != 0 &&
+            (flags & (vk.QUEUE_GRAPHICS_BIT | vk.QUEUE_COMPUTE_BIT)) == 0) {
+            ret i;
+        }
+        i = i + 1;
+    }
+    ret INVALID;
+}
+
 fun open_device(d: *Device, loader: vk.GetInstanceProcAddr, index: usize) u1 {
     if (!instance(d, loader)) { ret 0; }
 
@@ -764,30 +854,77 @@ fun open_device(d: *Device, loader: vk.GetInstanceProcAddr, index: usize) u1 {
     }
     if (family == count) { ret 0; }
 
+    val tx_family:      u32 = find_transfer_family(queues, count, family);
+    var has_timeline:   u1  = 0;
+    var has_host_reset: u1  = 0;
+    if (tx_family != INVALID && properties.apiVersion >= API_VERSION_1_2 && d.api.vkGetPhysicalDeviceFeatures2 != nil) {
+        var avail12: vk.PhysicalDeviceVulkan12Features = vk.PhysicalDeviceVulkan12Features{
+            sType: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
+        };
+        var f2: vk.PhysicalDeviceFeatures2 = vk.PhysicalDeviceFeatures2{
+            sType: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, pNext: ?avail12
+        };
+        d.api.vkGetPhysicalDeviceFeatures2(d.physical, ?f2);
+        has_timeline   = avail12.timelineSemaphore != 0;
+        has_host_reset = avail12.hostQueryReset != 0;
+    }
+    val use_async: u1 = !d.shared && tx_family != INVALID && has_timeline;
+
     val gdpa: vk.GetDeviceProcAddr = loader(d.instance, "vkGetDeviceProcAddr"):~vk.GetDeviceProcAddr;
     if (gdpa == nil) { ret 0; }
 
-    var priority: f32                      = 1.0;
-    var queue:    vk.DeviceQueueCreateInfo = vk.DeviceQueueCreateInfo{
-        sType:      vk.STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, queueFamilyIndex: family,
-        queueCount: 1, pQueuePriorities: ?priority
+    var priority: f32                         = 1.0;
+    var queues_c: [2]vk.DeviceQueueCreateInfo = [2]vk.DeviceQueueCreateInfo{
+        vk.DeviceQueueCreateInfo{
+            sType: vk.STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, queueFamilyIndex: family, queueCount: 1, pQueuePriorities: ?priority
+        },
+        vk.DeviceQueueCreateInfo{
+            sType: vk.STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, queueFamilyIndex: tx_family, queueCount: 1, pQueuePriorities: ?priority
+        }
     };
+    var queue_count: u32 = 1;
+    if (use_async) { queue_count = 2; }
+
     var device: vk.DeviceCreateInfo = vk.DeviceCreateInfo{
-        sType: vk.STRUCTURE_TYPE_DEVICE_CREATE_INFO, queueCreateInfoCount: 1, pQueueCreateInfos: ?queue
+        sType: vk.STRUCTURE_TYPE_DEVICE_CREATE_INFO, queueCreateInfoCount: queue_count, pQueueCreateInfos: ?queues_c[0]
     };
     d.matrices = C.offer(?d.api, d.physical, properties.apiVersion, ?scratch);
     var features: C.Features;
-    var names:    [C.FORMATS]*u8;
+    var v12:      vk.PhysicalDeviceVulkan12Features = vk.PhysicalDeviceVulkan12Features{
+        sType: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
+    };
+    var names: [C.FORMATS]*u8;
     if (C.offered(?d.matrices)) {
         device.pNext                   = C.request(?d.matrices, ?features);
         device.enabledExtensionCount   = C.extensions(?d.matrices, ?names[0]);
         device.ppEnabledExtensionNames = ?names[0];
+        if (use_async) {
+            features.newer.timelineSemaphore = 1;
+            features.newer.hostQueryReset    = has_host_reset::u32;
+        }
     }
+    or (use_async) {
+        v12.timelineSemaphore = 1;
+        v12.hostQueryReset    = has_host_reset::u32;
+        device.pNext          = ?v12;
+    }
+
     if (d.api.vkCreateDevice(d.physical, ?device, nil, ?d.device) != vk.SUCCESS)         { ret 0; }
     if (vk.load_device_into(?d.commands, gdpa, d.device) <= 0 || !complete(?d.commands)) { ret 0; }
     d.commands.vkGetDeviceQueue(d.device, family, 0, ?d.queue);
     d.family         = family;
+    d.tx_family      = family;
     d.timestamp_bits = queues[family].timestampValidBits;
+
+    if (use_async && d.commands.vkCreateSemaphore != nil && d.commands.vkDestroySemaphore != nil &&
+        d.commands.vkWaitSemaphores != nil && d.commands.vkGetSemaphoreCounterValue != nil) {
+        d.commands.vkGetDeviceQueue(d.device, tx_family, 0, ?d.tx_queue);
+        d.tx_family         = tx_family;
+        d.tx_timestamp_bits = queues[tx_family].timestampValidBits;
+        d.has_async         = 1;
+        d.tx_can_profile    = d.tx_timestamp_bits > 0 && d.tx_timestamp_bits == d.timestamp_bits &&
+            has_host_reset && d.commands.vkResetQueryPool != nil;
+    }
     ret 1;
 }
 
@@ -869,7 +1006,24 @@ fun setup(d: *Device, cache_data: *u8, cache_bytes: usize) u1 {
         i = i + 1;
     }
     d.share = EARLY;
-    if (!create(d, ?d.staging, STAGING * FRAMES::usize, vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT, 1)) { ret 0; }
+
+    if (d.has_async) {
+        if (!create_timeline_sem(d, ?d.comp_sem) || !create_timeline_sem(d, ?d.tx_sem)) { ret 0; }
+        i = 0;
+        for (i < TX_SLOTS) {
+            if (!tx_slot_init(d, ?d.tx_slots[i])) { ret 0; }
+            i = i + 1;
+        }
+        if (!create(d, ?d.tx_staging, TX_RING, vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT, 1)) {
+            ret 0;
+        }
+        d.tx_free_pos = TX_RING::u64;
+    }
+    if (!d.has_async || !d.tx_can_profile) {
+        if (!create(d, ?d.staging, STAGING * FRAMES::usize, vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT, 1)) {
+            ret 0;
+        }
+    }
     create_cache(d, cache_data, cache_bytes);
     ret planned(d);
 }
@@ -1009,10 +1163,33 @@ fun frame(d: *Device, f: *Frame) u1 {
     ret d.commands.vkCreateFence(d.device, ?fence, nil, ?f.fence) == vk.SUCCESS;
 }
 
+fun create_timeline_sem(d: *Device, out: *vk.Semaphore) u1 {
+    var st: vk.SemaphoreTypeCreateInfo = vk.SemaphoreTypeCreateInfo{
+        sType: vk.STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, semaphoreType: vk.SEMAPHORE_TYPE_TIMELINE, initialValue: 0
+    };
+    var info: vk.SemaphoreCreateInfo = vk.SemaphoreCreateInfo{
+        sType: vk.STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, pNext: ?st
+    };
+    ret d.commands.vkCreateSemaphore(d.device, ?info, nil, out) == vk.SUCCESS;
+}
+
+fun tx_slot_init(d: *Device, s: *TxSlot) u1 {
+    var pool: vk.CommandPoolCreateInfo = vk.CommandPoolCreateInfo{
+        sType: vk.STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, queueFamilyIndex: d.tx_family
+    };
+    if (d.commands.vkCreateCommandPool(d.device, ?pool, nil, ?s.pool) != vk.SUCCESS) { ret 0; }
+    var command: vk.CommandBufferAllocateInfo = vk.CommandBufferAllocateInfo{
+        sType: vk.STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, commandPool: s.pool,
+        level: vk.COMMAND_BUFFER_LEVEL_PRIMARY, commandBufferCount: 1
+    };
+    ret d.commands.vkAllocateCommandBuffers(d.device, ?command, ?s.cmd) == vk.SUCCESS;
+}
+
 fun destroy(d: *Device) {
     if (d.device != nil && d.commands.vkDestroyDevice != nil) {
         d.commands.vkDeviceWaitIdle(d.device);
         free(d, ?d.staging);
+        free(d, ?d.tx_staging);
         free(d, ?d.scratch);
         free(d, ?d.plans);
         trim(d, 0);
@@ -1026,6 +1203,15 @@ fun destroy(d: *Device) {
             if (f.queries != nil)     { d.commands.vkDestroyQueryPool(d.device, f.queries, nil); }
             i = i + 1;
         }
+        i = 0;
+        for (i < TX_SLOTS) {
+            val ts: *TxSlot = ?d.tx_slots[i];
+            if (ts.pool != nil)    { d.commands.vkDestroyCommandPool(d.device, ts.pool, nil); }
+            if (ts.queries != nil) { d.commands.vkDestroyQueryPool(d.device, ts.queries, nil); }
+            i = i + 1;
+        }
+        if (d.comp_sem != nil && d.commands.vkDestroySemaphore != nil) { d.commands.vkDestroySemaphore(d.device, d.comp_sem, nil); }
+        if (d.tx_sem != nil && d.commands.vkDestroySemaphore != nil)   { d.commands.vkDestroySemaphore(d.device, d.tx_sem, nil); }
         i = 0;
         for (i < SHADERS) {
             if (d.modules[i] != nil) { d.commands.vkDestroyShaderModule(d.device, d.modules[i], nil); }
@@ -1337,9 +1523,15 @@ fun create(d: *Device, w: *Allocation, bytes: usize, usage: u32, host: u1) u1 {
     val size: usize = words(bytes) * WORD;
     w.size = size;
 
-    var info: vk.BufferCreateInfo = vk.BufferCreateInfo{
+    var families: [2]u32              = [2]u32{d.family, d.tx_family};
+    var info:     vk.BufferCreateInfo = vk.BufferCreateInfo{
         sType: vk.STRUCTURE_TYPE_BUFFER_CREATE_INFO, size: size, usage: usage, sharingMode: vk.SHARING_MODE_EXCLUSIVE
     };
+    if (d.has_async && !host) {
+        info.sharingMode           = vk.SHARING_MODE_CONCURRENT;
+        info.queueFamilyIndexCount = 2;
+        info.pQueueFamilyIndices   = ?families[0];
+    }
     if (d.commands.vkCreateBuffer(d.device, ?info, nil, ?w.buffer) != vk.SUCCESS) { ret 0; }
 
     var requirements: vk.MemoryRequirements;
@@ -1521,14 +1713,8 @@ fun allocate(context: ptr, owner: *A.Allocator, buffer: *B.Buffer) u1 {
         ret 1;
     }
 
-    # zero device memory in stream, ahead of any command that can name the buffer
-    if (!begin(d)) {
-        release(d, buffer);
-        ret 0;
-    }
-    val f: *Frame = ?d.frames[d.current];
-    order(d, f, nil, nil, nil, w.buffer);
-    d.commands.vkCmdFillBuffer(f.cmd, w.buffer, 0, vk.WHOLE_SIZE, 0);
+    # defer zeroing device-local buffers until first access or skip if fully overwritten by an upload
+    w.needs_zero = 1;
     ret 1;
 }
 
@@ -1628,6 +1814,7 @@ fun begin(d: *Device) u1 {
     f.beside      = nil;
     f.plan        = 0;
     f.staged      = 0;
+    f.wait_tx     = 0;
     f.work        = 0;
     f.hazards     = Hazards{};
     f.query_pairs = 0;
@@ -1651,6 +1838,61 @@ fun ready(d: *Device, work: usize) u1 {
     ret flush(d) && begin(d);
 }
 
+fun zero_pending(d: *Device, f: *Frame, a: *Allocation, cur: u64) {
+    if (a == nil || !a.needs_zero) { ret; }
+    order(d, f, nil, nil, nil, a.buffer);
+    d.commands.vkCmdFillBuffer(f.cmd, a.buffer, 0, vk.WHOLE_SIZE, 0);
+    a.needs_zero = 0;
+    a.comp_write = cur;
+}
+
+# prepare the compute frame for a dispatch accessing reads and writes, attaching cross-queue waits and flushing
+# deferred zero fills on first use
+fun ready_for(d: *Device, work: usize, slots: u32, reads: **Allocation, nr: u32, writes: **Allocation, nw: u32) u1 {
+    var need_tx: u64 = 0;
+    if (d.has_async) {
+        var i: u32 = 0;
+        for (i < nr) {
+            if (reads[i] != nil && reads[i].tx_write > need_tx) { need_tx = reads[i].tx_write; }
+            i = i + 1;
+        }
+        i = 0;
+        for (i < nw) {
+            if (writes[i] != nil) {
+                if (writes[i].tx_write > need_tx) { need_tx = writes[i].tx_write; }
+                if (writes[i].tx_read > need_tx)  { need_tx = writes[i].tx_read; }
+            }
+            i = i + 1;
+        }
+        if (need_tx > d.tx_seq && !tx_flush(d)) { ret 0; }
+        if (need_tx > d.tx_done)                { tx_poll(d); }
+    }
+
+    if (!begin(d)) { ret 0; }
+    var f:          *Frame = ?d.frames[d.current];
+    val need_flush: u1     = !takes(d, f, slots) || (f.work != 0 && f.work + work > BUDGET) ||
+        (d.has_async && f.dispatches > 0 && need_tx > f.wait_tx && need_tx > d.tx_done);
+    if (need_flush && (!flush(d) || !begin(d))) { ret 0; }
+
+    f = ?d.frames[d.current];
+    if (d.has_async && need_tx > f.wait_tx) { f.wait_tx = need_tx; }
+
+    val cur: u64 = d.comp_seq + 1;
+    var i:   u32 = 0;
+    for (i < nr) {
+        zero_pending(d, f, reads[i], cur);
+        if (reads[i] != nil) { reads[i].comp_read = cur; }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < nw) {
+        zero_pending(d, f, writes[i], cur);
+        if (writes[i] != nil) { writes[i].comp_write = cur; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
 # wait for a submitted frame
 fun wait(d: *Device, f: *Frame) u1 {
     if (d.commands.vkWaitForFences(d.device, 1, ?f.fence, 1, FOREVER) != vk.SUCCESS) { ret 0; }
@@ -1671,10 +1913,38 @@ fun flush(d: *Device) u1 {
     f.recording = 0;
     if (d.commands.vkEndCommandBuffer(f.cmd) != vk.SUCCESS) { ret 0; }
 
-    var info: vk.SubmitInfo = vk.SubmitInfo{sType: vk.STRUCTURE_TYPE_SUBMIT_INFO, commandBufferCount: 1, pCommandBuffers: ?f.cmd};
+    var info: vk.SubmitInfo                  = vk.SubmitInfo{sType: vk.STRUCTURE_TYPE_SUBMIT_INFO, commandBufferCount: 1, pCommandBuffers: ?f.cmd};
+    var ts:   vk.TimelineSemaphoreSubmitInfo = vk.TimelineSemaphoreSubmitInfo{
+        sType: vk.STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO
+    };
+    var wait_stage: u32 = vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_TRANSFER_BIT;
+    var wait_val:   u64 = f.wait_tx;
+    var sig_val:    u64 = d.comp_seq + 1;
+    if (d.has_async) {
+        ts.signalSemaphoreValueCount = 1;
+        ts.pSignalSemaphoreValues    = ?sig_val;
+        info.signalSemaphoreCount    = 1;
+        info.pSignalSemaphores       = ?d.comp_sem;
+        if (f.wait_tx > d.comp_waited_tx) {
+            ts.waitSemaphoreValueCount = 1;
+            ts.pWaitSemaphoreValues    = ?wait_val;
+            info.waitSemaphoreCount    = 1;
+            info.pWaitSemaphores       = ?d.tx_sem;
+            info.pWaitDstStageMask     = ?wait_stage;
+        }
+        info.pNext = ?ts;
+    }
+
     if (d.commands.vkQueueSubmit(d.queue, 1, ?info, f.fence) != vk.SUCCESS) { ret 0; }
+    if (d.has_async) {
+        d.comp_seq = sig_val;
+        if (f.wait_tx > d.comp_waited_tx) { d.comp_waited_tx = f.wait_tx; }
+    }
     f.pending = 1;
     d.current = (d.current + 1) % FRAMES;
+    if (d.has_async && d.tx_slots[d.tx_head].recording && d.tx_slots[d.tx_head].copies > 0 && !tx_flush(d)) {
+        ret 0;
+    }
 
     # the device has work now, so the next frame may take longer to fill
     if (d.share < SUBMIT) { d.share = 2 * d.share; }
@@ -1683,7 +1953,8 @@ fun flush(d: *Device) u1 {
 
 # submit recorded work and wait until the queue has finished all of it
 fun settle(d: *Device) u1 {
-    if (!flush(d)) { ret 0; }
+    if (!flush(d))                    { ret 0; }
+    if (d.has_async && !tx_settle(d)) { ret 0; }
 
     var k: u32 = 0;
     for (k < FRAMES) {
@@ -1740,7 +2011,7 @@ fun ticks_to_ns(ticks: u64, period: f32) u64 {
     ret (ticks::f64 * period::f64 + 0.5)::u64;
 }
 
-# lazily allocate one timestamp query pool per frame on first profile_start
+# lazily allocate timestamp query pools for compute frames and async transfer slots on first profile_start
 fun ensure_queries(d: *Device) u1 {
     if (d.frames[0].queries != nil) { ret 1; }
     var info: vk.QueryPoolCreateInfo = vk.QueryPoolCreateInfo{
@@ -1763,7 +2034,48 @@ fun ensure_queries(d: *Device) u1 {
         }
         i = i + 1;
     }
+
+    if (d.has_async && d.tx_can_profile) {
+        var tx_info: vk.QueryPoolCreateInfo = vk.QueryPoolCreateInfo{
+            sType:      vk.STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            queryType:  vk.QUERY_TYPE_TIMESTAMP,
+            queryCount: TX_QUERIES
+        };
+        i = 0;
+        for (i < TX_SLOTS) {
+            if (d.commands.vkCreateQueryPool(d.device, ?tx_info, nil, ?d.tx_slots[i].queries) != vk.SUCCESS ||
+                d.tx_slots[i].queries == nil) {
+                var k: u32 = 0;
+                for (k < i) {
+                    d.commands.vkDestroyQueryPool(d.device, d.tx_slots[k].queries, nil);
+                    d.tx_slots[k].queries = nil;
+                    k                     = k + 1;
+                }
+                d.tx_slots[i].queries = nil;
+                k                     = 0;
+                for (k < FRAMES) {
+                    d.commands.vkDestroyQueryPool(d.device, d.frames[k].queries, nil);
+                    d.frames[k].queries = nil;
+                    k                   = k + 1;
+                }
+                ret 0;
+            }
+            i = i + 1;
+        }
+    }
     ret 1;
+}
+
+fun record_sample_ticks(d: *Device, sample: usize, u_s: u64, u_e: u64) {
+    if (sample >= d.profile.capacity) { ret; }
+    val dst: *B.Sample = ?d.profile.samples[sample];
+    if (dst.start_ns == UNHARVESTED) {
+        dst.start_ns    = u_s;
+        dst.duration_ns = u_e;
+        ret;
+    }
+    if (u_s < dst.start_ns)    { dst.start_ns = u_s; }
+    if (u_e > dst.duration_ns) { dst.duration_ns = u_e; }
 }
 
 # read completed timestamp queries for f into the caller's sample array in FIFO order
@@ -1798,18 +2110,33 @@ fun harvest(d: *Device, f: *Frame) {
         }
         var u_e: u64 = unwrap_tick(d, raw[2 * i + 1]);
         if (u_e < u_s) { u_e = u_s; }
+        record_sample_ticks(d, slot.sample, u_s, u_e);
+        i = i + 1;
+    }
+}
 
-        if (slot.sample < d.profile.capacity) {
-            val dst: *B.Sample = ?d.profile.samples[slot.sample];
-            if (dst.start_ns == UNHARVESTED) {
-                dst.start_ns    = u_s;
-                dst.duration_ns = u_e;
-            }
-            or {
-                if (u_s < dst.start_ns)    { dst.start_ns = u_s; }
-                if (u_e > dst.duration_ns) { dst.duration_ns = u_e; }
-            }
-        }
+fun harvest_tx(d: *Device, slot: *TxSlot) {
+    val pairs: u32 = slot.query_pairs;
+    if (pairs == 0) { ret; }
+    slot.query_pairs = 0;
+    if (!d.profile.active || slot.queries == nil) { ret; }
+    val count: u32 = 2 * pairs;
+
+    var raw: [TX_QUERIES]u64;
+    val got: i32 = d.commands.vkGetQueryPoolResults(
+        d.device, slot.queries, 0, count, count::u64 * $size_of(u64), ?raw[0], $size_of(u64),
+        vk.QUERY_RESULT_64_BIT | vk.QUERY_RESULT_WAIT_BIT);
+    if (got != vk.SUCCESS) {
+        d.profile.failed = 1;
+        ret;
+    }
+
+    var i: u32 = 0;
+    for (i < pairs) {
+        val u_s: u64 = unwrap_tick(d, raw[2 * i]);
+        var u_e: u64 = unwrap_tick(d, raw[2 * i + 1]);
+        if (u_e < u_s) { u_e = u_s; }
+        record_sample_ticks(d, slot.query_slots[i], u_s, u_e);
         i = i + 1;
     }
 }
@@ -1821,9 +2148,10 @@ fun needs_query_flush(d: *Device, f: *Frame) u1 {
 
 fun profile_start(context: ptr, samples: *B.Sample, capacity: usize) u1 {
     val d: *Device = context;
-    if (d.profile.active)                           { ret 0; }
-    if (!ensure_queries(d))                         { ret 0; }
-    if (d.frames[d.current].recording && !flush(d)) { ret 0; }
+    if (d.profile.active)                                               { ret 0; }
+    if (!ensure_queries(d))                                             { ret 0; }
+    if (d.frames[d.current].recording && !flush(d))                     { ret 0; }
+    if (d.has_async && d.tx_slots[d.tx_head].recording && !tx_flush(d)) { ret 0; }
     d.profile = Profile{active: 1, samples: samples, capacity: capacity};
     ret 1;
 }
@@ -1874,6 +2202,11 @@ fun profile_stop(context: ptr, seen: *usize) u1 {
     for (k < FRAMES) {
         d.frames[k].query_pairs = 0;
         k                       = k + 1;
+    }
+    k = 0;
+    for (k < TX_SLOTS) {
+        d.tx_slots[k].query_pairs = 0;
+        k                         = k + 1;
     }
     d.profile = Profile{};
     if (seen != nil) { @seen = total; }
@@ -1935,6 +2268,35 @@ fun profile_after(d: *Device, f: *Frame, timed: u1, stage: i32) {
     f.query_pairs = f.query_pairs + 1;
 }
 
+fun profile_before_tx(d: *Device, slot: *TxSlot) u1 {
+    if (!d.profile.active || !d.profile.in_item) { ret 0; }
+    if (!d.profile.item_recorded) {
+        d.profile.item_recorded = 1;
+        if (d.profile.item_index < d.profile.capacity) {
+            d.profile.samples[d.profile.item_index] = B.Sample{
+                label:       d.profile.label,
+                timed:       d.profile.item_timed,
+                start_ns:    UNHARVESTED,
+                duration_ns: 0
+            };
+        }
+    }
+    if (d.profile.item_index >= d.profile.capacity || slot.queries == nil || slot.query_pairs >= TX_MAX_COPIES) {
+        ret 0;
+    }
+
+    slot.query_slots[slot.query_pairs] = d.profile.item_index;
+    d.commands.vkCmdWriteTimestamp(slot.cmd, vk.PIPELINE_STAGE_TRANSFER_BIT::i32, slot.queries, 2 * slot.query_pairs);
+    ret 1;
+}
+
+fun profile_after_tx(d: *Device, slot: *TxSlot, timed: u1) {
+    if (!timed) { ret; }
+    d.commands.vkCmdWriteTimestamp(slot.cmd, vk.PIPELINE_STAGE_TRANSFER_BIT::i32, slot.queries,
+        2 * slot.query_pairs + 1);
+    slot.query_pairs = slot.query_pairs + 1;
+}
+
 fun profile_finish_item(d: *Device, ok: u1) {
     if (!d.profile.active || !d.profile.in_item) { ret; }
     if (d.profile.item_recorded) {
@@ -1943,6 +2305,320 @@ fun profile_finish_item(d: *Device, ok: u1) {
     }
     d.profile.in_item       = 0;
     d.profile.item_recorded = 0;
+}
+
+fun tx_retire(d: *Device, slot: *TxSlot) {
+    val ring: u64 = d.tx_staging.size::u64;
+    slot.pending  = 0;
+    d.tx_free_pos = slot.ring_end + ring;
+    d.tx_tail     = (d.tx_tail + 1) % TX_SLOTS;
+    d.tx_pending  = d.tx_pending - 1;
+    if (slot.signal_val > d.tx_done) { d.tx_done = slot.signal_val; }
+    harvest_tx(d, slot);
+}
+
+fun tx_poll(d: *Device) {
+    if (d.tx_pending == 0) { ret; }
+    var done: u64 = 0;
+    if (d.commands.vkGetSemaphoreCounterValue(d.device, d.tx_sem, ?done) != vk.SUCCESS) { ret; }
+    if (done > d.tx_done)                                                               { d.tx_done = done; }
+    for (d.tx_pending > 0 && d.tx_slots[d.tx_tail].signal_val <= done) {
+        tx_retire(d, ?d.tx_slots[d.tx_tail]);
+    }
+}
+
+fun tx_wait_sem(d: *Device, value: u64) u1 {
+    var wi: vk.SemaphoreWaitInfo = vk.SemaphoreWaitInfo{
+        sType: vk.STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, semaphoreCount: 1, pSemaphores: ?d.tx_sem, pValues: ?value
+    };
+    ret d.commands.vkWaitSemaphores(d.device, ?wi, FOREVER) == vk.SUCCESS;
+}
+
+fun tx_wait_one(d: *Device) u1 {
+    if (d.tx_pending == 0) { ret 1; }
+    val slot: *TxSlot = ?d.tx_slots[d.tx_tail];
+    if (!tx_wait_sem(d, slot.signal_val)) { ret 0; }
+    tx_retire(d, slot);
+    tx_poll(d);
+    ret 1;
+}
+
+fun tx_begin(d: *Device) *TxSlot {
+    val slot: *TxSlot = ?d.tx_slots[d.tx_head];
+    if (slot.recording) { ret slot; }
+
+    tx_poll(d);
+    for (d.tx_pending == TX_SLOTS) {
+        if (!tx_wait_one(d)) { ret nil; }
+    }
+    if (d.commands.vkResetCommandPool(d.device, slot.pool, 0) != vk.SUCCESS) { ret nil; }
+    if (d.profile.active && d.tx_can_profile && slot.queries != nil) {
+        d.commands.vkResetQueryPool(d.device, slot.queries, 0, TX_QUERIES);
+    }
+    var info: vk.CommandBufferBeginInfo = vk.CommandBufferBeginInfo{
+        sType: vk.STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, flags: vk.COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    };
+    if (d.commands.vkBeginCommandBuffer(slot.cmd, ?info) != vk.SUCCESS) { ret nil; }
+
+    slot.ring_start  = d.tx_write_pos;
+    slot.ring_end    = d.tx_write_pos;
+    slot.wait_comp   = 0;
+    slot.bytes       = 0;
+    slot.copies      = 0;
+    slot.query_pairs = 0;
+    slot.recording   = 1;
+    ret slot;
+}
+
+fun tx_flush(d: *Device) u1 {
+    val slot: *TxSlot = ?d.tx_slots[d.tx_head];
+    if (!slot.recording) { ret 1; }
+
+    slot.recording = 0;
+    if (d.commands.vkEndCommandBuffer(slot.cmd) != vk.SUCCESS) { ret 0; }
+
+    val sig_val: u64                            = d.tx_seq + 1;
+    var ts:      vk.TimelineSemaphoreSubmitInfo = vk.TimelineSemaphoreSubmitInfo{
+        sType:                     vk.STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        signalSemaphoreValueCount: 1, pSignalSemaphoreValues: ?sig_val
+    };
+    var info: vk.SubmitInfo = vk.SubmitInfo{
+        sType:                vk.STRUCTURE_TYPE_SUBMIT_INFO, pNext: ?ts, commandBufferCount: 1, pCommandBuffers: ?slot.cmd,
+        signalSemaphoreCount: 1, pSignalSemaphores: ?d.tx_sem
+    };
+    var wait_stage: u32 = vk.PIPELINE_STAGE_TRANSFER_BIT;
+    var wait_val:   u64 = slot.wait_comp;
+    if (slot.wait_comp > d.tx_waited_comp) {
+        ts.waitSemaphoreValueCount = 1;
+        ts.pWaitSemaphoreValues    = ?wait_val;
+        info.waitSemaphoreCount    = 1;
+        info.pWaitSemaphores       = ?d.comp_sem;
+        info.pWaitDstStageMask     = ?wait_stage;
+    }
+
+    if (d.commands.vkQueueSubmit(d.tx_queue, 1, ?info, nil) != vk.SUCCESS) { ret 0; }
+    d.tx_seq = sig_val;
+    if (slot.wait_comp > d.tx_waited_comp) { d.tx_waited_comp = slot.wait_comp; }
+    slot.signal_val = sig_val;
+    slot.ring_end   = d.tx_write_pos;
+    slot.pending    = 1;
+    d.tx_head       = (d.tx_head + 1) % TX_SLOTS;
+    d.tx_pending    = d.tx_pending + 1;
+    ret 1;
+}
+
+fun tx_settle(d: *Device) u1 {
+    if (!tx_flush(d))              { ret 0; }
+    if (d.tx_pending == 0)         { ret 1; }
+    if (!tx_wait_sem(d, d.tx_seq)) { ret 0; }
+    for (d.tx_pending > 0) {
+        tx_retire(d, ?d.tx_slots[d.tx_tail]);
+    }
+    ret 1;
+}
+
+fun tx_ring_reserve(d: *Device, bytes: usize, out_off: *usize) u1 {
+    val ring: usize = d.tx_staging.size;
+    if (bytes > ring)                                                   { ret 0; }
+    if (d.tx_free_pos == 0 && d.tx_write_pos == 0 && d.tx_pending == 0) { d.tx_free_pos = ring::u64; }
+    tx_poll(d);
+
+    val cur_off: usize = (d.tx_write_pos % ring::u64)::usize;
+    var off:     usize = cur_off;
+    var pad:     usize = 0;
+    if (cur_off + bytes > ring) {
+        pad = ring - cur_off;
+        off = 0;
+    }
+    val new_end: u64 = d.tx_write_pos + pad::u64 + bytes::u64;
+    for (new_end > d.tx_free_pos) {
+        if (d.tx_pending == 0) {
+            val cur: *TxSlot = ?d.tx_slots[d.tx_head];
+            if (!cur.recording || cur.bytes == 0) {
+                cur.ring_start = d.tx_write_pos + pad::u64;
+                d.tx_free_pos  = cur.ring_start + ring::u64;
+            }
+            or {
+                d.tx_free_pos = cur.ring_start + ring::u64;
+            }
+            brk;
+        }
+        if (!tx_wait_one(d)) { ret 0; }
+    }
+
+    d.tx_write_pos = new_end;
+    @out_off       = off;
+    ret 1;
+}
+
+fun tx_barrier(d: *Device, cmd: vk.CommandBuffer, dst_host: u1) {
+    var b: vk.MemoryBarrier = vk.MemoryBarrier{
+        sType:         vk.STRUCTURE_TYPE_MEMORY_BARRIER,
+        srcAccessMask: vk.ACCESS_TRANSFER_WRITE_BIT,
+        dstAccessMask: vk.ACCESS_TRANSFER_READ_BIT | vk.ACCESS_TRANSFER_WRITE_BIT
+    };
+    var dst_stages: u32 = vk.PIPELINE_STAGE_TRANSFER_BIT;
+    if (dst_host) {
+        b.dstAccessMask = vk.ACCESS_HOST_READ_BIT;
+        dst_stages      = vk.PIPELINE_STAGE_HOST_BIT;
+    }
+    d.commands.vkCmdPipelineBarrier(cmd, vk.PIPELINE_STAGE_TRANSFER_BIT, dst_stages, 0, 1, ?b, 0, nil, 0, nil);
+}
+
+fun transfer_async(d: *Device, w: *Allocation, offset: usize, data: *u8, size: usize, upload: u1) u1 {
+    val staging: *u8 = d.tx_staging.mapped;
+
+    var need_comp: u64 = w.comp_write;
+    if (upload && w.comp_read > need_comp) { need_comp = w.comp_read; }
+    val kick_comp: u1 = upload && size >= TX_CHUNK && d.frames[d.current].recording && d.frames[d.current].dispatches > 0;
+    if ((need_comp > d.comp_seq || kick_comp) && !flush(d)) { ret 0; }
+
+    val open: *TxSlot = ?d.tx_slots[d.tx_head];
+    if (!upload && open.recording && !tx_flush(d)) { ret 0; }
+    if (upload && open.recording && need_comp > open.wait_comp && need_comp > d.tx_waited_comp && open.bytes >= 262144) {
+        if (!tx_flush(d)) { ret 0; }
+    }
+
+    var zero_first: u1    = 0;
+    var tail_zero:  usize = 0;
+    if (w.needs_zero && upload) {
+        val full_cover: u1 = offset == 0 && (size >= w.size || (size < w.size && w.size - size < WORD));
+        if (full_cover) {
+            if (size < w.size) { tail_zero = w.size - size; }
+        }
+        or { zero_first = 1; }
+        w.needs_zero = 0;
+    }
+
+    var chunk_max: usize = TX_CHUNK;
+    val half_ring: usize = d.tx_staging.size / 2;
+    if (half_ring > 0 && half_ring < chunk_max) { chunk_max = half_ring; }
+
+    val prior_tx: u1    = w.tx_write_op > d.tx_barrier_op || (upload && w.tx_read_op > d.tx_barrier_op);
+    var first:    u1    = 1;
+    var prev_on:  u1    = 0;
+    var prev_sig: u64   = 0;
+    var prev_off: usize = 0;
+    var prev_n:   usize = 0;
+    var prev_pos: usize = 0;
+
+    var done: usize = 0;
+    for (done < size) {
+        var n: usize = size - done;
+        if (n > chunk_max) { n = chunk_max; }
+        var extra: usize = 0;
+        if (upload && done + n == size) { extra = tail_zero; }
+        val want: usize = n + extra;
+
+        if (upload && d.tx_slots[d.tx_head].recording) {
+            val cur:     *TxSlot = ?d.tx_slots[d.tx_head];
+            val ring_u:  usize   = d.tx_staging.size;
+            val cur_off: usize   = (d.tx_write_pos % ring_u::u64)::usize;
+            var pad:     u64     = 0;
+            if (cur_off + want > ring_u) { pad = (ring_u - cur_off)::u64; }
+            val wraps_self: u1 = d.tx_write_pos + pad + want::u64 > cur.ring_start + ring_u::u64;
+            if (cur.bytes + want > chunk_max || cur.copies >= TX_MAX_COPIES ||
+                (d.profile.active && cur.query_pairs >= TX_MAX_COPIES) || wraps_self) {
+                if (!tx_flush(d)) {
+                    if (prev_on) { tx_wait_sem(d, prev_sig); }
+                    ret 0;
+                }
+            }
+        }
+
+        val slot: *TxSlot = tx_begin(d);
+        if (slot == nil) {
+            if (prev_on) { tx_wait_sem(d, prev_sig); }
+            ret 0;
+        }
+        var off: usize = 0;
+        if (!tx_ring_reserve(d, want, ?off)) {
+            if (prev_on) { tx_wait_sem(d, prev_sig); }
+            ret 0;
+        }
+        if (first && need_comp > slot.wait_comp) { slot.wait_comp = need_comp; }
+
+        if (first && zero_first) {
+            d.commands.vkCmdFillBuffer(slot.cmd, w.buffer, 0, vk.WHOLE_SIZE, 0);
+            tx_barrier(d, slot.cmd, 0);
+            d.tx_op_seq     = d.tx_op_seq + 1;
+            d.tx_barrier_op = d.tx_op_seq;
+        }
+        or (first && prior_tx) {
+            tx_barrier(d, slot.cmd, 0);
+            d.tx_barrier_op = d.tx_op_seq;
+        }
+
+        val timed: u1 = profile_before_tx(d, slot);
+        if (upload) {
+            memory.raw_copy(?staging[off], ?data[done], n);
+            if (extra > 0) { memory.zero[u8](?staging[off + n], extra); }
+            var region: vk.BufferCopy = vk.BufferCopy{srcOffset: off, dstOffset: offset + done, size: want};
+            d.commands.vkCmdCopyBuffer(slot.cmd, d.tx_staging.buffer, w.buffer, 1, ?region);
+        }
+        or {
+            var region: vk.BufferCopy = vk.BufferCopy{srcOffset: offset + done, dstOffset: off, size: n};
+            d.commands.vkCmdCopyBuffer(slot.cmd, w.buffer, d.tx_staging.buffer, 1, ?region);
+            tx_barrier(d, slot.cmd, 1);
+        }
+        profile_after_tx(d, slot, timed);
+
+        d.tx_op_seq   = d.tx_op_seq + 1;
+        slot.bytes    = slot.bytes + want;
+        slot.copies   = slot.copies + 1;
+        slot.ring_end = d.tx_write_pos;
+        val sig: u64 = d.tx_seq + 1;
+        if (upload) {
+            w.tx_write    = sig;
+            w.tx_write_op = d.tx_op_seq;
+        }
+        or {
+            w.tx_read    = sig;
+            w.tx_read_op = d.tx_op_seq;
+        }
+
+        if (!upload) {
+            if (!tx_flush(d)) {
+                if (prev_on) { tx_wait_sem(d, prev_sig); }
+                ret 0;
+            }
+            if (prev_on) {
+                if (!tx_wait_sem(d, prev_sig)) { ret 0; }
+                memory.raw_copy(?data[prev_pos], ?staging[prev_off], prev_n);
+                tx_poll(d);
+            }
+            prev_on  = 1;
+            prev_sig = sig;
+            prev_off = off;
+            prev_n   = n;
+            prev_pos = done;
+        }
+        or (slot.bytes >= chunk_max || slot.copies >= TX_MAX_COPIES ||
+            (d.profile.active && slot.query_pairs >= TX_MAX_COPIES)) {
+            if (!tx_flush(d)) { ret 0; }
+        }
+        first = 0;
+        done  = done + n;
+    }
+
+    if (!upload && prev_on) {
+        if (!tx_wait_sem(d, prev_sig)) { ret 0; }
+        memory.raw_copy(?data[prev_pos], ?staging[prev_off], prev_n);
+        tx_poll(d);
+    }
+    ret 1;
+}
+
+fun transfer_inline(d: *Device, w: *Allocation, offset: usize, data: *u8, size: usize) u1 {
+    if (w.needs_zero && offset == 0 && size == w.size) { w.needs_zero = 0; }
+    var wa: [1]*Allocation = [1]*Allocation{w};
+    if (!ready_for(d, 0, 0, nil, 0, ?wa[0], 1)) { ret 0; }
+    val f: *Frame = ?d.frames[d.current];
+    order(d, f, nil, nil, nil, w.buffer);
+    val timed: u1 = profile_before(d, f, vk.PIPELINE_STAGE_TRANSFER_BIT::i32);
+    d.commands.vkCmdUpdateBuffer(f.cmd, w.buffer, offset::u64, size::u64, data);
+    profile_after(d, f, timed, vk.PIPELINE_STAGE_TRANSFER_BIT::i32);
+    ret 1;
 }
 
 # reserve n bytes of the current frame's staging range, moving to a fresh frame when it is full
@@ -1959,6 +2635,17 @@ fun stage(d: *Device, n: usize) usize {
 }
 
 fun transfer_staged(d: *Device, w: *Allocation, offset: usize, data: *u8, size: usize, upload: u1) u1 {
+    if (w.needs_zero) {
+        val full_cover: u1 = upload && offset == 0 && size == w.size;
+        if (!full_cover) {
+            if (!begin(d)) { ret 0; }
+            val ff: *Frame = ?d.frames[d.current];
+            order(d, ff, nil, nil, nil, w.buffer);
+            d.commands.vkCmdFillBuffer(ff.cmd, w.buffer, 0, vk.WHOLE_SIZE, 0);
+        }
+        w.needs_zero = 0;
+    }
+
     val staging: *u8   = d.staging.mapped;
     var done:    usize = 0;
     for (done < size) {
@@ -2004,9 +2691,58 @@ fun transfer(context: ptr, buffer: *B.Buffer, offset: usize, host: ptr, size: us
         ret 1;
     }
     if (size == 0) { ret 1; }
+    if (!upload && w.needs_zero) {
+        memory.zero[u8](data, size);
+        ret 1;
+    }
 
     profile_begin_item(d, B.Timed.transfer{size});
-    val ok: u1 = transfer_staged(d, w, offset, data, size, upload);
+    var ok: u1 = 0;
+    if (upload && size <= INLINE_UPLOAD && (offset & 3) == 0 && (size & 3) == 0 &&
+        d.commands.vkCmdUpdateBuffer != nil) {
+        ok = transfer_inline(d, w, offset, data, size);
+    }
+    or (d.has_async && (!d.profile.active || d.tx_can_profile)) {
+        ok = transfer_async(d, w, offset, data, size, upload);
+    }
+    or {
+        var need_tx: u64 = 0;
+        if (d.has_async) {
+            need_tx = w.tx_write;
+            if (upload && w.tx_read > need_tx) { need_tx = w.tx_read; }
+        }
+        if (d.has_async && need_tx > d.tx_done && !tx_settle(d)) {
+            ok = 0;
+        }
+        or {
+            var staged_ready: u1 = 1;
+            if (d.has_async && need_tx > d.comp_waited_tx) {
+                if (!begin(d)) {
+                    staged_ready = 0;
+                }
+                or {
+                    var ff: *Frame = ?d.frames[d.current];
+                    if (ff.dispatches > 0 && need_tx > ff.wait_tx && need_tx > d.tx_done) {
+                        if (!flush(d) || !begin(d)) { staged_ready = 0; }
+                        or                          { ff = ?d.frames[d.current]; }
+                    }
+                    if (staged_ready && need_tx > ff.wait_tx) { ff.wait_tx = need_tx; }
+                }
+            }
+            if (staged_ready && transfer_staged(d, w, offset, data, size, upload)) {
+                ok = 1;
+                if (d.has_async) {
+                    if (upload) {
+                        if (d.frames[d.current].recording) { w.comp_write = d.comp_seq + 1; }
+                        or                                 { w.comp_write = d.comp_seq; }
+                    }
+                    or {
+                        w.comp_read = d.comp_seq;
+                    }
+                }
+            }
+        }
+    }
     profile_finish_item(d, ok);
     ret ok;
 }
@@ -2228,9 +2964,15 @@ fun record(d: *Device, entry: u32, s: *L.Shape, a: *Allocation, b: *Allocation, 
     if (x > d.limits.maxComputeWorkGroupCount[0] || rows > d.limits.maxComputeWorkGroupCount[1] ||
         z > d.limits.maxComputeWorkGroupCount[2]) { ret 0; }
 
+    var third_alloc: *Allocation = nil;
+    if (ENTRIES[entry].joins) { third_alloc = ?d.scratch; }
+    if (bias != nil)          { third_alloc = bias; }
+    var r_allocs: [READS]*Allocation = [READS]*Allocation{a, b, third_alloc};
+    var w_allocs: [1]*Allocation     = [1]*Allocation{y};
+
     val number: u32         = variant(entry, s.types, bias != nil);
     val code:   vk.Pipeline = pipeline(d, number);
-    if (code == nil || !ready(d, 0)) { ret 0; }
+    if (code == nil || !ready_for(d, 0, 1, ?r_allocs[0], READS, ?w_allocs[0], 1)) { ret 0; }
     var set: vk.DescriptorSet = cached(?d.frames[d.current], a.buffer, b.buffer, y.buffer);
     if (set == nil) {
         set = describe(d, a, b, y);
@@ -2241,8 +2983,7 @@ fun record(d: *Device, entry: u32, s: *L.Shape, a: *Allocation, b: *Allocation, 
 
     val f:     *Frame    = ?d.frames[d.current];
     var third: vk.Buffer = nil;
-    if (ENTRIES[entry].joins) { third = d.scratch.buffer; }
-    if (bias != nil)          { third = bias.buffer; }
+    if (third_alloc != nil) { third = third_alloc.buffer; }
     order(d, f, a.buffer, b.buffer, third, y.buffer);
     if (f.pipeline != number) {
         d.commands.vkCmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, code);
@@ -2421,13 +3162,18 @@ fun swept(d: *Device, p: *S.Plan, s: *L.Shape, a: *Allocation, b: *Allocation, b
     if (most == 0)                                          { most = 1; }
     if (most > d.limits.maxComputeWorkGroupCount[0]::usize) { most = d.limits.maxComputeWorkGroupCount[0]::usize; }
 
+    var third_alloc: *Allocation = bias;
+    if (third_alloc == nil && ENTRIES[SWEEP + p.kernel].joins) { third_alloc = ?d.scratch; }
+    var r_allocs: [READS]*Allocation = [READS]*Allocation{a, b, third_alloc};
+    var w_allocs: [1]*Allocation     = [1]*Allocation{y};
+
     var first: usize = 0;
     for (first < p.total) {
         var n: usize = p.total - first;
         if (n > most) { n = most; }
 
         val work: usize = n * p.cost;
-        if (!ready(d, work)) { ret 0; }
+        if (!ready_for(d, work, 1, ?r_allocs[0], READS, ?w_allocs[0], 1)) { ret 0; }
         val f:     *Frame = ?d.frames[d.current];
         val at:    usize  = (d.current::usize * SUBMIT::usize + f.dispatches::usize) * d.stride;
         val plans: *u8    = d.plans.mapped;
@@ -2957,7 +3703,23 @@ fun dispatch_adam(d: *Device, c: *B.Command, p: *B.Adam, count: usize) u1 {
         };
         if (d.commands.vkCreateComputePipelines(d.device, d.cache, 1, ?info, nil, ?d.adam_pipeline) != vk.SUCCESS) { ret 0; }
     }
-    if (!ready(d, 0)) { ret 0; }
+
+    val g:    *Allocation = c.a.buffer.handle;
+    val y:    *Allocation = c.y.buffer.handle;
+    val m:    *Allocation = c.more[0].buffer.handle;
+    val v:    *Allocation = c.more[1].buffer.handle;
+    var flag: *Allocation = y;
+    if (c.more[2].buffer != nil) { flag = c.more[2].buffer.handle; }
+
+    var r_allocs: [4]*Allocation = [4]*Allocation{g, y, m, v};
+    if (c.more[2].buffer != nil) {
+        var w_allocs: [1]*Allocation = [1]*Allocation{flag};
+        if (!ready_for(d, 0, 1, ?r_allocs[0], 4, ?w_allocs[0], 1)) { ret 0; }
+    }
+    or {
+        var w_allocs: [3]*Allocation = [3]*Allocation{y, m, v};
+        if (!ready_for(d, 0, 1, ?r_allocs[0], 4, ?w_allocs[0], 3)) { ret 0; }
+    }
 
     val f:     *Frame                       = ?d.frames[d.current];
     var set:   vk.DescriptorSet;
@@ -2966,13 +3728,6 @@ fun dispatch_adam(d: *Device, c: *B.Command, p: *B.Adam, count: usize) u1 {
         descriptorSetCount: 1, pSetLayouts: ?d.adam_set_layout
     };
     if (d.commands.vkAllocateDescriptorSets(d.device, ?alloc, ?set) != vk.SUCCESS) { ret 0; }
-
-    val g:    *Allocation = c.a.buffer.handle;
-    val y:    *Allocation = c.y.buffer.handle;
-    val m:    *Allocation = c.more[0].buffer.handle;
-    val v:    *Allocation = c.more[1].buffer.handle;
-    var flag: *Allocation = y;
-    if (c.more[2].buffer != nil) { flag = c.more[2].buffer.handle; }
 
     val at:      usize                               = (d.current::usize * SUBMIT::usize + f.dispatches::usize) * d.stride;
     var buffers: [ADAM_SLOTS]vk.DescriptorBufferInfo = [ADAM_SLOTS]vk.DescriptorBufferInfo{
@@ -3028,7 +3783,16 @@ fun custom_ready(d: *Device, custom: *B.Custom, ck: *CustomKernel) u1 {
     ret custom.param_len % WORD == 0 && custom.param_len <= d.limits.maxPushConstantsSize::usize;
 }
 
-fun collect_custom_bindings(d: *Device, custom: *B.Custom, allocs: **Allocation, reads: *vk.Buffer, nr: *u32, writes: *vk.Buffer, nw: *u32) u1 {
+fun collect_custom_bindings(
+    d: *Device,
+    custom: *B.Custom,
+    allocs: **Allocation,
+    r_allocs: **Allocation,
+    reads: *vk.Buffer,
+    nr: *u32,
+    w_allocs: **Allocation,
+    writes: *vk.Buffer,
+    nw: *u32) u1 {
     var r: u32   = 0;
     var w: u32   = 0;
     var i: usize = 0;
@@ -3041,12 +3805,14 @@ fun collect_custom_bindings(d: *Device, custom: *B.Custom, allocs: **Allocation,
         allocs[i] = a;
         val acc: B.Access = custom.bindings[i].access;
         if (sel acc.read || sel acc.read_write) {
-            reads[r] = a.buffer;
-            r        = r + 1;
+            r_allocs[r] = a;
+            reads[r]    = a.buffer;
+            r           = r + 1;
         }
         if (sel acc.write || sel acc.read_write) {
-            writes[w] = a.buffer;
-            w         = w + 1;
+            w_allocs[w] = a;
+            writes[w]   = a.buffer;
+            w           = w + 1;
         }
         i = i + 1;
     }
@@ -3086,23 +3852,22 @@ fun dispatch_custom(d: *Device, custom: *B.Custom) u1 {
     val ck: *CustomKernel = custom.kernel.handle;
     if (!custom_ready(d, custom, ck)) { ret 0; }
 
-    var allocs: [TRACKED]*Allocation;
-    var reads:  [TRACKED]vk.Buffer;
-    var writes: [TRACKED]vk.Buffer;
-    var nr:     u32 = 0;
-    var nw:     u32 = 0;
-    if (!collect_custom_bindings(d, custom, ?allocs[0], ?reads[0], ?nr, ?writes[0], ?nw)) { ret 0; }
-    if (custom.grid[0] == 0 || custom.grid[1] == 0 || custom.grid[2] == 0)                { ret 1; }
+    var allocs:   [TRACKED]*Allocation;
+    var r_allocs: [TRACKED]*Allocation;
+    var w_allocs: [TRACKED]*Allocation;
+    var reads:    [TRACKED]vk.Buffer;
+    var writes:   [TRACKED]vk.Buffer;
+    var nr:       u32 = 0;
+    var nw:       u32 = 0;
+    if (!collect_custom_bindings(d, custom, ?allocs[0], ?r_allocs[0], ?reads[0], ?nr, ?w_allocs[0], ?writes[0], ?nw)) { ret 0; }
+    if (custom.grid[0] == 0 || custom.grid[1] == 0 || custom.grid[2] == 0)                                            { ret 1; }
     if (custom.grid[0] > d.limits.maxComputeWorkGroupCount[0] ||
         custom.grid[1] > d.limits.maxComputeWorkGroupCount[1] ||
         custom.grid[2] > d.limits.maxComputeWorkGroupCount[2]) { ret 0; }
 
     var slots: u32 = 1;
-    if (custom.count > 0) { slots = (custom.count::u32 + ADAM_BINDINGS - 1) / ADAM_BINDINGS; }
-    if (!begin(d))        { ret 0; }
-    if (!takes(d, ?d.frames[d.current], slots)) {
-        if (!flush(d) || !begin(d)) { ret 0; }
-    }
+    if (custom.count > 0)                                            { slots = (custom.count::u32 + ADAM_BINDINGS - 1) / ADAM_BINDINGS; }
+    if (!ready_for(d, 0, slots, ?r_allocs[0], nr, ?w_allocs[0], nw)) { ret 0; }
 
     val f:   *Frame = ?d.frames[d.current];
     var set: vk.DescriptorSet;
@@ -3301,14 +4066,14 @@ fun sdpa_record(
     v: *Allocation,
     y: *Allocation,
     aux: *Allocation,
-    reads: *vk.Buffer,
+    r_allocs: **Allocation,
     n_reads: u32,
-    writes: *vk.Buffer,
+    w_allocs: **Allocation,
     n_writes: u32,
     gx: usize,
     gy: usize,
     gz: usize) u1 {
-    if (!ready(d, 0)) { ret 0; }
+    if (!ready_for(d, 0, 1, r_allocs, n_reads, w_allocs, n_writes)) { ret 0; }
 
     val f:     *Frame                       = ?d.frames[d.current];
     var set:   vk.DescriptorSet;
@@ -3336,7 +4101,19 @@ fun sdpa_record(
     val plans: *u8 = d.plans.mapped;
     memory.raw_copy(?plans[at], params, $size_of(L.Sdpa));
 
-    order_many(d, f, reads, n_reads, writes, n_writes);
+    var reads:  [4]vk.Buffer;
+    var writes: [1]vk.Buffer;
+    i = 0;
+    for (i < n_reads) {
+        reads[i] = r_allocs[i].buffer;
+        i        = i + 1;
+    }
+    i = 0;
+    for (i < n_writes) {
+        writes[i] = w_allocs[i].buffer;
+        i         = i + 1;
+    }
+    order_many(d, f, ?reads[0], n_reads, ?writes[0], n_writes);
 
     val pipe_id: u32 = SDPA_BASE + id;
     if (f.pipeline != pipe_id) {
@@ -3409,21 +4186,21 @@ fun dispatch_sdpa(d: *Device, c: *B.Command, s: *B.Sdpa) u1 {
         params.splits = splits::u32;
         params.g_tile = g_tile::u32;
         if (splits == 1) {
-            var reads:      [4]vk.Buffer = [4]vk.Buffer{q.buffer, k.buffer, v.buffer, y.buffer};
-            var writes_buf: [1]vk.Buffer = [1]vk.Buffer{y.buffer};
-            ret sdpa_record(d, id, code, ?params, q, k, v, y, y, ?reads[0], 4, ?writes_buf[0], 1, 1, q_groups, br_total);
+            var r_allocs: [4]*Allocation = [4]*Allocation{q, k, v, y};
+            var w_allocs: [1]*Allocation = [1]*Allocation{y};
+            ret sdpa_record(d, id, code, ?params, q, k, v, y, y, ?r_allocs[0], 4, ?w_allocs[0], 1, 1, q_groups, br_total);
         }
 
         val combine: vk.Pipeline = sdpa_pipeline(d, SDPA_DECODE_COMBINE);
         if (combine == nil) { ret 0; }
-        val aux:       *Allocation  = ?d.scratch;
-        var p1_reads:  [3]vk.Buffer = [3]vk.Buffer{q.buffer, k.buffer, v.buffer};
-        var p1_writes: [1]vk.Buffer = [1]vk.Buffer{aux.buffer};
+        val aux:       *Allocation    = ?d.scratch;
+        var p1_reads:  [3]*Allocation = [3]*Allocation{q, k, v};
+        var p1_writes: [1]*Allocation = [1]*Allocation{aux};
         if (!sdpa_record(d, id, code, ?params, q, k, v, y, aux, ?p1_reads[0], 3, ?p1_writes[0], 1, splits, q_groups, br_total)) {
             ret 0;
         }
-        var p2_reads:  [2]vk.Buffer = [2]vk.Buffer{aux.buffer, y.buffer};
-        var p2_writes: [1]vk.Buffer = [1]vk.Buffer{y.buffer};
+        var p2_reads:  [2]*Allocation = [2]*Allocation{aux, y};
+        var p2_writes: [1]*Allocation = [1]*Allocation{y};
         ret sdpa_record(d, SDPA_DECODE_COMBINE, combine, ?params, q, k, v, y, aux, ?p2_reads[0], 2, ?p2_writes[0], 1,
             c.dims[2], c.dims[1], c.dims[0]);
     }
@@ -3432,9 +4209,9 @@ fun dispatch_sdpa(d: *Device, c: *B.Command, s: *B.Sdpa) u1 {
     val gy: usize = c.dims[1];
     val gz: usize = c.dims[0];
 
-    var reads:      [4]vk.Buffer = [4]vk.Buffer{q.buffer, k.buffer, v.buffer, y.buffer};
-    var writes_buf: [1]vk.Buffer = [1]vk.Buffer{y.buffer};
-    ret sdpa_record(d, id, code, ?params, q, k, v, y, y, ?reads[0], 4, ?writes_buf[0], 1, gx, gy, gz);
+    var r_allocs: [4]*Allocation = [4]*Allocation{q, k, v, y};
+    var w_allocs: [1]*Allocation = [1]*Allocation{y};
+    ret sdpa_record(d, id, code, ?params, q, k, v, y, y, ?r_allocs[0], 4, ?w_allocs[0], 1, gx, gy, gz);
 }
 
 # whether neighbouring pairs along the last output axis lie in aligned 32-bit words
@@ -6083,4 +6860,331 @@ test sdpa_supports_and_routing {
     if (enc.scale != 0.125f32)                                                            { ret 33; }
     if (SDPA_ENTRIES[SDPA_DECODE_COMBINE].coop || SDPA_ENTRIES[SDPA_TILE64_SINGLE].coop)  { ret 34; }
     if (!SDPA_ENTRIES[SDPA_COOP_HALF_64].coop || !SDPA_ENTRIES[SDPA_COOP_BFLOAT_64].coop) { ret 35; }
+}
+
+#[testing]
+rec TxMock {
+    comp_queue:      vk.Queue;
+    tx_queue:        vk.Queue;
+    comp_sem:        vk.Semaphore;
+    tx_sem:          vk.Semaphore;
+    comp_done:       u64;
+    tx_done:         u64;
+    comp_submits:    u32;
+    tx_submits:      u32;
+    last_tx_wait:    u64;
+    last_tx_sig:     u64;
+    last_comp_wait:  u64;
+    last_comp_sig:   u64;
+    fill_calls:      u32;
+    tx_fill_calls:   u32;
+    tx_copy_calls:   u32;
+    tx_barrier_host: u32;
+    tx_barrier_xfer: u32;
+    wait_sem_calls:  u32;
+    last_wait_val:   u64;
+    reset_host_q:    u32;
+    reset_cmd_q:     u32;
+    copy_src_off:    u64;
+    copy_dst_off:    u64;
+    copy_size:       u64;
+    update_calls:    u32;
+    hold_tx:         u1;
+}
+
+#[testing]
+var tm: TxMock;
+
+#[testing]
+fun tm_reset() {
+    tm            = TxMock{};
+    tm.comp_queue = 0x11::usize:~ptr;
+    tm.tx_queue   = 0x12::usize:~ptr;
+    tm.comp_sem   = 0x21::usize:~ptr;
+    tm.tx_sem     = 0x22::usize:~ptr;
+}
+
+#[testing]
+#[convention("platform")]
+fun tm_submit(queue: vk.Queue, count: u32, infos: *vk.SubmitInfo, fence: vk.Fence) i32 {
+    if (count > 0 && infos != nil) {
+        val ts: *vk.TimelineSemaphoreSubmitInfo = infos[0].pNext;
+        var wv: u64                             = 0;
+        var sv: u64                             = 0;
+        if (ts != nil) {
+            if (ts.waitSemaphoreValueCount > 0 && ts.pWaitSemaphoreValues != nil)     { wv = @ts.pWaitSemaphoreValues; }
+            if (ts.signalSemaphoreValueCount > 0 && ts.pSignalSemaphoreValues != nil) { sv = @ts.pSignalSemaphoreValues; }
+        }
+        if (queue == tm.tx_queue) {
+            tm.tx_submits   = tm.tx_submits + 1;
+            tm.last_tx_wait = wv;
+            tm.last_tx_sig  = sv;
+            if (!tm.hold_tx) { tm.tx_done = sv; }
+        }
+        or {
+            tm.comp_submits   = tm.comp_submits + 1;
+            tm.last_comp_wait = wv;
+            tm.last_comp_sig  = sv;
+            tm.comp_done      = sv;
+        }
+    }
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun tm_get_sem(device: vk.Device, sem: vk.Semaphore, out: *u64) i32 {
+    if (sem == tm.tx_sem) { @out = tm.tx_done; }
+    or                    { @out = tm.comp_done; }
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun tm_wait_sem(device: vk.Device, info: *vk.SemaphoreWaitInfo, timeout: u64) i32 {
+    tm.wait_sem_calls = tm.wait_sem_calls + 1;
+    if (info != nil && info.pValues != nil) {
+        tm.last_wait_val = @info.pValues;
+        tm.tx_done       = tm.last_wait_val;
+    }
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun tm_fill_buf(cmd: vk.CommandBuffer, buf: vk.Buffer, off: u64, size: u64, val_u32: u32) {
+    tm.fill_calls = tm.fill_calls + 1;
+    if (cmd:~usize >= 0x800 && cmd:~usize < 0x820) { tm.tx_fill_calls = tm.tx_fill_calls + 1; }
+}
+
+#[testing]
+#[convention("platform")]
+fun tm_copy_buf(cmd: vk.CommandBuffer, src: vk.Buffer, dst: vk.Buffer, count: u32, regions: *vk.BufferCopy) {
+    tm.tx_copy_calls = tm.tx_copy_calls + 1;
+    if (count > 0 && regions != nil) {
+        tm.copy_src_off = regions[0].srcOffset;
+        tm.copy_dst_off = regions[0].dstOffset;
+        tm.copy_size    = regions[0].size;
+    }
+}
+
+#[testing]
+#[convention("platform")]
+fun tm_update_buf(cmd: vk.CommandBuffer, dst: vk.Buffer, off: u64, size: u64, data: ptr) {
+    tm.update_calls = tm.update_calls + 1;
+}
+
+#[testing]
+#[convention("platform")]
+fun tm_barrier(cmd: vk.CommandBuffer, src: u32, dst: u32, flags: u32, mc: u32, mb: *vk.MemoryBarrier, bc: u32, bb: *vk.BufferMemoryBarrier, ic: u32, ib: *vk.ImageMemoryBarrier) {
+    barrier_count = barrier_count + 1;
+    if ((dst & vk.PIPELINE_STAGE_HOST_BIT) != 0)     { tm.tx_barrier_host = tm.tx_barrier_host + 1; }
+    if ((dst & vk.PIPELINE_STAGE_TRANSFER_BIT) != 0) { tm.tx_barrier_xfer = tm.tx_barrier_xfer + 1; }
+}
+
+#[testing]
+#[convention("platform")]
+fun tm_reset_q_host(device: vk.Device, pool: vk.QueryPool, first: u32, count: u32) {
+    tm.reset_host_q = tm.reset_host_q + 1;
+}
+
+#[testing]
+#[convention("platform")]
+fun tm_reset_q_cmd(cmd: vk.CommandBuffer, pool: vk.QueryPool, first: u32, count: u32) {
+    tm.reset_cmd_q = tm.reset_cmd_q + 1;
+}
+
+#[testing]
+#[convention("platform")]
+fun tm_get_query_results(device: vk.Device, pool: vk.QueryPool, first: u32, count: u32, data_size: u64, data: ptr, stride: u64, flags: u32) i32 {
+    val dst: *u64 = data;
+    var i:   u32  = 0;
+    for (i < count) {
+        dst[i] = 100 + i::u64 * 25;
+        i      = i + 1;
+    }
+    ret vk.SUCCESS;
+}
+
+test async_transfer__queue_selection {
+    var queues: [3]vk.QueueFamilyProperties = [3]vk.QueueFamilyProperties{
+        vk.QueueFamilyProperties{queueFlags: vk.QUEUE_GRAPHICS_BIT | vk.QUEUE_COMPUTE_BIT | vk.QUEUE_TRANSFER_BIT, queueCount: 16},
+        vk.QueueFamilyProperties{queueFlags: vk.QUEUE_COMPUTE_BIT | vk.QUEUE_TRANSFER_BIT, queueCount: 4},
+        vk.QueueFamilyProperties{queueFlags: vk.QUEUE_TRANSFER_BIT | vk.QUEUE_SPARSE_BINDING_BIT, queueCount: 2}
+    };
+    if (find_transfer_family(?queues[0], 3, 0) != 2)       { ret 1; }
+    if (find_transfer_family(?queues[0], 2, 0) != INVALID) { ret 2; }
+    queues[2].queueCount = 0;
+    if (find_transfer_family(?queues[0], 3, 0) != INVALID) { ret 3; }
+    if (find_transfer_family(?queues[0], 1, 0) != INVALID) { ret 4; }
+}
+
+test async_transfer__hazards_ring_and_profiling {
+    pm_reset();
+    tm_reset();
+    barrier_count = 0;
+
+    var d: Device;
+    wire_custom_mock(?d);
+    reset_custom_frames(?d, 0);
+    d.has_async                           = 1;
+    d.tx_can_profile                      = 1;
+    d.timestamp_bits                      = 64;
+    d.tx_timestamp_bits                   = 64;
+    d.limits.timestampPeriod              = 1.0f32;
+    d.queue                               = tm.comp_queue;
+    d.tx_queue                            = tm.tx_queue;
+    d.comp_sem                            = tm.comp_sem;
+    d.tx_sem                              = tm.tx_sem;
+    d.commands.vkQueueSubmit              = tm_submit;
+    d.commands.vkGetSemaphoreCounterValue = tm_get_sem;
+    d.commands.vkWaitSemaphores           = tm_wait_sem;
+    d.commands.vkCmdFillBuffer            = tm_fill_buf;
+    d.commands.vkCmdCopyBuffer            = tm_copy_buf;
+    d.commands.vkCmdPipelineBarrier       = tm_barrier;
+    d.commands.vkResetQueryPool           = tm_reset_q_host;
+    d.commands.vkCmdResetQueryPool        = tm_reset_q_cmd;
+    d.commands.vkCmdWriteTimestamp        = pm_cmd_write_timestamp;
+    d.commands.vkGetQueryPoolResults      = tm_get_query_results;
+
+    var ring_buf: [64]u8;
+    d.tx_staging  = Allocation{buffer: 0x700::usize:~ptr, mapped: ?ring_buf[0], size: 64};
+    d.tx_free_pos = 64;
+    var i: u32 = 0;
+    for (i < TX_SLOTS) {
+        d.tx_slots[i] = TxSlot{
+            pool: (0x780 + i::usize):~ptr, cmd: (0x800 + i::usize):~ptr, queries: (0x900 + i::usize):~ptr
+        };
+        i = i + 1;
+    }
+    var bd: B.Device = B.Device{
+        context:     ?d,
+        supports:    supports,
+        transfer:    transfer,
+        synchronize: sync,
+        profiler:    B.Profiler{start: profile_start, label: profile_label, stop: profile_stop}
+    };
+
+    # full upload skips deferred zeroing and batches in TxSlot without immediate tx_queue submit
+    var src: [16]u8;
+    var dst: [16]u8;
+    var a1:  Allocation = Allocation{buffer: 0xa01::usize:~ptr, size: 16, needs_zero: 1};
+    var b1:  B.Buffer   = B.Buffer{device: ?bd, dtype: B.DType.single{}, bytes: 16, handle: ?a1};
+    src[0] = 0x5a;
+    if (!transfer(?d, ?b1, 0, ?src[0], 16, 1))                                                 { ret 1; }
+    if (a1.needs_zero || tm.fill_calls != 0 || tm.tx_submits != 0 || !d.tx_slots[0].recording) { ret 2; }
+    if (a1.tx_write != 1 || d.tx_slots[0].copies != 1)                                         { ret 3; }
+
+    # compute reading a1 flushes open TxSlot and attaches wait_tx to the compute submit
+    tm.hold_tx = 1;
+    var a2: Allocation     = Allocation{buffer: 0xa02::usize:~ptr, size: 16, needs_zero: 1};
+    var ra: [1]*Allocation = [1]*Allocation{?a1};
+    var wa: [1]*Allocation = [1]*Allocation{?a2};
+    if (!ready_for(?d, 0, 1, ?ra[0], 1, ?wa[0], 1))                              { ret 4; }
+    if (tm.tx_submits != 1 || d.frames[d.current].wait_tx != 1)                  { ret 5; }
+    if (tm.fill_calls != 1 || a2.needs_zero || a1.comp_read != 1)                { ret 6; }
+    if (!flush(?d))                                                              { ret 7; }
+    if (tm.comp_submits != 1 || tm.last_comp_wait != 1 || tm.last_comp_sig != 1) { ret 8; }
+    tm.hold_tx = 0;
+
+    # partial upload on a needs_zero buffer fills before copying and stays batched until compute needs it
+    var a3: Allocation = Allocation{buffer: 0xa03::usize:~ptr, size: 32, needs_zero: 1};
+    var b3: B.Buffer   = B.Buffer{device: ?bd, dtype: B.DType.single{}, bytes: 32, handle: ?a3};
+    if (!transfer(?d, ?b3, 16, ?src[0], 16, 1)) { ret 9; }
+    if (tm.tx_fill_calls != 1 || a3.needs_zero) { ret 10; }
+    tm.comp_done = 1;
+    var r3: [1]*Allocation = [1]*Allocation{?a3};
+    if (!ready_for(?d, 0, 1, ?r3[0], 1, ?wa[0], 1)) { ret 11; }
+    # overwriting upload (WAR) flushes compute (comp_seq -> 2) and waits on comp_sem when flushed
+    if (!transfer(?d, ?b3, 0, ?src[0], 16, 1))        { ret 12; }
+    if (!tx_flush(?d))                                { ret 13; }
+    if (tm.comp_submits != 2 || tm.last_tx_wait != 2) { ret 14; }
+
+    # download of an untouched needs_zero buffer zeroes host memory without GPU traffic
+    var a_untouched: Allocation = Allocation{buffer: 0xa04::usize:~ptr, size: 16, needs_zero: 1};
+    var b_untouched: B.Buffer   = B.Buffer{device: ?bd, dtype: B.DType.single{}, bytes: 16, handle: ?a_untouched};
+    dst[0] = 0xff;
+    val sub_before: u32 = tm.tx_submits;
+    if (!transfer(?d, ?b_untouched, 0, ?dst[0], 16, 0)) { ret 15; }
+    if (dst[0] != 0 || tm.tx_submits != sub_before)     { ret 16; }
+
+    # download waits on tx_sem with HOST_READ barrier without settling compute frames, and wraps ring
+    tm.tx_barrier_host = 0;
+    tm.wait_sem_calls  = 0;
+    if (!transfer(?d, ?b1, 0, ?dst[0], 16, 0))             { ret 17; }
+    if (tm.tx_barrier_host != 1 || tm.wait_sem_calls == 0) { ret 18; }
+    if (!transfer(?d, ?b3, 0, ?src[0], 32, 1))             { ret 19; }
+    if (tm.copy_src_off != 0)                              { ret 20; }
+
+    # batched profiling harvests multiple transfer samples from a single TxSlot using vkResetQueryPool
+    var samples: [4]B.Sample;
+    d.frames[0].queries = 0x910::usize:~ptr;
+    d.frames[1].queries = 0x911::usize:~ptr;
+    d.frames[2].queries = 0x912::usize:~ptr;
+    tm.reset_host_q     = 0;
+    tm.reset_cmd_q      = 0;
+    val sub_prof: u32 = tm.tx_submits;
+    if (!B.profile_start(?bd, ?samples[0], 4)) { ret 21; }
+    if (!transfer(?d, ?b1, 0, ?src[0], 16, 1)) { ret 22; }
+    if (!transfer(?d, ?b3, 0, ?src[0], 16, 1)) { ret 23; }
+    if (!settle(?d))                           { ret 24; }
+    var seen: usize = 0;
+    if (!B.profile_stop(?bd, ?seen) || seen != 2)                     { ret 25; }
+    if (tm.tx_submits != sub_prof + 1)                                { ret 26; }
+    if (tm.reset_host_q == 0 || tm.reset_cmd_q != 0)                  { ret 27; }
+    if (samples[0].duration_ns != 25 || samples[1].duration_ns != 25) { ret 28; }
+
+    # completed upload followed by download on same buffer still emits a transfer-to-transfer barrier via tx_op_seq
+    var a4: Allocation = Allocation{buffer: 0xa05::usize:~ptr, size: 16, needs_zero: 1};
+    var b4: B.Buffer   = B.Buffer{device: ?bd, dtype: B.DType.single{}, bytes: 16, handle: ?a4};
+    if (!transfer(?d, ?b4, 0, ?src[0], 16, 1)) { ret 29; }
+    if (!tx_settle(?d))                        { ret 30; }
+    if (d.tx_done < a4.tx_write)               { ret 31; }
+    tm.tx_barrier_xfer = 0;
+    if (!transfer(?d, ?b4, 0, ?dst[0], 16, 0))           { ret 32; }
+    if (tm.tx_barrier_xfer == 0 || d.tx_barrier_op == 0) { ret 33; }
+
+    # fallback transfer_staged download under active profiling records comp_seq (already settled), not comp_seq + 1
+    var stage_buf: [64]u8;
+    d.current        = 0;
+    d.staging        = Allocation{buffer: 0x701::usize:~ptr, mapped: ?stage_buf[0], size: 64};
+    d.tx_can_profile = 0;
+    if (!B.profile_start(?bd, ?samples[0], 4)) { ret 34; }
+    if (!transfer(?d, ?b4, 0, ?dst[0], 16, 0)) { ret 35; }
+    if (a4.comp_read != d.comp_seq)            { ret 36; }
+    if (!B.profile_stop(?bd, ?seen))           { ret 37; }
+    d.tx_can_profile = 1;
+
+    # tx_ring_reserve wrap-around when tx_pending == 0 and bytes > ring / 2 succeeds without looping
+    if (!tx_settle(?d))                        { ret 38; }
+    if (!transfer(?d, ?b3, 0, ?src[0], 32, 1)) { ret 39; }
+    if (!tx_settle(?d))                        { ret 40; }
+    # advance write_pos to 48 (bytes=16 wraps? no, force offset=48 via 16-byte reserve)
+    var off16: usize = 0;
+    if (!tx_ring_reserve(?d, 16, ?off16)) { ret 41; }
+    var wrap_slot: *TxSlot = tx_begin(?d);
+    if (wrap_slot == nil) { ret 42; }
+    var wrap_off: usize = 99;
+    if (!tx_ring_reserve(?d, 56, ?wrap_off)) { ret 43; }
+    if (wrap_off != 0)                       { ret 44; }
+    if (!tx_flush(?d) || !tx_settle(?d))     { ret 45; }
+
+    # transfer_async clamps chunk_max to ring / 2 (32 bytes), splitting 40 bytes into 32 + 8
+    var big_src: [40]u8;
+    var a5:      Allocation = Allocation{buffer: 0xa06::usize:~ptr, size: 40, needs_zero: 1};
+    var b5:      B.Buffer   = B.Buffer{device: ?bd, dtype: B.DType.single{}, bytes: 40, handle: ?a5};
+    if (!transfer(?d, ?b5, 0, ?big_src[0], 40, 1))  { ret 46; }
+    if (!tx_settle(?d))                             { ret 47; }
+    if (tm.copy_src_off != 32 || tm.copy_size != 8) { ret 48; }
+
+    # inline vkCmdUpdateBuffer handles small aligned uploads on compute queue without submitting to tx_queue
+    d.commands.vkCmdUpdateBuffer = tm_update_buf;
+    tm.update_calls              = 0;
+    val sub_in: u32        = tm.tx_submits;
+    var a6:     Allocation = Allocation{buffer: 0xa07::usize:~ptr, size: 16, needs_zero: 1};
+    var b6:     B.Buffer   = B.Buffer{device: ?bd, dtype: B.DType.single{}, bytes: 16, handle: ?a6};
+    if (!transfer(?d, ?b6, 0, ?src[0], 16, 1))           { ret 49; }
+    if (tm.update_calls != 1 || tm.tx_submits != sub_in) { ret 50; }
+    if (a6.needs_zero)                                   { ret 51; }
+    if (!settle(?d))                                     { ret 52; }
 }
