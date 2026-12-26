@@ -138,6 +138,12 @@ entry = "paged_attention.mach"
 out = "{project.work}/shader/paged_attention{artifact.suffix}"
 targets = ["gpu"]
 
+[artifact.rotate]
+kind = "module"
+entry = "rotate.mach"
+out = "{project.work}/shader/rotate{artifact.suffix}"
+targets = ["gpu"]
+
 [artifact.matrix_half_16x16x16]
 kind = "module"
 entry = "matrix/half_16x16x16.mach"
@@ -176,7 +182,7 @@ targets = ["matrix_bfloat"]
 
 [artifact.smll_be_vk]
 default = true
-need = ["artifact.compute", "artifact.tile", "artifact.vector", "artifact.conv", "artifact.thin", "artifact.pool", "artifact.softmax", "artifact.settle", "artifact.adam", "artifact.quant", "artifact.norm", "artifact.winograd", "artifact.paged_attention", "artifact.matrix_half_16x16x16", "artifact.matrix_half_16x8x16", "artifact.matrix_half_8x8x16", "artifact.matrix_bfloat_16x16x16", "artifact.matrix_bfloat_16x8x16", "artifact.matrix_bfloat_8x8x16"]
+need = ["artifact.compute", "artifact.tile", "artifact.vector", "artifact.conv", "artifact.thin", "artifact.pool", "artifact.softmax", "artifact.settle", "artifact.adam", "artifact.quant", "artifact.norm", "artifact.winograd", "artifact.paged_attention", "artifact.rotate", "artifact.matrix_half_16x16x16", "artifact.matrix_half_16x8x16", "artifact.matrix_half_8x8x16", "artifact.matrix_bfloat_16x16x16", "artifact.matrix_bfloat_16x8x16", "artifact.matrix_bfloat_8x8x16"]
 kind = "static"
 export = true
 entry = "lib/smll_be_vk.mach"
@@ -201,8 +207,8 @@ pin = "e0f0c11ebc45d0d873631be79ccfefc2a09d21bf"
 
 [dep.smll]
 git = "https://github.com/briar-systems/smll"
-ref = "commit/bad1e678e5320f4695d3b7bdaa76743238d1c232"
-pin = "bad1e678e5320f4695d3b7bdaa76743238d1c232"
+ref = "commit/e9fa245c08fa6a3e6d5e17c23d15cb96dfd85d84"
+pin = "e9fa245c08fa6a3e6d5e17c23d15cb96dfd85d84"
 
 [dep.vk]
 git = "https://github.com/briar-systems/mach-vk"

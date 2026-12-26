@@ -27,7 +27,7 @@ val NEWEST:          u32   = (1u32 << 22) | (3u32 << 12);  # version whose featu
 val BINDINGS:        u32   = 3;
 val ADAM_BINDINGS:   u32   = 5;  # storage buffers of the fused Adam/AdamW kernel
 val ADAM_SLOTS:      u32   = 6;  # those five plus its dynamic uniform block
-val PIPELINES:       u32   = WINOGRAD_OUTPUT + 1;
+val PIPELINES:       u32   = ROTATE_PAIRED + 1;
 val ADAM_PIPELINE:   u32   = PIPELINES * VARIANTS;
 val BESIDE:          u32   = 2;  # bindings of the second set, a plan and scratch or a bias
 val LAYOUTS:         u32   = 2;
@@ -107,6 +107,8 @@ val QUANT_CODE:    [_]u8;
 val NORM_CODE:     [_]u8;
 #[embed("{artifact.winograd.out}")]
 val WINOGRAD_CODE: [_]u8;
+#[embed("{artifact.rotate.out}")]
+val ROTATE_CODE:   [_]u8;
 
 # one SPIR-V module
 # ---
@@ -125,7 +127,7 @@ val MODULES: [SHADERS]Shader = [SHADERS]Shader{
     Shader{code: ?POOL_CODE, size: $length_of(POOL_CODE)}, Shader{code: ?SETTLE_CODE, size: $length_of(SETTLE_CODE)},
     Shader{code: ?ADAM_CODE, size: $length_of(ADAM_CODE)}, Shader{code: ?QUANT_CODE, size: $length_of(QUANT_CODE)},
     Shader{code: ?NORM_CODE, size: $length_of(NORM_CODE)}, Shader{code: ?WINOGRAD_CODE, size: $length_of(WINOGRAD_CODE)},
-    Shader{}, Shader{}
+    Shader{code: ?ROTATE_CODE, size: $length_of(ROTATE_CODE)}, Shader{}, Shader{}
 };
 val COMPUTE_MODULE:  u32 = 0;
 val TILE_MODULE:     u32 = 1;
@@ -139,7 +141,8 @@ val ADAM_MODULE:     u32 = 8;
 val QUANT_MODULE:    u32 = 9;
 val NORM_MODULE:     u32 = 10;
 val WINOGRAD_MODULE: u32 = 11;
-val MATRIX_MODULE:   u32 = 12;  # first of those the device multiplies matrices by, one for each format
+val ROTATE_MODULE:   u32 = 12;
+val MATRIX_MODULE:   u32 = 13;  # first of those the device multiplies matrices by, one for each format
 
 # products with at least this many large blocks use them, smaller ones spread small blocks over more workgroups
 val LARGE_BLOCKS: usize = 64;
@@ -229,7 +232,9 @@ val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
     Entry{shader: NORM_MODULE, blocking: ?L.NORM_LAYER, typed: 1},
     Entry{shader: WINOGRAD_MODULE, name: "filter"},
     Entry{shader: WINOGRAD_MODULE, name: "input"},
-    Entry{shader: WINOGRAD_MODULE, name: "output", blocking: ?L.WINOGRAD}
+    Entry{shader: WINOGRAD_MODULE, name: "output", blocking: ?L.WINOGRAD},
+    Entry{shader: ROTATE_MODULE, blocking: ?L.ROTATE_SINGLE, typed: 1},
+    Entry{shader: ROTATE_MODULE, blocking: ?L.ROTATE_PAIRED, typed: 1}
 };
 # entry points of the typed kernels by storage code, with none for integers alone
 val STORED:              [STORAGES]*u8 = [STORAGES]*u8{"single", "mixed", "half", "bfloat", "mixed"};
@@ -271,6 +276,8 @@ val NORM_LAYER:          u32 = NORM_RMS + 1;
 val WINOGRAD_FILTER:     u32 = NORM_LAYER + 1;
 val WINOGRAD_INPUT:      u32 = WINOGRAD_FILTER + 1;
 val WINOGRAD_OUTPUT:     u32 = WINOGRAD_INPUT + 1;
+val ROTATE:              u32 = WINOGRAD_OUTPUT + 1;
+val ROTATE_PAIRED:       u32 = ROTATE + 1;
 
 # one allocation of driver memory, shared out to buffers of its memory type as regions
 # ---
@@ -1943,6 +1950,16 @@ fun supports(context: ptr, q: *B.Query) u1 {
         val d: *Device = context;
         ret d != nil && sel q.y.some.single && d.limits.maxPerStageDescriptorStorageBuffers >= ADAM_BINDINGS;
     }
+    if (sel q.op.rotate) {
+        var m: usize = 0;
+        for (m < B.MORE) {
+            if (sel q.more[m].some) { ret 0; }
+            m = m + 1;
+        }
+        if (!sel q.a.some) { ret 0; }
+        if (!sel q.b.some) { ret 0; }
+        ret B.real(q.y.some) && B.real(q.a.some) && B.real(q.b.some);
+    }
     ret opcode(q.op) != INVALID;
 }
 
@@ -1985,6 +2002,7 @@ fun opcode(op: B.Operation) u32 {
     if (sel op.scatter)       { ret L.SCATTER; }
     if (B.convolution(op))    { ret L.CONVOLVE; }
     if (sel op.affine)        { ret L.AFFINE; }
+    if (sel op.rotate)        { ret L.ROTATE; }
     if (sel op.softmax)       { ret L.SOFTMAX; }
     if (sel op.softmax_grad)  { ret L.SOFTMAX_GRAD; }
     if (sel op.pool_max)      { ret L.POOL_MAX; }
@@ -3054,6 +3072,15 @@ fun dispatch_custom(d: *Device, custom: *B.Custom) u1 {
     ret 1;
 }
 
+# whether a rotate command can write two neighbouring 16-bit outputs per word without atomics
+fun rotate_paired(c: *B.Command, s: *L.Shape) u1 {
+    ret c.y.buffer != nil && c.a.buffer != nil && c.b.buffer != nil &&
+        (sel c.y.buffer.dtype.half || sel c.y.buffer.dtype.bfloat) &&
+        c.y.buffer != c.a.buffer && c.y.buffer != c.b.buffer &&
+        s.d3 >= 2 && (s.d3 & 1) == 0 && s.y3 == 1 && s.ystep >= s.d3 &&
+        ((s.y | s.ystep | s.y0 | s.y1 | s.y2) & 1) == 0;
+}
+
 fun dispatch(context: ptr, command: *B.Command) u1 {
     val d: *Device = context;
     if (!d.profile.active) { ret dispatch_inner(d, command); }
@@ -3123,6 +3150,11 @@ fun dispatch_inner(d: *Device, command: *B.Command) u1 {
     }
     or (sel c.kind.affine) {
         ret spread(d, AFFINE, ?s, a, b, y, ceil(count, L.GROUP::usize));
+    }
+    or (sel c.kind.rotate) {
+        s.mode = (c.kind.rotate.inverse != 0)::u32;
+        if (rotate_paired(c, ?s)) { ret spread(d, ROTATE_PAIRED, ?s, a, b, y, ceil(count / 2, L.GROUP::usize)); }
+        ret spread(d, ROTATE, ?s, a, b, y, ceil(count, L.GROUP::usize));
     }
     or (sel c.kind.contract) {
         val is_product: u1 = sel c.kind.contract.product;
@@ -3402,6 +3434,249 @@ test adam_support_and_encoding {
     if (encode_adam(?c, ?p).grad != L.HALF) { ret 20; }
     g_buf.dtype = B.DType.bfloat{};
     if (encode_adam(?c, ?p).grad != L.BFLOAT) { ret 21; }
+}
+
+test rotate_support_and_encoding {
+    var d:   Device;
+    var bd:  B.Device     = B.Device{context: ?d, supports: supports};
+    val s:   opt[B.DType] = opt[B.DType].some{B.DType.single{}};
+    val h:   opt[B.DType] = opt[B.DType].some{B.DType.half{}};
+    val bf:  opt[B.DType] = opt[B.DType].some{B.DType.bfloat{}};
+    val f64: opt[B.DType] = opt[B.DType].some{B.DType.double{}};
+    val i32: opt[B.DType] = opt[B.DType].some{B.DType.int32{}};
+    val i8:  opt[B.DType] = opt[B.DType].some{B.DType.int8{}};
+    val u8:  opt[B.DType] = opt[B.DType].some{B.DType.uint8{}};
+    val no:  opt[B.DType] = opt[B.DType].none{};
+
+    # accepts all 27 real {single, half, bfloat} combinations for (y, a, b) via B.supports and direct supports(nil, ...)
+    val reals: [3]opt[B.DType] = [3]opt[B.DType]{s, h, bf};
+    var yi:    usize           = 0;
+    for (yi < $length_of(reals)) {
+        var ai: usize = 0;
+        for (ai < $length_of(reals)) {
+            var bi: usize = 0;
+            for (bi < $length_of(reals)) {
+                var q_ok: B.Query = B.Query{op: B.Operation.rotate{}, y: reals[yi], a: reals[ai], b: reals[bi]};
+                if (!B.supports(?bd, ?q_ok)) { ret 1; }
+                if (!supports(nil, ?q_ok))   { ret 2; }
+                bi = bi + 1;
+            }
+            ai = ai + 1;
+        }
+        yi = yi + 1;
+    }
+
+    # rejects double, int32, int8, uint8 in any of y, a, b
+    val bads: [4]opt[B.DType] = [4]opt[B.DType]{f64, i32, i8, u8};
+    var k:    usize           = 0;
+    for (k < $length_of(bads)) {
+        var bad_cases: [3]B.Query = [3]B.Query{
+            B.Query{op: B.Operation.rotate{}, y: bads[k], a: s, b: s},
+            B.Query{op: B.Operation.rotate{}, y: s, a: bads[k], b: s},
+            B.Query{op: B.Operation.rotate{}, y: s, a: s, b: bads[k]}
+        };
+        var j: usize = 0;
+        for (j < $length_of(bad_cases)) {
+            if (B.supports(?bd, ?bad_cases[j])) { ret (10 + k * 6 + j * 2)::i32; }
+            if (supports(nil, ?bad_cases[j]))   { ret (11 + k * 6 + j * 2)::i32; }
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+
+    # rejects missing a or b, present bias, and present more[0..2]
+    var bad_args: [6]B.Query = [6]B.Query{
+        B.Query{op: B.Operation.rotate{}, y: s, a: no, b: s},
+        B.Query{op: B.Operation.rotate{}, y: s, a: s, b: no},
+        B.Query{op: B.Operation.rotate{}, y: s, a: s, b: s, bias: s},
+        B.Query{op: B.Operation.rotate{}, y: s, a: s, b: s, more: [B.MORE]opt[B.DType]{s, no, no}},
+        B.Query{op: B.Operation.rotate{}, y: s, a: s, b: s, more: [B.MORE]opt[B.DType]{no, s, no}},
+        B.Query{op: B.Operation.rotate{}, y: s, a: s, b: s, more: [B.MORE]opt[B.DType]{no, no, s}}
+    };
+    var m: usize = 0;
+    for (m < $length_of(bad_args)) {
+        if (B.supports(?bd, ?bad_args[m])) { ret (40 + m * 2)::i32; }
+        if (supports(nil, ?bad_args[m]))   { ret (41 + m * 2)::i32; }
+        m = m + 1;
+    }
+
+    # shape encodes L.ROTATE, pair steps, real arithmetic, and L.ALIASED when a shares y's buffer
+    var ba: B.Buffer  = B.Buffer{dtype: B.DType.single{}};
+    var bb: B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    var by: B.Buffer  = B.Buffer{dtype: B.DType.bfloat{}};
+    var c:  B.Command = B.Command{
+        kind: B.Kind.rotate{B.Rotate{}},
+        a:    B.View{buffer: ?ba, step: 7},
+        b:    B.View{buffer: ?bb, step: 11},
+        y:    B.View{buffer: ?by, step: 13}
+    };
+    val bits:  u32     = L.TYPE_MASK | L.ALIASED;
+    var s_rot: L.Shape = shape(?c, B.Operation.rotate{}, ?c.a, ?c.b);
+    if (s_rot.op != L.ROTATE || s_rot.number != L.REAL)             { ret 60; }
+    if (s_rot.astep != 7 || s_rot.bstep != 11 || s_rot.ystep != 13) { ret 61; }
+    if (((s_rot.types >> (L.A * L.TYPE_WIDTH)) & bits) != L.SINGLE) { ret 62; }
+    if (((s_rot.types >> (L.B * L.TYPE_WIDTH)) & bits) != L.HALF)   { ret 63; }
+    if (((s_rot.types >> (L.Y * L.TYPE_WIDTH)) & bits) != L.BFLOAT) { ret 64; }
+    c.a.buffer = ?by;
+    s_rot      = shape(?c, B.Operation.rotate{}, ?c.a, ?c.b);
+    if (((s_rot.types >> (L.A * L.TYPE_WIDTH)) & bits) != (L.BFLOAT | L.ALIASED)) { ret 65; }
+
+    # rotate_paired accepts unaliased aligned half and bfloat with even d3 >= 2, y3 == 1, ystep >= d3, and even y/ystep/y0/y1/y2
+    var pa: B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    var pb: B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    var py: B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    var pc: B.Command = B.Command{
+        kind: B.Kind.rotate{B.Rotate{}},
+        a:    B.View{buffer: ?pa},
+        b:    B.View{buffer: ?pb},
+        y:    B.View{buffer: ?py}
+    };
+    var ps: L.Shape = L.Shape{d3: 4, y: 2, ystep: 4, y0: 16, y1: 8, y2: 4, y3: 1};
+    if (!rotate_paired(?pc, ?ps)) { ret 70; }
+    py.dtype = B.DType.bfloat{};
+    if (!rotate_paired(?pc, ?ps)) { ret 71; }
+    ps.d3    = 2;
+    ps.ystep = 2;
+    if (!rotate_paired(?pc, ?ps)) { ret 72; }
+    ps.d3    = 4;
+    ps.ystep = 6;
+    if (!rotate_paired(?pc, ?ps)) { ret 73; }
+    py.dtype = B.DType.half{};
+    ps.ystep = 4;
+
+    # rotate_paired rejects single, invalid d3/y3/ystep, aliasing, odd output offset/strides, and nil buffers
+    py.dtype = B.DType.single{};
+    if (rotate_paired(?pc, ?ps)) { ret 80; }
+    py.dtype = B.DType.half{};
+
+    ps.d3 = 0;
+    if (rotate_paired(?pc, ?ps)) { ret 81; }
+    ps.d3 = 1;
+    if (rotate_paired(?pc, ?ps)) { ret 82; }
+    ps.d3 = 3;
+    if (rotate_paired(?pc, ?ps)) { ret 83; }
+    ps.d3 = 4;
+
+    pc.a.buffer = ?py;
+    if (rotate_paired(?pc, ?ps)) { ret 84; }
+    pc.a.buffer = ?pa;
+    pc.b.buffer = ?py;
+    if (rotate_paired(?pc, ?ps)) { ret 85; }
+    pc.b.buffer = ?pb;
+
+    ps.y3 = 0;
+    if (rotate_paired(?pc, ?ps)) { ret 86; }
+    ps.y3 = 2;
+    if (rotate_paired(?pc, ?ps)) { ret 87; }
+    ps.y3 = 1;
+
+    ps.ystep = 2;
+    if (rotate_paired(?pc, ?ps)) { ret 88; }
+    ps.ystep = 5;
+    if (rotate_paired(?pc, ?ps)) { ret 89; }
+    ps.ystep = 4;
+
+    ps.y = 3;
+    if (rotate_paired(?pc, ?ps)) { ret 90; }
+    ps.y = 2;
+
+    ps.y0 = 17;
+    if (rotate_paired(?pc, ?ps)) { ret 91; }
+    ps.y0 = 16;
+
+    ps.y1 = 9;
+    if (rotate_paired(?pc, ?ps)) { ret 92; }
+    ps.y1 = 8;
+
+    ps.y2 = 5;
+    if (rotate_paired(?pc, ?ps)) { ret 93; }
+    ps.y2 = 4;
+
+    pc.y.buffer = nil;
+    if (rotate_paired(?pc, ?ps)) { ret 94; }
+    pc.y.buffer = ?py;
+    pc.a.buffer = nil;
+    if (rotate_paired(?pc, ?ps)) { ret 95; }
+    pc.a.buffer = ?pa;
+    pc.b.buffer = nil;
+    if (rotate_paired(?pc, ?ps)) { ret 96; }
+    pc.b.buffer = ?pb;
+
+    # variant selects matching uniform kernels, SINGLE for aliased single, and MIXED for aliased 16-bit or mixed precisions
+    val entries: [2]u32  = [2]u32{ROTATE, ROTATE_PAIRED};
+    val ta_list: [18]u32 = [18]u32{
+        L.SINGLE,
+        L.HALF,
+        L.BFLOAT,
+        L.SINGLE | L.ALIASED,
+        L.SINGLE,
+        L.SINGLE | L.ALIASED,
+        L.HALF | L.ALIASED,
+        L.HALF,
+        L.HALF | L.ALIASED,
+        L.BFLOAT | L.ALIASED,
+        L.BFLOAT,
+        L.BFLOAT | L.ALIASED,
+        L.SINGLE,
+        L.SINGLE,
+        L.HALF,
+        L.HALF,
+        L.BFLOAT,
+        L.BFLOAT
+    };
+    val tb_list: [18]u32 = [18]u32{
+        L.SINGLE,
+        L.HALF,
+        L.BFLOAT,
+        L.SINGLE,
+        L.SINGLE | L.ALIASED,
+        L.SINGLE | L.ALIASED,
+        L.HALF,
+        L.HALF | L.ALIASED,
+        L.HALF | L.ALIASED,
+        L.BFLOAT,
+        L.BFLOAT | L.ALIASED,
+        L.BFLOAT | L.ALIASED,
+        L.HALF,
+        L.BFLOAT,
+        L.SINGLE,
+        L.BFLOAT,
+        L.SINGLE,
+        L.HALF
+    };
+    val want_list: [18]u32 = [18]u32{
+        L.SINGLE,
+        L.HALF,
+        L.BFLOAT,
+        L.SINGLE,
+        L.SINGLE,
+        L.SINGLE,
+        L.MIXED,
+        L.MIXED,
+        L.MIXED,
+        L.MIXED,
+        L.MIXED,
+        L.MIXED,
+        L.MIXED,
+        L.MIXED,
+        L.MIXED,
+        L.MIXED,
+        L.MIXED,
+        L.MIXED
+    };
+    var ei: usize = 0;
+    for (ei < $length_of(entries)) {
+        val entry: u32   = entries[ei];
+        var vi:    usize = 0;
+        for (vi < $length_of(want_list)) {
+            val types: u32 = (ta_list[vi] << (L.A * L.TYPE_WIDTH)) | (tb_list[vi] << (L.B * L.TYPE_WIDTH));
+            if (variant(entry, types, 0) != entry * VARIANTS + want_list[vi]) {
+                ret (100 + ei * 20 + vi)::i32;
+            }
+            vi = vi + 1;
+        }
+        ei = ei + 1;
+    }
 }
 
 test refuses_byte_dtypes {

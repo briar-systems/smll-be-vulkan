@@ -1,0 +1,109 @@
+# paired rotary turn (RoPE) with one invocation per pair, or two neighbouring pairs per invocation for aligned 16-bit outputs
+#
+# each pair reads both inputs and both rotation terms before storing either output so in-place turns are safe; paired mode
+# requires unaliased, even-aligned half or bfloat outputs with y3 == 1 and ystep >= d3 and writes whole words with store_pair
+
+use L: smll_be_vk.layout;
+use smll_be_vk.operand.Place;
+use smll_be_vk.operand.element;
+use smll_be_vk.operand.group;
+use smll_be_vk.operand.groups;
+use smll_be_vk.operand.lane;
+use smll_be_vk.operand.place;
+use smll_be_vk.operand.s;
+use smll_be_vk.operand.store_pair;
+use smll_be_vk.operand.store_real;
+
+# 0 for one pair per invocation, 1 for two neighbouring pairs packed into each 16-bit output word
+#[gpu.spec(0)]
+var paired: u32 = 0;
+
+rec Pair {
+    lo: f32;
+    hi: f32;
+}
+
+fun turn(u: f32, v: f32, cos: f32, sin: f32) Pair {
+    if (s.mode == 0) {
+        ret Pair{lo: u * cos - v * sin, hi: v * cos + u * sin};
+    }
+    ret Pair{lo: u * cos + v * sin, hi: v * cos - u * sin};
+}
+
+fun run_single($code: u32) {
+    val index: u32 = (group[1] * groups[0] + group[0]) * L.GROUP + lane;
+    if (index >= s.d0 * s.d1 * s.d2 * s.d3) { ret; }
+
+    val p:   Place = place(index);
+    val u:   f32   = element(code, L.A, p.a);
+    val v:   f32   = element(code, L.A, p.a + s.astep);
+    val cos: f32   = element(code, L.B, p.b);
+    val sin: f32   = element(code, L.B, p.b + s.bstep);
+    val out: Pair  = turn(u, v, cos, sin);
+    store_real(p.y, out.lo);
+    store_real(p.y + s.ystep, out.hi);
+}
+
+fun run_paired($code: u32) {
+    val half_d3: u32 = s.d3 >> 1;
+    val index:   u32 = (group[1] * groups[0] + group[0]) * L.GROUP + lane;
+    if (index >= s.d0 * s.d1 * s.d2 * half_d3) { ret; }
+
+    var r: u32 = index;
+    val k: u32 = r % half_d3;
+    r = r / half_d3;
+    val i2: u32 = r % s.d2;
+    r = r / s.d2;
+    val i1: u32 = r % s.d1;
+    val i0: u32 = r / s.d1;
+    val i3: u32 = k << 1;
+
+    val pa0: u32 = s.a + i0 * s.a0 + i1 * s.a1 + i2 * s.a2 + i3 * s.a3;
+    val pb0: u32 = s.b + i0 * s.b0 + i1 * s.b1 + i2 * s.b2 + i3 * s.b3;
+    val py0: u32 = s.y + i0 * s.y0 + i1 * s.y1 + i2 * s.y2 + i3;
+    val pa1: u32 = pa0 + s.a3;
+    val pb1: u32 = pb0 + s.b3;
+
+    val u0: f32 = element(code, L.A, pa0);
+    val v0: f32 = element(code, L.A, pa0 + s.astep);
+    val c0: f32 = element(code, L.B, pb0);
+    val s0: f32 = element(code, L.B, pb0 + s.bstep);
+    val u1: f32 = element(code, L.A, pa1);
+    val v1: f32 = element(code, L.A, pa1 + s.astep);
+    val c1: f32 = element(code, L.B, pb1);
+    val s1: f32 = element(code, L.B, pb1 + s.bstep);
+
+    val o0: Pair = turn(u0, v0, c0, s0);
+    val o1: Pair = turn(u1, v1, c1, s1);
+    store_pair(py0, o0.lo, o1.lo);
+    store_pair(py0 + s.ystep, o0.hi, o1.hi);
+}
+
+fun rotate($code: u32) {
+    if (paired != 0) { run_paired(code); }
+    or               { run_single(code); }
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun single() {
+    rotate(L.SINGLE);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun half() {
+    rotate(L.HALF);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun bfloat() {
+    rotate(L.BFLOAT);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun mixed() {
+    rotate(L.MIXED);
+}

@@ -17,6 +17,7 @@ Version 0.12.0.
 | `norm` | `module` | [`smll_be_vk.norm`](norm.md) |
 | `winograd` | `module` | [`smll_be_vk.winograd`](winograd.md) |
 | `paged_attention` | `module` | [`smll_be_vk.paged_attention`](paged_attention.md) |
+| `rotate` | `module` | [`smll_be_vk.rotate`](rotate.md) |
 | `matrix_half_16x16x16` | `module` | [`smll_be_vk.matrix.half_16x16x16`](matrix/half_16x16x16.md) |
 | `matrix_half_16x8x16` | `module` | [`smll_be_vk.matrix.half_16x8x16`](matrix/half_16x8x16.md) |
 | `matrix_half_8x8x16` | `module` | [`smll_be_vk.matrix.half_8x8x16`](matrix/half_8x8x16.md) |
@@ -46,6 +47,7 @@ Version 0.12.0.
 | [`pool`](pool.md) | maxima of windows and their gradient, one invocation for a few places |
 | [`quant`](quant.md) | tiled products with packed four-bit (symmetric or scale+min) and eight-bit weights |
 | [`region`](region.md) | free space of one memory block, kept as address-ordered runs that merge as regions return |
+| [`rotate`](rotate.md) | paired rotary turn (RoPE) with one invocation per pair, or two neighbouring pairs per invocation for aligned 16-bit outputs |
 | [`settle`](settle.md) | reduce split-K partial sums left in scratch in single and store the outputs |
 | [`softmax`](softmax.md) | rows of probabilities and their gradient |
 | [`sweep`](sweep.md) | lower convolution and pooling commands to sweeps of filters over a source |

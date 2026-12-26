@@ -44,6 +44,8 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `NORM_RMS` | `Blocking` | `Blocking{...}` | specialization of norm.mach selecting rms (0) or centered layer (1) normalization |
 | `NORM_LAYER` | `Blocking` | `Blocking{...}` |  |
 | `WINOGRAD` | `Blocking` | `Blocking{...}` | specialization of winograd.mach output stage (bias selected via spec id 6) |
+| `ROTATE_SINGLE` | `Blocking` | `Blocking{...}` | specialization of rotate.mach selecting single-pair (0) or paired-output (1) execution |
+| `ROTATE_PAIRED` | `Blocking` | `Blocking{...}` |  |
 | `BROAD` | `Blocking` | `Blocking{...}` | blockings of a sweep, by maps and places |
 | `MEDIUM` | `Blocking` | `Blocking{...}` |  |
 | `NARROW` | `Blocking` | `Blocking{...}` |  |
@@ -142,6 +144,7 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `POOL_MAX_GRAD` | `u32` | `39` | gradient of the image from that of its greatest pixels |
 | `TOTAL` | `u32` | `40` | sum over the inner axis with a term of the second input |
 | `Q4_MIN` | `u32` | `41` | product with packed asymmetric four-bit weights (scale and min) |
+| `ROTATE` | `u32` | `42` | paired rotary turn of each element and its partner a step away |
 | `ELEMENT` | `u32` | `0` | one invocation per output element |
 | `GROUPED` | `u32` | `1` | one workgroup per output and inner chunk |
 | `ROW` | `u32` | `2` | one workgroup per dense row |
@@ -239,7 +242,7 @@ push constants in physical elements, mirroring the backend command
 | Field | Type | |
 | :--- | :--- | :--- |
 | `op` | `u32` | operation code |
-| `mode` | `u32` | invocation layout of the general kernel |
+| `mode` | `u32` | invocation layout of the general kernel, or rotation direction for rotate (0 forward, 1 inverse) |
 | `types` | `u32` | storage code of each operand at its shift |
 | `number` | `u32` | arithmetic, real or integer |
 | `inner` | `u32` | contraction, reduction or plan length |
@@ -256,19 +259,19 @@ push constants in physical elements, mirroring the backend command
 | `a1` | `u32` | first input stride along d1 |
 | `a2` | `u32` | first input stride along d2 |
 | `a3` | `u32` | first input stride along d3 |
-| `astep` | `u32` | first input stride along the inner axis |
+| `astep` | `u32` | first input stride along the inner axis, or pair-half stride for rotate |
 | `b` | `u32` | second input offset |
 | `b0` | `u32` | second input stride along d0 |
 | `b1` | `u32` | second input stride along d1 |
 | `b2` | `u32` | second input stride along d2 |
 | `b3` | `u32` | second input stride along d3 |
-| `bstep` | `u32` | second input stride along the inner axis, or from a scale to its shift |
+| `bstep` | `u32` | second input stride along the inner axis, from a scale to its shift, or pair-half stride for rotate |
 | `y` | `u32` | output offset |
 | `y0` | `u32` | output stride along d0 |
 | `y1` | `u32` | output stride along d1 |
 | `y2` | `u32` | output stride along d2 |
 | `y3` | `u32` | output stride along d3 |
-| `ystep` | `u32` | output stride per inner chunk, or per row for scatter, or strips of a softmax row per workgroup that shares it, or distance of neighbouring terms of a bias, or rows of a cooperative matrix of sums |
+| `ystep` | `u32` | output stride per inner chunk, or per row for scatter, or strips of a softmax row per workgroup that shares it, or distance of neighbouring terms of a bias, or rows of a cooperative matrix of sums, or pair-half stride for rotate |
 | `bias` | `u32` | offset of the bias, or columns of a cooperative matrix of sums |
 
 ### Axis
