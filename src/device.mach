@@ -2507,7 +2507,7 @@ fun product_tile(batches: usize, rows: usize, cols: usize, nn: u1) u32 {
         or (rows > 64 && cols > 64 && batches * ceil(rows, 128) * ceil(cols, 128) >= 48) { ret LARGE_NN; }
         ret SMALL_NN;
     }
-    if (rows > 64 && cols > 64 && batches * ceil(rows, L.LARGE.m) * ceil(cols, L.LARGE.n) >= LARGE_BLOCKS) { ret LARGE; }
+    if (rows > 64 && cols > 64 && batches * ceil(rows, L.LARGE.m::usize) * ceil(cols, L.LARGE.n::usize) >= LARGE_BLOCKS) { ret LARGE; }
     ret SMALL;
 }
 
