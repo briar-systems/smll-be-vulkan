@@ -2793,127 +2793,76 @@ fun tiled(d: *Device, c: *B.Command) u1 {
 # run a product on cooperative matrices, settling directly to y when splits == 1 or via split-K scratch reduction
 fun matrices(d: *Device, c: *B.Command, s: *L.Shape, size: *C.Size, way: u32, a: *Allocation, b: *Allocation, y: *Allocation) u1 {
     val batches: usize = c.dims[0] * c.dims[1];
-    val large_m: usize = (8 * size.high)::usize;
-    val large_n: usize = (8 * size.wide)::usize;
-    val small_m: usize = (4 * size.high)::usize;
-    val small_n: usize = (4 * size.wide)::usize;
-    val small_k: usize = (4 * size.deep)::usize;
+    # block_small only prefetches when both operands lie along the contraction
+    var large_min: usize = C.LARGE_TILES;
+    if (way == 3) { large_min = C.SMALL_LIMIT; }
+    val p: C.Plan = C.plan(c, size, d.matrices.groups, d.limits.maxComputeWorkGroupCount[2]::usize, large_min, (4 * size.deep)::usize);
 
-    val can_large: u1    = d.matrices.groups >= L.LARGE_GROUPS;
-    val large_gx:  usize = ceil(c.dims[3], large_n);
-    val large_gy:  usize = ceil(c.dims[2], large_m);
-    val use_large: u1    = can_large && c.dims[2] > small_m && c.dims[3] > small_n && batches * large_gx * large_gy >= 48;
+    if (p.splits > 1) {
+        if (!reserve(d, batches * p.splits * c.dims[2] * c.dims[3] * WORD)) { ret 0; }
 
-    val gx:    usize = ceil(c.dims[3], small_n);
-    val gy:    usize = ceil(c.dims[2], small_m);
-    val tiles: usize = batches * gx * gy;
+        var part: L.Shape = @s;
+        part.types  = retype(s.types, L.Y, L.SINGLE);
+        part.chunk  = p.chunk::u32;
+        part.chunks = p.splits::u32;
+        if (!record(d, MATRIX_SPLIT + way, ?part, a, b, nil, ?d.scratch, p.gx::u32, p.gy::u32, (batches * p.splits)::u32, 0)) { ret 0; }
 
-    var splits:    usize = 1;
-    val min_chunk: usize = 4 * small_k;
-    if (!use_large && c.bias.buffer == nil && tiles < 128 && c.inner >= 2 * min_chunk) {
-        for (splits < 8 && tiles * splits < 128 && c.inner >= (splits * 2) * min_chunk &&
-            batches * (splits * 2) * c.dims[2] * c.dims[3] <= C.SUMS &&
-            batches * (splits * 2) <= d.limits.maxComputeWorkGroupCount[2]::usize) {
-            splits = splits * 2;
+        var outputs: L.Shape = @s;
+        var each:    usize   = 1;
+        outputs.mode   = L.ELEMENT;
+        outputs.chunks = p.splits::u32;
+        if (paired_output(s)) {
+            outputs.mode = L.PAIR;
+            each         = 2;
         }
-    }
-
-    if (splits > 1) {
-        val chunk: usize = ceil(ceil(c.inner, splits), small_k) * small_k;
-        splits = ceil(c.inner, chunk);
-        if (splits > 1) {
-            if (!reserve(d, batches * splits * c.dims[2] * c.dims[3] * WORD)) { ret 0; }
-
-            var part: L.Shape = @s;
-            part.types  = retype(s.types, L.Y, L.SINGLE);
-            part.chunk  = chunk::u32;
-            part.chunks = splits::u32;
-            if (!record(d, MATRIX_SPLIT + way, ?part, a, b, nil, ?d.scratch, gx::u32, gy::u32, (batches * splits)::u32, 0)) { ret 0; }
-
-            var outputs: L.Shape = @s;
-            var each:    usize   = 1;
-            outputs.mode   = L.ELEMENT;
-            outputs.chunks = splits::u32;
-            if (paired_output(s)) {
-                outputs.mode = L.PAIR;
-                each         = 2;
-            }
-            ret spread(d, SETTLED, ?outputs, a, b, y, ceil(B.count(c) / each, L.GROUP::usize));
-        }
+        ret spread(d, SETTLED, ?outputs, a, b, y, ceil(B.count(c) / each, L.GROUP::usize));
     }
 
     var direct: L.Shape = @s;
     direct.mode  = L.ELEMENT;
     direct.ystep = c.bias.strides[2]::u32;
     if (paired_output(s)) { direct.mode = L.PAIR; }
-    if (use_large) {
-        ret record(d, MATRIX + way, ?direct, a, b, bias_of(c), y, large_gx::u32, large_gy::u32, batches::u32, 0);
+    if (p.large) {
+        ret record(d, MATRIX + way, ?direct, a, b, bias_of(c), y, p.gx::u32, p.gy::u32, batches::u32, 0);
     }
-    ret record(d, MATRIX_SMALL + way, ?direct, a, b, bias_of(c), y, gx::u32, gy::u32, batches::u32, 0);
+    ret record(d, MATRIX_SMALL + way, ?direct, a, b, bias_of(c), y, p.gx::u32, p.gy::u32, batches::u32, 0);
 }
 
 # run a multi-row packed product on cooperative matrices, settling directly to y when splits == 1 or via split-K scratch reduction
 fun matrices_packed(d: *Device, c: *B.Command, s: *L.Shape, size: *C.Size, a: *Allocation, b: *Allocation, y: *Allocation) u1 {
-    val batches: usize = c.dims[0] * c.dims[1];
-    val large_m: usize = (8 * size.high)::usize;
-    val large_n: usize = (8 * size.wide)::usize;
-    val small_m: usize = (4 * size.high)::usize;
-    val small_n: usize = (4 * size.wide)::usize;
-    val block_k: usize = P.GROUP::usize;
-
-    val can_large: u1    = d.matrices.groups >= L.LARGE_GROUPS;
-    val large_gx:  usize = ceil(c.dims[3], large_n);
-    val large_gy:  usize = ceil(c.dims[2], large_m);
-    val use_large: u1    = can_large && c.dims[2] > small_m && c.dims[3] > small_n && batches * large_gx * large_gy >= 48;
-
-    val gx:    usize = ceil(c.dims[3], small_n);
-    val gy:    usize = ceil(c.dims[2], small_m);
-    val tiles: usize = batches * gx * gy;
-
-    var splits:    usize = 1;
-    val min_chunk: usize = 4 * block_k;
-    if (!use_large && c.bias.buffer == nil && tiles < 128 && c.inner >= 2 * min_chunk) {
-        for (splits < 8 && tiles * splits < 128 && c.inner >= (splits * 2) * min_chunk &&
-            batches * (splits * 2) * c.dims[2] * c.dims[3] <= C.SUMS &&
-            batches * (splits * 2) <= d.limits.maxComputeWorkGroupCount[2]::usize) {
-            splits = splits * 2;
-        }
-    }
+    val batches: usize  = c.dims[0] * c.dims[1];
+    val p:       C.Plan = C.plan(c, size, d.matrices.groups, d.limits.maxComputeWorkGroupCount[2]::usize, C.LARGE_TILES, P.GROUP::usize);
 
     var ps: L.Shape = @s;
     ps.types = alone(s.types);
     ps.ystep = c.bias.strides[2]::u32;
 
-    if (splits > 1) {
-        val chunk: usize = ceil(ceil(c.inner, splits), block_k) * block_k;
-        splits = ceil(c.inner, chunk);
-        if (splits > 1) {
-            if (!reserve(d, batches * splits * c.dims[2] * c.dims[3] * WORD)) { ret 0; }
+    if (p.splits > 1) {
+        if (!reserve(d, batches * p.splits * c.dims[2] * c.dims[3] * WORD)) { ret 0; }
 
-            var part: L.Shape = ps;
-            part.types  = retype(ps.types, L.Y, L.SINGLE);
-            part.chunk  = chunk::u32;
-            part.chunks = splits::u32;
-            if (!record(d, MATRIX_PACKED_SPLIT, ?part, a, b, nil, ?d.scratch, gx::u32, gy::u32, (batches * splits)::u32, 0)) { ret 0; }
+        var part: L.Shape = ps;
+        part.types  = retype(ps.types, L.Y, L.SINGLE);
+        part.chunk  = p.chunk::u32;
+        part.chunks = p.splits::u32;
+        if (!record(d, MATRIX_PACKED_SPLIT, ?part, a, b, nil, ?d.scratch, p.gx::u32, p.gy::u32, (batches * p.splits)::u32, 0)) { ret 0; }
 
-            var outputs: L.Shape = @s;
-            var each:    usize   = 1;
-            outputs.mode   = L.ELEMENT;
-            outputs.chunks = splits::u32;
-            if (paired_output(s)) {
-                outputs.mode = L.PAIR;
-                each         = 2;
-            }
-            ret spread(d, SETTLED, ?outputs, a, b, y, ceil(B.count(c) / each, L.GROUP::usize));
+        var outputs: L.Shape = @s;
+        var each:    usize   = 1;
+        outputs.mode   = L.ELEMENT;
+        outputs.chunks = p.splits::u32;
+        if (paired_output(s)) {
+            outputs.mode = L.PAIR;
+            each         = 2;
         }
+        ret spread(d, SETTLED, ?outputs, a, b, y, ceil(B.count(c) / each, L.GROUP::usize));
     }
 
     ps.mode = L.ELEMENT;
     if (paired_output(s)) { ps.mode = L.PAIR; }
-    if (use_large) {
-        ret record(d, MATRIX_PACKED_LARGE, ?ps, a, b, bias_of(c), y, large_gx::u32, large_gy::u32, batches::u32, 0);
+    if (p.large) {
+        ret record(d, MATRIX_PACKED_LARGE, ?ps, a, b, bias_of(c), y, p.gx::u32, p.gy::u32, batches::u32, 0);
     }
-    ret record(d, MATRIX_PACKED_SMALL, ?ps, a, b, bias_of(c), y, gx::u32, gy::u32, batches::u32, 0);
+    ret record(d, MATRIX_PACKED_SMALL, ?ps, a, b, bias_of(c), y, p.gx::u32, p.gy::u32, batches::u32, 0);
 }
 
 # run a multi-row packed quantized product through quant.mach, using split-K via settle.mach when few tiles fill the device

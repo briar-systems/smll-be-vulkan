@@ -16,6 +16,7 @@ Source: [`src/cooperative.mach`](../../src/cooperative.mach)
 | [`Size`](#size) | `rec` | one size of matrices, as a product of rows by contracted elements with contracted elements by columns |
 | [`Offer`](#offer) | `rec` | what a device offers |
 | [`Features`](#features) | `rec` | features of a device, chained in a query of what it has or in a request for what the matrices need |
+| [`Plan`](#plan) | `rec` | tile and split-K configuration for one cooperative-matrix product |
 
 | Functions | |
 | :--- | :--- |
@@ -23,6 +24,7 @@ Source: [`src/cooperative.mach`](../../src/cooperative.mach)
 | [`extensions`](#extensions) | extensions the matrices of a device need |
 | [`request`](#request) | ask for the features the matrices of a device need, in a chain for its creation |
 | [`offer`](#offer-1) | what a device offers, which is nothing without the extension, a feature its shaders need or a size with a module |
+| [`plan`](#plan-1) | choose tile size and split-K count for a cooperative-matrix product |
 | [`shared`](#shared) | matrices of a device in the format both operands of a product share, or nil |
 | [`packed_format`](#packed_format) | matrices of a device in the format of the activations of a packed product, or nil |
 | [`packed_way`](#packed_way) | whether cooperative matrices should run a tiled packed product |
@@ -40,6 +42,8 @@ Source: [`src/cooperative.mach`](../../src/cooperative.mach)
 | `WAYS` | `u32` | `4` | how the matrices are read, by whether the elements of each operand lie side by side along the contraction or the outputs |
 | `NONE` | `u32` | `WAYS` |  |
 | `SUMS` | `usize` | `8388608` | sums scratch holds at most, a larger product running without a split of its contraction |
+| `LARGE_TILES` | `usize` | `48` | fewest large tiles a product takes instead of small ones, where the small ones read an operand unprefetched |
+| `SMALL_LIMIT` | `usize` | `512` | fewest where the small ones prefetch both, below which their finer pieces leave less of the device idle at the end |
 | `ALIGNMENT` | `usize` | `16` | bytes the shaders read at once, which a device may want aligned to as many |
 
 ## Types
@@ -100,6 +104,28 @@ pub rec Features {
 
 features of a device, chained in a query of what it has or in a request for what the matrices need
 
+### Plan
+
+```mach
+pub rec Plan {
+    large:  u1;
+    splits: usize;
+    gx:     usize;
+    gy:     usize;
+    chunk:  usize;
+}
+```
+
+tile and split-K configuration for one cooperative-matrix product
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `large` | `u1` | whether the 128x128 tile is selected |
+| `splits` | `usize` | number of split-K chunks dispatched along axis z |
+| `gx` | `usize` | workgroups along output columns |
+| `gy` | `usize` | workgroups along output rows |
+| `chunk` | `usize` | contraction elements handled by each split-K chunk |
+
 ## Functions
 
 ### offered
@@ -143,6 +169,23 @@ what a device offers, which is nothing without the extension, a feature its shad
 | :--- | :--- |
 | `version` | Vulkan version of the device |
 | `scratch` | tape for the lists the driver fills |
+
+### plan
+
+```mach
+pub fun plan(c: *smll.backend.Command, size: *Size, groups: u32, max_z: usize, large_min: usize, step_k: usize) Plan
+```
+
+choose tile size and split-K count for a cooperative-matrix product
+
+| Parameter | |
+| :--- | :--- |
+| `c` | product command |
+| `size` | cooperative matrix size in use |
+| `groups` | subgroups available per workgroup on the device |
+| `max_z` | maximum workgroups allowed along dispatch axis z |
+| `large_min` | fewest large tiles required to pick the 128x128 tile |
+| `step_k` | contraction step each split-K chunk aligns to |
 
 ### shared
 
