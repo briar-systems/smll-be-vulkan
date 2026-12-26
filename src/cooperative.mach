@@ -252,8 +252,9 @@ val SPREAD: usize = 1024;
 # sums scratch holds at most, a larger product running without a split of its contraction
 pub val SUMS: usize = 8388608;
 
-# fewest large tiles before cooperative matrices switch from 64x64 to 128x128
+# fewest large tiles a product takes instead of small ones, where the small ones read an operand unprefetched
 pub val LARGE_TILES: usize = 48;
+# fewest where the small ones prefetch both, below which their finer pieces leave less of the device idle at the end
 pub val SMALL_LIMIT: usize = 512;
 
 # tile and split-K configuration for one cooperative-matrix product

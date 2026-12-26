@@ -46,6 +46,8 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `WINOGRAD` | `Blocking` | `Blocking{...}` | specialization of winograd.mach output stage (bias selected via spec id 6) |
 | `ROTATE_SINGLE` | `Blocking` | `Blocking{...}` | specialization of rotate.mach selecting single-pair (0) or paired-output (1) execution |
 | `ROTATE_PAIRED` | `Blocking` | `Blocking{...}` |  |
+| `COMPUTE_SINGLE` | `Blocking` | `Blocking{...}` | specialization of compute.mach selecting single-element (0) or paired-output (1) execution |
+| `COMPUTE_PAIRED` | `Blocking` | `Blocking{...}` |  |
 | `BROAD` | `Blocking` | `Blocking{...}` | blockings of a sweep, by maps and places |
 | `MEDIUM` | `Blocking` | `Blocking{...}` |  |
 | `NARROW` | `Blocking` | `Blocking{...}` |  |

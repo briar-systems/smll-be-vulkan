@@ -42,8 +42,8 @@ Source: [`src/cooperative.mach`](../../src/cooperative.mach)
 | `WAYS` | `u32` | `4` | how the matrices are read, by whether the elements of each operand lie side by side along the contraction or the outputs |
 | `NONE` | `u32` | `WAYS` |  |
 | `SUMS` | `usize` | `8388608` | sums scratch holds at most, a larger product running without a split of its contraction |
-| `LARGE_TILES` | `usize` | `48` | fewest large tiles before cooperative matrices switch from 64x64 to 128x128 |
-| `SMALL_LIMIT` | `usize` | `512` |  |
+| `LARGE_TILES` | `usize` | `48` | fewest large tiles a product takes instead of small ones, where the small ones read an operand unprefetched |
+| `SMALL_LIMIT` | `usize` | `512` | fewest where the small ones prefetch both, below which their finer pieces leave less of the device idle at the end |
 | `ALIGNMENT` | `usize` | `16` | bytes the shaders read at once, which a device may want aligned to as many |
 
 ## Types

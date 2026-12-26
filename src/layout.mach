@@ -55,6 +55,10 @@ pub val WINOGRAD: Blocking = Blocking{};
 pub val ROTATE_SINGLE: Blocking = Blocking{m: 0};
 pub val ROTATE_PAIRED: Blocking = Blocking{m: 1};
 
+# specialization of compute.mach selecting single-element (0) or paired-output (1) execution
+pub val COMPUTE_SINGLE: Blocking = Blocking{m: 0};
+pub val COMPUTE_PAIRED: Blocking = Blocking{m: 1};
+
 # blockings of a sweep, by maps and places
 pub val BROAD:      Blocking = Blocking{m: 64, n: 128, k: 8, rows: 4, cols: 8};
 pub val MEDIUM:     Blocking = Blocking{m: 64, n: 64, k: 16, rows: 4, cols: 4};
