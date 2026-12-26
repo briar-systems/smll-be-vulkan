@@ -27,6 +27,7 @@ use smll_be_vk.operand.real;
 use smll_be_vk.operand.right;
 use smll_be_vk.operand.s;
 use smll_be_vk.operand.store;
+use smll_be_vk.operand.store_pair;
 use smll_be_vk.operand.store_real;
 use smll_be_vk.operand.word;
 
@@ -43,6 +44,10 @@ val EXP_LAST: i32 = 21;
 val SIGMOID_ONE:   i32 = 37;
 val TANH_ONE:      i32 = 19;
 val TANH_NEGATIVE: i32 = -20;
+
+# 0 for one output per invocation, 1 for two neighbouring 16-bit outputs packed into one word
+#[gpu.spec(0)]
+var paired: u32 = 0;
 
 # workgroup staging holds the bits of either arithmetic
 #[gpu.shared]
@@ -309,6 +314,32 @@ fun row() {
     }
 }
 
+# write two neighbouring 16-bit real outputs per word without atomics
+fun pair() {
+    val half_d3: u32 = s.d3 >> 1;
+    val index:   u32 = (group[1] * groups[0] + group[0]) * L.GROUP + lane;
+    if (index >= s.d0 * s.d1 * s.d2 * half_d3) { ret; }
+
+    var r: u32 = index;
+    val k: u32 = r % half_d3;
+    r = r / half_d3;
+    val i2: u32 = r % s.d2;
+    r = r / s.d2;
+    val i1: u32 = r % s.d1;
+    val i0: u32 = r / s.d1;
+    val i3: u32 = k << 1;
+
+    val p0: Place = Place{
+        a: s.a + i0 * s.a0 + i1 * s.a1 + i2 * s.a2 + i3 * s.a3,
+        b: s.b + i0 * s.b0 + i1 * s.b1 + i2 * s.b2 + i3 * s.b3,
+        y: s.y + i0 * s.y0 + i1 * s.y1 + i2 * s.y2 + i3
+    };
+    val p1: Place = Place{a: p0.a + s.a3, b: p0.b + s.b3, y: p0.y + 1};
+    val v0: f32   = pointwise[f32](p0);
+    val v1: f32   = pointwise[f32](p1);
+    store_pair(p0.y, v0, v1);
+}
+
 fun run[T]() {
     if (s.mode == L.GROUPED) { grouped[T](); }
     or                       { element[T](); }
@@ -317,6 +348,10 @@ fun run[T]() {
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.TILE, L.TILE, 1)]
 fun main() {
+    if (paired != 0) {
+        pair();
+        ret;
+    }
     if (s.mode == L.ROW) {
         row();
         ret;
@@ -330,6 +365,31 @@ fun main() {
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.TILE, L.TILE, 1)]
 fun affine() {
+    if (paired != 0) {
+        val half_d3: u32 = s.d3 >> 1;
+        val index:   u32 = (group[1] * groups[0] + group[0]) * L.GROUP + lane;
+        if (index >= s.d0 * s.d1 * s.d2 * half_d3) { ret; }
+
+        var r: u32 = index;
+        val k: u32 = r % half_d3;
+        r = r / half_d3;
+        val i2: u32 = r % s.d2;
+        r = r / s.d2;
+        val i1: u32 = r % s.d1;
+        val i0: u32 = r / s.d1;
+        val i3: u32 = k << 1;
+
+        val pa0: u32 = s.a + i0 * s.a0 + i1 * s.a1 + i2 * s.a2 + i3 * s.a3;
+        val pb0: u32 = s.b + i0 * s.b0 + i1 * s.b1 + i2 * s.b2 + i3 * s.b3;
+        val py0: u32 = s.y + i0 * s.y0 + i1 * s.y1 + i2 * s.y2 + i3;
+        val pa1: u32 = pa0 + s.a3;
+        val pb1: u32 = pb0 + s.b3;
+        val v0:  f32 = real(L.A, pa0) * real(L.B, pb0) + real(L.B, pb0 + s.bstep);
+        val v1:  f32 = real(L.A, pa1) * real(L.B, pb1) + real(L.B, pb1 + s.bstep);
+        store_pair(py0, v0, v1);
+        ret;
+    }
+
     val index: u32 = (group[1] * groups[0] + group[0]) * L.GROUP + lane;
     if (index >= s.d0 * s.d1 * s.d2 * s.d3) { ret; }
 
