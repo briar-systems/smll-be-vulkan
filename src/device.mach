@@ -46,10 +46,11 @@ val SDPA_COOP_SHARED:     u32   = 28160;
 val SDPA_DECODE_THREADS:  u32   = 128;
 val SDPA_TILE64_THREADS:  u32   = 256;
 val SDPA_COOP_GROUPS:     u32   = 4;
-val SDPA_DECODE_MAX_ROWS: usize = 2;
-val SDPA_FAST_MIN_ROWS:   usize = 32;
-val SDPA_CHUNK_MIN_ROWS:  usize = 128;
-val SDPA_MIXED_MIN_ROWS:  usize = 64;
+val SDPA_DECODE_MAX_ROWS: usize = 2;    # most query rows that scan the keys, where heads share them
+val SDPA_FAST_MIN_ROWS:   usize = 32;   # fewest rows of blocks in one precision over at most twice as many keys
+val SDPA_CHUNK_MIN_ROWS:  usize = 128;  # the same over more keys in binary32
+val SDPA_NARROW_MIN_ROWS: usize = 192;  # the same over more keys in 16 bits, whose separate products are quicker
+val SDPA_MIXED_MIN_ROWS:  usize = 64;   # fewest rows of blocks that convert, over at most twice as many keys
 val SDPA_LOG2E:           f64   = 1.4426950408889634;
 val BESIDE:               u32   = 2;  # bindings of the second set, a plan and scratch or a bias
 val LAYOUTS:              u32   = 2;
@@ -3197,8 +3198,9 @@ fun sdpa_coop_runs(d: *Device, format: u32, a: *B.Attention) u1 {
         a.batch <= d.limits.maxComputeWorkGroupCount[2]::usize;
 }
 
-fun sdpa_fast_rows(a: *B.Attention) u1 {
-    ret a.rows >= SDPA_CHUNK_MIN_ROWS || (a.rows >= SDPA_FAST_MIN_ROWS && a.rows * 2 >= a.keys);
+# whether blocks in one precision run sooner than separate commands, which few rows over many keys do not
+fun sdpa_fast_rows(a: *B.Attention, chunk: usize) u1 {
+    ret a.rows >= chunk || (a.rows >= SDPA_FAST_MIN_ROWS && a.rows * 2 >= a.keys);
 }
 
 fun sdpa_mixed_rows(a: *B.Attention) u1 {
@@ -3210,6 +3212,7 @@ fun sdpa_code(o: opt[B.DType]) u32 {
     ret L.MIXED;
 }
 
+# kernel that runs an attention sooner than separate commands would, SDPA_NONE when there is none
 fun choose_sdpa(d: *Device, q: *B.Query) u32 {
     if (d == nil || d.adam_layout == nil || sel q.bias.some)                                            { ret SDPA_NONE; }
     if (!sdpa_dtype_ok(q.y) || !sdpa_dtype_ok(q.a) || !sdpa_dtype_ok(q.b) || !sdpa_dtype_ok(q.more[0])) { ret SDPA_NONE; }
@@ -3228,18 +3231,22 @@ fun choose_sdpa(d: *Device, q: *B.Query) u32 {
     val yc:       u32 = sdpa_code(q.y);
     val all_same: u1  = yc == sdpa_code(q.a) && yc == sdpa_code(q.b) && yc == sdpa_code(q.more[0]);
     if (all_same && yc == L.HALF && sdpa_coop_runs(d, C.HALF, a)) {
-        if (sdpa_fast_rows(a)) { ret SDPA_COOP_HALF_64; }
+        if (sdpa_fast_rows(a, SDPA_NARROW_MIN_ROWS)) { ret SDPA_COOP_HALF_64; }
         ret SDPA_NONE;
     }
 
     if (all_same && yc == L.BFLOAT && sdpa_coop_runs(d, C.BFLOAT, a)) {
-        if (sdpa_fast_rows(a)) { ret SDPA_COOP_BFLOAT_64; }
+        if (sdpa_fast_rows(a, SDPA_NARROW_MIN_ROWS)) { ret SDPA_COOP_BFLOAT_64; }
         ret SDPA_NONE;
     }
 
+    # tiles are not known to beat the separate products of a device that multiplies matrices in this format
+    if (all_same && yc == L.HALF && d.matrices.sizes[C.HALF] != nil)     { ret SDPA_NONE; }
+    if (all_same && yc == L.BFLOAT && d.matrices.sizes[C.BFLOAT] != nil) { ret SDPA_NONE; }
+
     if (!sdpa_tile64_fits(d, a)) { ret SDPA_NONE; }
     if (all_same && yc == L.SINGLE) {
-        if (sdpa_fast_rows(a)) { ret SDPA_TILE64_SINGLE; }
+        if (sdpa_fast_rows(a, SDPA_CHUNK_MIN_ROWS)) { ret SDPA_TILE64_SINGLE; }
         ret SDPA_NONE;
     }
     if (sdpa_mixed_rows(a)) { ret SDPA_TILE64_MIXED; }
@@ -6025,7 +6032,11 @@ test sdpa_supports_and_routing {
     q.more[0]              = fh;
     d.sdpa_modules[C.HALF] = nil;
     if (choose_sdpa(?d, ?q) != SDPA_TILE64_MIXED) { ret 14; }
-    d.sdpa_modules[C.HALF] = 0x200::usize:~ptr;
+    var offered: C.Size;
+    d.matrices.sizes[C.HALF] = ?offered;
+    if (supports(?d, ?q)) { ret 39; }
+    d.matrices.sizes[C.HALF] = nil;
+    d.sdpa_modules[C.HALF]   = 0x200::usize:~ptr;
 
     q.sdpa.rows = 70;
     q.sdpa.keys = 130;
@@ -6033,9 +6044,12 @@ test sdpa_supports_and_routing {
     q.sdpa.rows = 64;
     q.sdpa.keys = 512;
     if (supports(?d, ?q)) { ret 16; }
-    q.sdpa.rows = 128;
+    q.sdpa.rows = SDPA_NARROW_MIN_ROWS - 1;
+    if (supports(?d, ?q)) { ret 38; }
+    q.sdpa.rows = SDPA_NARROW_MIN_ROWS;
     if (choose_sdpa(?d, ?q) != SDPA_COOP_HALF_64) { ret 17; }
-    q.b = fb;
+    q.sdpa.rows = SDPA_CHUNK_MIN_ROWS;
+    q.b         = fb;
     if (supports(?d, ?q)) { ret 18; }
     q.y       = fs;
     q.a       = fs;
