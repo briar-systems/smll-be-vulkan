@@ -9,6 +9,17 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-25
+
+### Added
+
+- `smll_be_vk.paged` attends for a batch of sequences straight over its pool of blocks, through `Batch.decode` of `smll.models.llama_batch`. Open it with `paged.open` and attach it with `paged.decode`. SmolLM2-360M in `half` on an RTX 2080 SUPER goes from 622 to 963 tokens a second over 32 sequences and from 518 to 726 over 16 ([#51](https://github.com/briar-systems/smll-be-vulkan/issues/51)).
+
+### Changed
+
+- Rotary embeddings run as one command in a kernel of their own, in place of three products. On an RTX 2080 SUPER one sequence of SmolLM2-135M goes from 151 to 164 tokens a second and one of 360M from 120 to 127, both with `--compact` in `demo/chat` ([smll#216](https://github.com/briar-systems/smll/issues/216)).
+- The backend moves to SMLL 0.13.
+
 ## [0.12.0] - 2026-12-25
 
 ### Changed
