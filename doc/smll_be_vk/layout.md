@@ -14,6 +14,8 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | [`Walk`](#walk) | `rec` | strides of one operand of a sweep besides those along its axes, in elements |
 | [`Sweep`](#sweep) | `rec` | a convolution or pooling command as filters swept over a source, whichever of its operands it writes |
 | [`Adam`](#adam) | `rec` | uniform block of a fused Adam/AdamW update or overflow check |
+| [`Attend`](#attend) | `rec` | one paged attention of a row for each sequence, over keys and values that lie in blocks |
+| [`Combine`](#combine) | `rec` | the partial results of a paged attention summed to its result |
 
 ---
 
@@ -159,6 +161,10 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `ALIASED` | `u32` | `0x8` | an input shares the output buffer, so its 16-bit words are read atomically |
 | `REAL` | `u32` | `0` | binary32 arithmetic, converting on load and store |
 | `INTEGER` | `u32` | `1` | exact two's complement arithmetic over int32 operands |
+| `PAGE` | `u32` | `16` | positions in a block of the paged attention, those of a batch in SMLL |
+| `PAGE_HEADS` | `u32` | `4` | most query heads that share the keys and values one workgroup reads |
+| `PAGE_DEPTH` | `u32` | `256` | most elements of a head in the paged attention |
+| `PART_HEAD` | `u32` | `2` | words before the values of a partial result, its highest score and its sum of weights |
 
 ## Types
 
@@ -466,4 +472,72 @@ uniform block of a fused Adam/AdamW update or overflow check
 | `one_minus_b2` | `f32` | one minus beta2, computed in f64 before narrowing |
 | `step` | `f32` | bias-corrected step size subtracted from the parameter |
 | `epsilon` | `f32` | bias-corrected stabilizer added to the root of the second moment |
+
+### Attend
+
+```mach
+pub rec Attend {
+    batch:        u32;
+    heads:        u32;
+    shared:       u32;
+    depth:        u32;
+    max_blocks:   u32;
+    splits:       u32;
+    q_offset:     u32;
+    k_offset:     u32;
+    v_offset:     u32;
+    table_offset: u32;
+    len_offset:   u32;
+    out_offset:   u32;
+    scale:        f32;
+    q_code:       u32;
+    kv_code:      u32;
+    g_tile:       u32;
+}
+```
+
+one paged attention of a row for each sequence, over keys and values that lie in blocks
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `batch` | `u32` | number of sequences |
+| `heads` | `u32` | query heads |
+| `shared` | `u32` | key and value heads |
+| `depth` | `u32` | elements of a head, even |
+| `max_blocks` | `u32` | blocks a sequence has in the table |
+| `splits` | `u32` | parts the blocks of a sequence are divided into, one for a result without combine |
+| `q_offset` | `u32` | offset of the queries |
+| `k_offset` | `u32` | offset of the keys |
+| `v_offset` | `u32` | offset of the values |
+| `table_offset` | `u32` | offset of the block table |
+| `len_offset` | `u32` | offset of the positions of each sequence |
+| `out_offset` | `u32` | offset of the result, or of the partial results when there are several parts |
+| `scale` | `f32` | factor applied to the queries |
+| `q_code` | `u32` | storage code of the queries and the result |
+| `kv_code` | `u32` | storage code of the keys and values |
+| `g_tile` | `u32` | most query heads of a workgroup |
+
+### Combine
+
+```mach
+pub rec Combine {
+    batch:      u32;
+    heads:      u32;
+    depth:      u32;
+    splits:     u32;
+    out_offset: u32;
+    out_code:   u32;
+}
+```
+
+the partial results of a paged attention summed to its result
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `batch` | `u32` | number of sequences |
+| `heads` | `u32` | query heads |
+| `depth` | `u32` | elements of a head, even |
+| `splits` | `u32` | partial results of each head |
+| `out_offset` | `u32` | offset of the result |
+| `out_code` | `u32` | storage code of the result |
 

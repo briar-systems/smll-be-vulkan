@@ -16,16 +16,18 @@ Version 0.12.0.
 | `quant` | `module` | [`smll_be_vk.quant`](quant.md) |
 | `norm` | `module` | [`smll_be_vk.norm`](norm.md) |
 | `winograd` | `module` | [`smll_be_vk.winograd`](winograd.md) |
+| `paged_attention` | `module` | [`smll_be_vk.paged_attention`](paged_attention.md) |
 | `matrix_half_16x16x16` | `module` | [`smll_be_vk.matrix.half_16x16x16`](matrix/half_16x16x16.md) |
 | `matrix_half_16x8x16` | `module` | [`smll_be_vk.matrix.half_16x8x16`](matrix/half_16x8x16.md) |
 | `matrix_half_8x8x16` | `module` | [`smll_be_vk.matrix.half_8x8x16`](matrix/half_8x8x16.md) |
 | `matrix_bfloat_16x16x16` | `module` | [`smll_be_vk.matrix.bfloat_16x16x16`](matrix/bfloat_16x16x16.md) |
 | `matrix_bfloat_16x8x16` | `module` | [`smll_be_vk.matrix.bfloat_16x8x16`](matrix/bfloat_16x8x16.md) |
 | `matrix_bfloat_8x8x16` | `module` | [`smll_be_vk.matrix.bfloat_8x8x16`](matrix/bfloat_8x8x16.md) |
-| `smll_be_vk` | `static` | [`smll_be_vk.device`](device.md) |
+| `smll_be_vk` | `static` | `smll_be_vk.lib.smll_be_vk` |
 
 | Directory | |
 | :--- | :--- |
+| [`lib/`](lib/README.md) |  |
 | [`matrix/`](matrix/README.md) |  |
 
 | Module | |
@@ -39,6 +41,8 @@ Version 0.12.0.
 | [`layout`](layout.md) | shared host and SPIR-V command encoding |
 | [`norm`](norm.md) | row normalization (RMSNorm and LayerNorm) with one workgroup of 256 invocations per row |
 | [`operand`](operand.md) | operands of a device command as every kernel sees them: their bindings, storage formats and positions |
+| [`paged`](paged.md) | opt-in Vulkan paged-KV decode attention hook for smll.models.llama_batch |
+| [`paged_attention`](paged_attention.md) | Vulkan 1.1 compute shaders for paged-KV FlashDecoding batched decode attention |
 | [`pool`](pool.md) | maxima of windows and their gradient, one invocation for a few places |
 | [`quant`](quant.md) | tiled products with packed four-bit (symmetric or scale+min) and eight-bit weights |
 | [`region`](region.md) | free space of one memory block, kept as address-ordered runs that merge as regions return |

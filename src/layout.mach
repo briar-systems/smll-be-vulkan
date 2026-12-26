@@ -454,3 +454,62 @@ pub rec Adam {
     step:         f32;
     epsilon:      f32;
 }
+
+pub val PAGE:       u32 = 16;   # positions in a block of the paged attention, those of a batch in SMLL
+pub val PAGE_HEADS: u32 = 4;    # most query heads that share the keys and values one workgroup reads
+pub val PAGE_DEPTH: u32 = 256;  # most elements of a head in the paged attention
+pub val PART_HEAD:  u32 = 2;    # words before the values of a partial result, its highest score and its sum of weights
+
+# one paged attention of a row for each sequence, over keys and values that lie in blocks
+# ---
+# batch:        number of sequences
+# heads:        query heads
+# shared:       key and value heads
+# depth:        elements of a head, even
+# max_blocks:   blocks a sequence has in the table
+# splits:       parts the blocks of a sequence are divided into, one for a result without combine
+# q_offset:     offset of the queries
+# k_offset:     offset of the keys
+# v_offset:     offset of the values
+# table_offset: offset of the block table
+# len_offset:   offset of the positions of each sequence
+# out_offset:   offset of the result, or of the partial results when there are several parts
+# scale:        factor applied to the queries
+# q_code:       storage code of the queries and the result
+# kv_code:      storage code of the keys and values
+# g_tile:       most query heads of a workgroup
+pub rec Attend {
+    batch:        u32;
+    heads:        u32;
+    shared:       u32;
+    depth:        u32;
+    max_blocks:   u32;
+    splits:       u32;
+    q_offset:     u32;
+    k_offset:     u32;
+    v_offset:     u32;
+    table_offset: u32;
+    len_offset:   u32;
+    out_offset:   u32;
+    scale:        f32;
+    q_code:       u32;
+    kv_code:      u32;
+    g_tile:       u32;
+}
+
+# the partial results of a paged attention summed to its result
+# ---
+# batch:      number of sequences
+# heads:      query heads
+# depth:      elements of a head, even
+# splits:     partial results of each head
+# out_offset: offset of the result
+# out_code:   storage code of the result
+pub rec Combine {
+    batch:      u32;
+    heads:      u32;
+    depth:      u32;
+    splits:     u32;
+    out_offset: u32;
+    out_code:   u32;
+}
