@@ -1,0 +1,211 @@
+# shared bindings and operand helpers for fused backward SDPA compute shaders
+
+use shader.atomic;
+use shader.sync;
+use L: smll_be_vk.layout;
+use O: smll_be_vk.operand;
+
+val WORKGROUP:              u32 = 2;
+val SHARED_ACQUIRE_RELEASE: u32 = 0x108;
+
+pub val NEG_INF: u32 = 0xff800000;
+pub val LOG2E:   f32 = 1.442695f32;
+
+# 32-bit word view of a storage buffer
+pub rec Words {
+    values: []u32;
+}
+
+# 128-bit vector view of a storage buffer
+pub rec Quads {
+    values: []u32x4;
+}
+
+# 16-bit element view of a storage buffer
+pub rec Elements {
+    data: []u16;
+}
+
+#[gpu.storage(0, 0, "readonly")]
+pub var q_buf:   Words;
+#[gpu.storage(0, 0, "readonly")]
+pub var q_quads: Quads;
+#[gpu.storage(0, 0, "readonly")]
+pub var q_u16:   Elements;
+
+#[gpu.storage(0, 1, "readonly")]
+pub var k_buf:   Words;
+#[gpu.storage(0, 1, "readonly")]
+pub var k_quads: Quads;
+#[gpu.storage(0, 1, "readonly")]
+pub var k_u16:   Elements;
+
+# binding 2 holds V in dkv/dq passes and forward Y in prep
+#[gpu.storage(0, 2, "readonly")]
+pub var v_buf:   Words;
+#[gpu.storage(0, 2, "readonly")]
+pub var v_quads: Quads;
+#[gpu.storage(0, 2, "readonly")]
+pub var v_u16:   Elements;
+
+#[gpu.storage(0, 3, "readonly")]
+pub var dy_buf:   Words;
+#[gpu.storage(0, 3, "readonly")]
+pub var dy_quads: Quads;
+#[gpu.storage(0, 3, "readonly")]
+pub var dy_u16:   Elements;
+
+# contiguous f32 pairs [D, lse] per (b, h, r) written by prep and read by dkv/dq
+#[gpu.storage(0, 4)]
+pub var dlse_buf: Words;
+
+# binding 5 holds lse (readonly use) in prep, dK in dkv, and dQ in dq
+#[gpu.storage(0, 5)]
+pub var out0_buf:   Words;
+#[gpu.storage(0, 5)]
+pub var out0_quads: Quads;
+
+# binding 6 holds dV in dkv and a live placeholder buffer in prep/dq
+#[gpu.storage(0, 6)]
+pub var out1_buf:   Words;
+#[gpu.storage(0, 6)]
+pub var out1_quads: Quads;
+
+#[gpu.uniform(0, 7)]
+pub var p: L.SdpaGrad;
+
+#[gpu.builtin("workgroup_id")]
+pub var group:  u32x3;
+#[gpu.builtin("num_workgroups")]
+pub var groups: u32x3;
+#[gpu.builtin("local_invocation_index")]
+pub var lane:   u32;
+
+#[intrinsic("spirv", "core", "OpControlBarrier")]
+fun control_barrier(execution: u32, memory: u32, semantics: u32);
+
+# workgroup execution and shared-memory barrier
+#[inline("always")]
+pub fun sdpa_barrier() {
+    control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+}
+
+# storage code for one SdpaGrad slot
+#[inline("always")]
+#[relax("float-contract")]
+pub fun slot_code(slot: u32) u32 {
+    if (slot < 8) { ret (p.types0 >> (slot * L.TYPE_WIDTH)) & L.TYPE_MASK; }
+    ret p.types1 & L.TYPE_MASK;
+}
+
+#[relax("float-contract")]
+fun read_word(slot: u32, i: u32) u32 {
+    if (slot == L.SDPA_GRAD_Q)                          { ret q_buf.values[i]; }
+    if (slot == L.SDPA_GRAD_K)                          { ret k_buf.values[i]; }
+    if (slot == L.SDPA_GRAD_DY)                         { ret dy_buf.values[i]; }
+    if (slot == L.SDPA_GRAD_V || slot == L.SDPA_GRAD_Y) { ret v_buf.values[i]; }
+    ret out0_buf.values[i];
+}
+
+# read one element from input binding slot as f32
+#[relax("float-contract")]
+pub fun read_f32(slot: u32, i: u32) f32 {
+    val code: u32 = slot_code(slot);
+    if (code == L.SINGLE) { ret read_word(slot, i):~f32; }
+
+    val half: u32 = (read_word(slot, i >> 1) >> ((i & 1) * O.HALF_BITS)) & O.HALF_MASK;
+    if (code == L.HALF) { ret O.widen(half); }
+    ret (half << O.HALF_BITS):~f32;
+}
+
+# read one 16-bit raw element word from input binding slot (Q, K, V, or dY)
+#[inline("always")]
+#[relax("float-contract")]
+pub fun read_u16_slot(slot: u32, i: u32) u32 {
+    if (slot == L.SDPA_GRAD_Q)  { ret q_u16.data[i]::u32; }
+    if (slot == L.SDPA_GRAD_K)  { ret k_u16.data[i]::u32; }
+    if (slot == L.SDPA_GRAD_DY) { ret dy_u16.data[i]::u32; }
+    ret v_u16.data[i]::u32;
+}
+
+#[relax("float-contract")]
+fun read_out_word(which: u32, i: u32) u32 {
+    if (which == 0) { ret out0_buf.values[i]; }
+    ret out1_buf.values[i];
+}
+
+#[relax("float-contract")]
+fun read_out_f32(which: u32, code: u32, i: u32) f32 {
+    if (code == L.SINGLE) { ret read_out_word(which, i):~f32; }
+    val half: u32 = (read_out_word(which, i >> 1) >> ((i & 1) * O.HALF_BITS)) & O.HALF_MASK;
+    if (code == L.HALF) { ret O.widen(half); }
+    ret (half << O.HALF_BITS):~f32;
+}
+
+#[inline("always")]
+#[relax("float-contract")]
+pub fun write_out_u32(which: u32, i: u32, v: u32) {
+    if (which == 0) { out0_buf.values[i] = v; }
+    or              { out1_buf.values[i] = v; }
+}
+
+#[relax("float-contract")]
+fun put_out_16(which: u32, i: u32, h: u32) {
+    val shift: u32 = (i & 1) * O.HALF_BITS;
+    if (which == 0) {
+        atomic.atomic_and_u32(?out0_buf.values[i >> 1], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED, ~(O.HALF_MASK << shift));
+        atomic.atomic_or_u32(?out0_buf.values[i >> 1], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED, h << shift);
+        ret;
+    }
+    atomic.atomic_and_u32(?out1_buf.values[i >> 1], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED, ~(O.HALF_MASK << shift));
+    atomic.atomic_or_u32(?out1_buf.values[i >> 1], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED, h << shift);
+}
+
+#[relax("float-contract")]
+fun blend_out(which: u32, code: u32, i: u32, value: f32) f32 {
+    if (p.beta == 0.0) { ret p.alpha * value; }
+    ret p.alpha * value + p.beta * read_out_f32(which, code, i);
+}
+
+# scale, optional blend, and store one f32 gradient element to out0 (which = 0) or out1 (which = 1)
+#[relax("float-contract")]
+pub fun store_out(which: u32, slot: u32, i: u32, value: f32) {
+    val code: u32 = slot_code(slot);
+    val out:  f32 = blend_out(which, code, i, value);
+    if (code == L.SINGLE) { write_out_u32(which, i, out:~u32); }
+    or (code == L.HALF)   { put_out_16(which, i, O.half(out)); }
+    or                    { put_out_16(which, i, O.bfloat(out)); }
+}
+
+# store two neighbouring gradient outputs starting at aligned even element i
+#[relax("float-contract")]
+pub fun store_out_pair(which: u32, slot: u32, i: u32, first: f32, second: f32) {
+    val code: u32 = slot_code(slot);
+    val x:    f32 = blend_out(which, code, i, first);
+    val y:    f32 = blend_out(which, code, i + 1, second);
+    if (code == L.SINGLE) {
+        write_out_u32(which, i, x:~u32);
+        write_out_u32(which, i + 1, y:~u32);
+        ret;
+    }
+    if (code == L.HALF) { write_out_u32(which, i >> 1, O.half(x) | (O.half(y) << O.HALF_BITS)); }
+    or                  { write_out_u32(which, i >> 1, O.bfloat(x) | (O.bfloat(y) << O.HALF_BITS)); }
+}
+
+# visible key prefix count for query row r
+#[inline("always")]
+#[relax("float-contract")]
+pub fun row_visible(row: u32) u32 {
+    if (row >= p.d2) { ret 0; }
+    val v: u32 = p.visible + row;
+    if (v > p.inner) { ret p.inner; }
+    ret v;
+}
+
+# first query row that can see any key >= k_base under causal masking
+#[inline("always")]
+#[relax("float-contract")]
+pub fun first_visible_row(k_base: u32) u32 {
+    if (k_base < p.visible) { ret 0; }
+    ret k_base - p.visible + 1;
+}

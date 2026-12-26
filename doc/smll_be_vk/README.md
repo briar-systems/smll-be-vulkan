@@ -20,8 +20,11 @@ Version 0.15.0.
 | `rotate` | `module` | [`smll_be_vk.rotate`](rotate.md) |
 | `sdpa` | `module` | [`smll_be_vk.sdpa`](sdpa.md) |
 | `sdpa_tile64` | `module` | [`smll_be_vk.sdpa_tile64`](sdpa_tile64.md) |
+| `sdpa_grad` | `module` | [`smll_be_vk.sdpa_grad`](sdpa_grad.md) |
 | `sdpa_half_16x16x16` | `module` | [`smll_be_vk.matrix.sdpa_half_16x16x16`](matrix/sdpa_half_16x16x16.md) |
 | `sdpa_bfloat_16x16x16` | `module` | [`smll_be_vk.matrix.sdpa_bfloat_16x16x16`](matrix/sdpa_bfloat_16x16x16.md) |
+| `sdpa_grad_half_16x16x16` | `module` | [`smll_be_vk.matrix.sdpa_grad_half_16x16x16`](matrix/sdpa_grad_half_16x16x16.md) |
+| `sdpa_grad_bfloat_16x16x16` | `module` | [`smll_be_vk.matrix.sdpa_grad_bfloat_16x16x16`](matrix/sdpa_grad_bfloat_16x16x16.md) |
 | `matrix_half_16x16x16` | `module` | [`smll_be_vk.matrix.half_16x16x16`](matrix/half_16x16x16.md) |
 | `matrix_half_16x8x16` | `module` | [`smll_be_vk.matrix.half_16x8x16`](matrix/half_16x8x16.md) |
 | `matrix_half_8x8x16` | `module` | [`smll_be_vk.matrix.half_8x8x16`](matrix/half_8x8x16.md) |
@@ -54,6 +57,8 @@ Version 0.15.0.
 | [`rotate`](rotate.md) | paired rotary turn (RoPE) with one invocation per pair, or two neighbouring pairs per invocation for aligned 16-bit outputs |
 | [`sdpa`](sdpa.md) | Vulkan 1.1 split-K GQA-4 warp-per-key FlashDecoding SDPA kernels |
 | [`sdpa_common`](sdpa_common.md) | shared bindings and operand helpers for fused forward SDPA compute shaders |
+| [`sdpa_grad`](sdpa_grad.md) | Vulkan 1.1 backward SDPA compute shaders for head depths up to 64 |
+| [`sdpa_grad_common`](sdpa_grad_common.md) | shared bindings and operand helpers for fused backward SDPA compute shaders |
 | [`sdpa_tile64`](sdpa_tile64.md) | Vulkan 1.1 FlashAttention-2 tiled SDPA for head depths up to 64 (40 KiB SMEM, vectorized LDS.128) |
 | [`settle`](settle.md) | reduce split-K partial sums left in scratch in single and store the outputs |
 | [`softmax`](softmax.md) | rows of probabilities and their gradient |

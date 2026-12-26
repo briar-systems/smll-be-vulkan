@@ -23,6 +23,7 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | [`sdpa_store`](#sdpa_store) | scale, optional blend, and store one f32 value to output element i |
 | [`sdpa_store_pair`](#sdpa_store_pair) | store two neighbouring outputs starting at even index i for 16-bit outputs or any aligned pair |
 | [`row_visible`](#row_visible) | visible key prefix count for query row r |
+| [`sdpa_store_lse`](#sdpa_store_lse) | store natural-log log-sum-exp for one query row when SDPA_SAVE_LSE is requested |
 
 ---
 
@@ -31,6 +32,7 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
 | `NEG_INF` | `u32` | `0xff800000` |  |
+| `LN2` | `f32` | `0.6931472f32` |  |
 
 ## Variables
 
@@ -90,6 +92,7 @@ pub rec Elements {
 ### sdpa_barrier
 
 ```mach
+#[inline("always")]
 pub fun sdpa_barrier()
 ```
 
@@ -107,6 +110,7 @@ storage code and alias bit for one SDPA slot
 ### slot_code
 
 ```mach
+#[inline("always")]
 #[relax("float-contract")]
 pub fun slot_code(slot: u32) u32
 ```
@@ -143,9 +147,19 @@ store two neighbouring outputs starting at even index i for 16-bit outputs or an
 ### row_visible
 
 ```mach
+#[inline("always")]
 #[relax("float-contract")]
 pub fun row_visible(row: u32) u32
 ```
 
 visible key prefix count for query row r
+
+### sdpa_store_lse
+
+```mach
+#[relax("float-contract")]
+pub fun sdpa_store_lse(b: u32, h: u32, row: u32, m_log2: f32, l_tot: f32, valid: u1)
+```
+
+store natural-log log-sum-exp for one query row when SDPA_SAVE_LSE is requested
 
