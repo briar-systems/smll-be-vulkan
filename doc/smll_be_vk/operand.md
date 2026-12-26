@@ -77,6 +77,7 @@ physical positions of one output coordinate in every operand
 ### barrier
 
 ```mach
+#[inline("always")]
 pub fun barrier()
 ```
 
