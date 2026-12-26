@@ -19,69 +19,70 @@ use std.types.result.res;
 use std.types.size.usize;
 use vk.lib.vk;
 
-val INVALID:        u32 = 0xffffffff;
-val INT32_LOW:      f64 = -2147483648.0;
-val INT32_HIGH:     f64 = 2147483647.0;
-val API_VERSION:    u32 = (1u32 << 22) | (1u32 << 12);
-val NEWEST:         u32 = (1u32 << 22) | (3u32 << 12);  # version whose features a device that has it may be asked for
-val BINDINGS:       u32 = 3;
-val ADAM_BINDINGS:  u32 = 5;  # storage buffers of the fused Adam/AdamW kernel
-val ADAM_SLOTS:     u32 = 6;  # those five plus its dynamic uniform block
-val PIPELINES:      u32 = AFFINE_PAIRED + 1;
-val ADAM_PIPELINE:  u32 = PIPELINES * VARIANTS;
-val NO_PIPELINE:    u32 = ADAM_PIPELINE + 1;
-val SDPA_PIPELINES: u32 = 12;
-val SDPA_BASE:      u32 = NO_PIPELINE + 1;
-
-val SDPA_GENERAL:         u32 = 0;
-val SDPA_DECODE_64:       u32 = 1;
-val SDPA_DECODE_128:      u32 = 2;
-val SDPA_DECODE_COMBINE:  u32 = 3;
-val SDPA_TILE64_SINGLE:   u32 = 4;
-val SDPA_TILE64_MIXED:    u32 = 5;
-val SDPA_TILE128_SINGLE:  u32 = 6;
-val SDPA_TILE128_MIXED:   u32 = 7;
-val SDPA_COOP_HALF_64:    u32 = 8;
-val SDPA_COOP_HALF_128:   u32 = 9;
-val SDPA_COOP_BFLOAT_64:  u32 = 10;
-val SDPA_COOP_BFLOAT_128: u32 = 11;
-
-val SDPA_TILE64_SHARED:  u32   = 40960;
-val SDPA_TILE128_SHARED: u32   = 36864;
-val SDPA_COOP_SHARED:    u32   = 28160;
-val SDPA_LOG2E:          f64   = 1.4426950408889634;
-val BESIDE:              u32   = 2;  # bindings of the second set, a plan and scratch or a bias
-val LAYOUTS:             u32   = 2;
-val STORAGES:            u32   = 5;             # storage codes both inputs may share, and L.MIXED
-val VARIANTS:            u32   = 2 * STORAGES;  # those without a bias, then with one
-val SPECIALIZED:         u32   = 7;             # fields of a blocking
-val FRAMES:              u32   = 3;
-val BLOCK:               usize = 67108864;     # bytes of driver memory buffers share, one larger than half of it taking a block of its own size
-val IDLE:                usize = 268435456;    # bytes of empty blocks kept for reuse at most
-val SUBMIT:              u32   = 128;          # most dispatches a frame records before it is submitted
-val EARLY:               u32   = 16;           # the same for the first frame after a wait, so the device starts early
-val SETS:                u32   = 2 * SUBMIT;   # descriptor sets of a frame, as many as its dispatches can need
-val BUDGET:              usize = 17179869184;  # multiplications of convolutions a frame records, so a submission stays short
-val STAGING:             usize = 16777216;
-val FOREVER:             u64   = 0xffffffffffffffff;
-val WORD:                usize = 4;
-val TRACKED:             u32   = 32;
-val PAIR:                usize = 2;  # words the gradient of an image keeps for a window
-val READS:               u32   = 3;  # buffers one command reads at most
-val HOST_MEMORY:         u32   = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT;
-val LOCAL:               u32   = vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-val USAGE:               u32   = vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT;
-val CACHE_HEADER:        usize = 40;
-val VK_CACHE_HEADER:     usize = 32;
-val CACHE_VERSION:       u32   = 1;
-val FNV_OFFSET:          u64   = 0xcbf29ce484222325;
-val FNV_PRIME:           u64   = 0x100000001b3;
-val CACHE_MAGIC:         [8]u8 = "SMLLVKPC";
-val SPIRV_MAGIC:         u32   = 0x07230203;
-val QUERY_PAIRS:         u32   = SUBMIT;
-val QUERIES:             u32   = 2 * QUERY_PAIRS;
-val UNHARVESTED:         u64   = ~(0::u64);
-val UNWRAP_ORIGIN:       u64   = 1u64 << 62;
+val INVALID:              u32   = 0xffffffff;
+val INT32_LOW:            f64   = -2147483648.0;
+val INT32_HIGH:           f64   = 2147483647.0;
+val API_VERSION:          u32   = (1u32 << 22) | (1u32 << 12);
+val NEWEST:               u32   = (1u32 << 22) | (3u32 << 12);  # version whose features a device that has it may be asked for
+val BINDINGS:             u32   = 3;
+val ADAM_BINDINGS:        u32   = 5;  # storage buffers of the fused Adam/AdamW kernel
+val ADAM_SLOTS:           u32   = 6;  # those five plus its dynamic uniform block
+val PIPELINES:            u32   = AFFINE_PAIRED + 1;
+val ADAM_PIPELINE:        u32   = PIPELINES * VARIANTS;
+val NO_PIPELINE:          u32   = ADAM_PIPELINE + 1;
+val SDPA_PIPELINES:       u32   = 7;
+val SDPA_BASE:            u32   = NO_PIPELINE + 1;
+val SDPA_NONE:            u32   = INVALID;
+val SDPA_DECODE_64:       u32   = 0;
+val SDPA_DECODE_128:      u32   = 1;
+val SDPA_DECODE_COMBINE:  u32   = 2;
+val SDPA_TILE64_SINGLE:   u32   = 3;
+val SDPA_TILE64_MIXED:    u32   = 4;
+val SDPA_COOP_HALF_64:    u32   = 5;
+val SDPA_COOP_BFLOAT_64:  u32   = 6;
+val SDPA_DECODE_SHARED:   u32   = 6688;
+val SDPA_TILE64_SHARED:   u32   = 40960;
+val SDPA_COOP_SHARED:     u32   = 28160;
+val SDPA_DECODE_THREADS:  u32   = 128;
+val SDPA_TILE64_THREADS:  u32   = 256;
+val SDPA_COOP_GROUPS:     u32   = 4;
+val SDPA_DECODE_MAX_ROWS: usize = 2;
+val SDPA_FAST_MIN_ROWS:   usize = 32;
+val SDPA_CHUNK_MIN_ROWS:  usize = 128;
+val SDPA_MIXED_MIN_ROWS:  usize = 64;
+val SDPA_LOG2E:           f64   = 1.4426950408889634;
+val BESIDE:               u32   = 2;  # bindings of the second set, a plan and scratch or a bias
+val LAYOUTS:              u32   = 2;
+val STORAGES:             u32   = 5;             # storage codes both inputs may share, and L.MIXED
+val VARIANTS:             u32   = 2 * STORAGES;  # those without a bias, then with one
+val SPECIALIZED:          u32   = 7;             # fields of a blocking
+val FRAMES:               u32   = 3;
+val BLOCK:                usize = 67108864;     # bytes of driver memory buffers share, one larger than half of it taking a block of its own size
+val IDLE:                 usize = 268435456;    # bytes of empty blocks kept for reuse at most
+val SUBMIT:               u32   = 128;          # most dispatches a frame records before it is submitted
+val EARLY:                u32   = 16;           # the same for the first frame after a wait, so the device starts early
+val SETS:                 u32   = 2 * SUBMIT;   # descriptor sets of a frame, as many as its dispatches can need
+val BUDGET:               usize = 17179869184;  # multiplications of convolutions a frame records, so a submission stays short
+val STAGING:              usize = 16777216;
+val FOREVER:              u64   = 0xffffffffffffffff;
+val WORD:                 usize = 4;
+val TRACKED:              u32   = 32;
+val PAIR:                 usize = 2;  # words the gradient of an image keeps for a window
+val READS:                u32   = 3;  # buffers one command reads at most
+val HOST_MEMORY:          u32   = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT;
+val LOCAL:                u32   = vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+val USAGE:                u32   = vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT;
+val CACHE_HEADER:         usize = 40;
+val VK_CACHE_HEADER:      usize = 32;
+val CACHE_VERSION:        u32   = 1;
+val FNV_OFFSET:           u64   = 0xcbf29ce484222325;
+val FNV_PRIME:            u64   = 0x100000001b3;
+val CACHE_MAGIC:          [8]u8 = "SMLLVKPC";
+val SPIRV_MAGIC:          u32   = 0x07230203;
+val QUERY_PAIRS:          u32   = SUBMIT;
+val QUERIES:              u32   = 2 * QUERY_PAIRS;
+val UNHARVESTED:          u64   = ~(0::u64);
+val UNWRAP_ORIGIN:        u64   = 1u64 << 62;
 
 # reductions and products at least this long reduce across a workgroup
 val GROUP_INNER: usize = 64;
@@ -105,41 +106,39 @@ val MANY: usize = 4096;
 val ALONE: [_]usize = [_]usize{64, 64, 32};
 
 #[embed("{artifact.compute.out}")]
-val COMPUTE_CODE:      [_]u8;
+val COMPUTE_CODE:     [_]u8;
 #[embed("{artifact.tile.out}")]
-val TILE_CODE:         [_]u8;
+val TILE_CODE:        [_]u8;
 #[embed("{artifact.vector.out}")]
-val VECTOR_CODE:       [_]u8;
+val VECTOR_CODE:      [_]u8;
 #[embed("{artifact.conv.out}")]
-val CONV_CODE:         [_]u8;
+val CONV_CODE:        [_]u8;
 #[embed("{artifact.thin.out}")]
-val THIN_CODE:         [_]u8;
+val THIN_CODE:        [_]u8;
 #[embed("{artifact.pool.out}")]
-val POOL_CODE:         [_]u8;
+val POOL_CODE:        [_]u8;
 #[embed("{artifact.softmax.out}")]
-val SOFTMAX_CODE:      [_]u8;
+val SOFTMAX_CODE:     [_]u8;
 #[embed("{artifact.settle.out}")]
-val SETTLE_CODE:       [_]u8;
+val SETTLE_CODE:      [_]u8;
 #[embed("{artifact.adam.out}")]
-val ADAM_CODE:         [_]u8;
+val ADAM_CODE:        [_]u8;
 #[embed("{artifact.quant.out}")]
-val QUANT_CODE:        [_]u8;
+val QUANT_CODE:       [_]u8;
 #[embed("{artifact.norm.out}")]
-val NORM_CODE:         [_]u8;
+val NORM_CODE:        [_]u8;
 #[embed("{artifact.winograd.out}")]
-val WINOGRAD_CODE:     [_]u8;
+val WINOGRAD_CODE:    [_]u8;
 #[embed("{artifact.rotate.out}")]
-val ROTATE_CODE:       [_]u8;
+val ROTATE_CODE:      [_]u8;
 #[embed("{artifact.sdpa.out}")]
-val SDPA_CODE:         [_]u8;
+val SDPA_CODE:        [_]u8;
 #[embed("{artifact.sdpa_tile64.out}")]
-val SDPA_TILE64_CODE:  [_]u8;
-#[embed("{artifact.sdpa_tile128.out}")]
-val SDPA_TILE128_CODE: [_]u8;
+val SDPA_TILE64_CODE: [_]u8;
 #[embed("{artifact.sdpa_half_16x16x16.out}")]
-val SDPA_HALF_CODE:    [_]u8;
+val SDPA_HALF_CODE:   [_]u8;
 #[embed("{artifact.sdpa_bfloat_16x16x16.out}")]
-val SDPA_BFLOAT_CODE:  [_]u8;
+val SDPA_BFLOAT_CODE: [_]u8;
 
 # one SPIR-V module
 # ---
@@ -159,26 +158,45 @@ val MODULES: [SHADERS]Shader = [SHADERS]Shader{
     Shader{code: ?ADAM_CODE, size: $length_of(ADAM_CODE)}, Shader{code: ?QUANT_CODE, size: $length_of(QUANT_CODE)},
     Shader{code: ?NORM_CODE, size: $length_of(NORM_CODE)}, Shader{code: ?WINOGRAD_CODE, size: $length_of(WINOGRAD_CODE)},
     Shader{code: ?ROTATE_CODE, size: $length_of(ROTATE_CODE)}, Shader{code: ?SDPA_CODE, size: $length_of(SDPA_CODE)},
-    Shader{code: ?SDPA_TILE64_CODE, size: $length_of(SDPA_TILE64_CODE)}, Shader{code: ?SDPA_TILE128_CODE, size: $length_of(SDPA_TILE128_CODE)},
-    Shader{}, Shader{}
+    Shader{code: ?SDPA_TILE64_CODE, size: $length_of(SDPA_TILE64_CODE)}, Shader{}, Shader{}
 };
-val COMPUTE_MODULE:      u32 = 0;
-val TILE_MODULE:         u32 = 1;
-val VECTOR_MODULE:       u32 = 2;
-val CONV_MODULE:         u32 = 3;
-val THIN_MODULE:         u32 = 4;
-val SOFTMAX_MODULE:      u32 = 5;
-val POOL_MODULE:         u32 = 6;
-val SETTLE_MODULE:       u32 = 7;
-val ADAM_MODULE:         u32 = 8;
-val QUANT_MODULE:        u32 = 9;
-val NORM_MODULE:         u32 = 10;
-val WINOGRAD_MODULE:     u32 = 11;
-val ROTATE_MODULE:       u32 = 12;
-val SDPA_MODULE:         u32 = 13;
-val SDPA_TILE64_MODULE:  u32 = 14;
-val SDPA_TILE128_MODULE: u32 = 15;
-val MATRIX_MODULE:       u32 = 16;  # first of those the device multiplies matrices by, one for each format
+val COMPUTE_MODULE:     u32 = 0;
+val TILE_MODULE:        u32 = 1;
+val VECTOR_MODULE:      u32 = 2;
+val CONV_MODULE:        u32 = 3;
+val THIN_MODULE:        u32 = 4;
+val SOFTMAX_MODULE:     u32 = 5;
+val POOL_MODULE:        u32 = 6;
+val SETTLE_MODULE:      u32 = 7;
+val ADAM_MODULE:        u32 = 8;
+val QUANT_MODULE:       u32 = 9;
+val NORM_MODULE:        u32 = 10;
+val WINOGRAD_MODULE:    u32 = 11;
+val ROTATE_MODULE:      u32 = 12;
+val SDPA_MODULE:        u32 = 13;
+val SDPA_TILE64_MODULE: u32 = 14;
+val MATRIX_MODULE:      u32 = 15;  # first of those the device multiplies matrices by, one for each format
+
+val SDPA_COOP_CODES: [C.FORMATS]Shader = [C.FORMATS]Shader{
+    Shader{code: ?SDPA_HALF_CODE, size: $length_of(SDPA_HALF_CODE)},
+    Shader{code: ?SDPA_BFLOAT_CODE, size: $length_of(SDPA_BFLOAT_CODE)}
+};
+
+rec SdpaEntry {
+    module: u32;
+    name:   *u8;
+    coop:   u1;
+}
+
+val SDPA_ENTRIES: [SDPA_PIPELINES]SdpaEntry = [SDPA_PIPELINES]SdpaEntry{
+    SdpaEntry{module: SDPA_MODULE, name: "decode_64", coop: 0},
+    SdpaEntry{module: SDPA_MODULE, name: "decode_128", coop: 0},
+    SdpaEntry{module: SDPA_MODULE, name: "decode_combine", coop: 0},
+    SdpaEntry{module: SDPA_TILE64_MODULE, name: "single", coop: 0},
+    SdpaEntry{module: SDPA_TILE64_MODULE, name: "mixed", coop: 0},
+    SdpaEntry{module: C.HALF, name: "coop_64_entry", coop: 1},
+    SdpaEntry{module: C.BFLOAT, name: "coop_64_entry", coop: 1}
+};
 
 # products with at least this many large blocks use them, smaller ones spread small blocks over more workgroups
 val LARGE_BLOCKS: usize = 64;
@@ -428,7 +446,7 @@ rec Profile {
 # sets:        descriptor sets allocated while recording
 # bindings:    buffers of each allocated set
 # dispatches:  dispatches recorded
-# pipeline:    pipeline bound in the command buffer, ADAM_PIPELINE + 1 when none
+# pipeline:    pipeline bound in the command buffer, NO_PIPELINE when none
 # bound:       descriptor set of the operands bound in the command buffer, nil when none
 # beside:      descriptor set bound with it, of a plan and of scratch or a bias
 # plan:        offset of that plan
@@ -575,16 +593,16 @@ fun hash_bytes(h: u64, data: *u8, len: usize) u64 {
     ret out;
 }
 
-# FNV-1a hash of the SPIR-V modules loaded for this device.
-#
-# the driver already looks a pipeline up by its shader, layout, and constants,
-# so an old entry is never wrong, only dead. this hash exists to drop stale
-# blobs on release so dead entries do not pile up in the file.
 fun sdpa_coop_fits(d: *Device, format: u32) u1 {
     val size: *C.Size = d.matrices.sizes[format];
     ret d.matrices.lanes == 32 && size != nil && size.high == 16 && size.deep == 16 && size.wide == 16;
 }
 
+# FNV-1a hash of the SPIR-V modules loaded for this device.
+#
+# the driver already looks a pipeline up by its shader, layout, and constants,
+# so an old entry is never wrong, only dead. this hash exists to drop stale
+# blobs on release so dead entries do not pile up in the file.
 fun shader_hash(d: *Device) u64 {
     if (d.has_shader_hash) { ret d.shader_hash; }
     var h: u64 = FNV_OFFSET;
@@ -600,8 +618,11 @@ fun shader_hash(d: *Device) u64 {
         }
         i = i + 1;
     }
-    if (sdpa_coop_fits(d, C.HALF))   { h = hash_bytes(h, ?SDPA_HALF_CODE[0], $length_of(SDPA_HALF_CODE)); }
-    if (sdpa_coop_fits(d, C.BFLOAT)) { h = hash_bytes(h, ?SDPA_BFLOAT_CODE[0], $length_of(SDPA_BFLOAT_CODE)); }
+    i = 0;
+    for (i < C.FORMATS) {
+        if (sdpa_coop_fits(d, i)) { h = hash_bytes(h, SDPA_COOP_CODES[i].code, SDPA_COOP_CODES[i].size); }
+        i = i + 1;
+    }
     d.shader_hash     = h;
     d.has_shader_hash = 1;
     ret h;
@@ -830,19 +851,15 @@ fun setup(d: *Device, cache_data: *u8, cache_bytes: usize) u1 {
         if (d.commands.vkCreateShaderModule(d.device, ?shader, nil, ?d.modules[i]) != vk.SUCCESS) { ret 0; }
         i = i + 1;
     }
-    if (sdpa_coop_fits(d, C.HALF)) {
-        val half_ptr: ptr                       = ?SDPA_HALF_CODE[0];
-        var half_s:   vk.ShaderModuleCreateInfo = vk.ShaderModuleCreateInfo{
-            sType: vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize: $length_of(SDPA_HALF_CODE), pCode: half_ptr
-        };
-        if (d.commands.vkCreateShaderModule(d.device, ?half_s, nil, ?d.sdpa_modules[C.HALF]) != vk.SUCCESS) { ret 0; }
-    }
-    if (sdpa_coop_fits(d, C.BFLOAT)) {
-        val bf_ptr: ptr                       = ?SDPA_BFLOAT_CODE[0];
-        var bf_s:   vk.ShaderModuleCreateInfo = vk.ShaderModuleCreateInfo{
-            sType: vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize: $length_of(SDPA_BFLOAT_CODE), pCode: bf_ptr
-        };
-        if (d.commands.vkCreateShaderModule(d.device, ?bf_s, nil, ?d.sdpa_modules[C.BFLOAT]) != vk.SUCCESS) { ret 0; }
+    i = 0;
+    for (i < C.FORMATS) {
+        if (sdpa_coop_fits(d, i)) {
+            var coop_s: vk.ShaderModuleCreateInfo = vk.ShaderModuleCreateInfo{
+                sType: vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize: SDPA_COOP_CODES[i].size, pCode: SDPA_COOP_CODES[i].code
+            };
+            if (d.commands.vkCreateShaderModule(d.device, ?coop_s, nil, ?d.sdpa_modules[i]) != vk.SUCCESS) { ret 0; }
+        }
+        i = i + 1;
     }
 
     i = 0;
@@ -1605,7 +1622,7 @@ fun begin(d: *Device) u1 {
     f.recording   = 1;
     f.sets        = 0;
     f.dispatches  = 0;
-    f.pipeline    = ADAM_PIPELINE + 1;
+    f.pipeline    = NO_PIPELINE;
     f.bound       = nil;
     f.beside      = nil;
     f.plan        = 0;
@@ -2029,8 +2046,7 @@ fun supports(context: ptr, q: *B.Query) u1 {
     if (sel q.bias.some && !(sel q.op.conv_output || sel q.op.conv_image)) { ret 0; }
     if (sel q.op.sdpa) {
         val d: *Device = context;
-        if (d == nil || d.adam_layout == nil) { ret 0; }
-        ret sdpa_dtype_ok(q.y) && sdpa_dtype_ok(q.a) && sdpa_dtype_ok(q.b) && sdpa_dtype_ok(q.more[0]);
+        ret d != nil && choose_sdpa(d, q) != SDPA_NONE;
     }
     if (sel q.op.adam) {
         val d: *Device = context;
@@ -3142,66 +3158,101 @@ fun dispatch_custom(d: *Device, custom: *B.Custom) u1 {
     val timed: u1 = profile_before(d, f, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
     d.commands.vkCmdDispatch(f.cmd, custom.grid[0], custom.grid[1], custom.grid[2]);
     profile_after(d, f, timed, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
-    f.pipeline   = ADAM_PIPELINE + 1;
+    f.pipeline   = NO_PIPELINE;
     f.bound      = nil;
     f.beside     = nil;
     f.dispatches = f.dispatches + slots;
     ret 1;
 }
 
-fun sdpa_no_alias(c: *B.Command) u1 {
-    val yb: *B.Buffer = c.y.buffer;
-    ret c.a.buffer != yb && c.b.buffer != yb && c.more[0].buffer != yb;
+fun sdpa_decode_fits(d: *Device, a: *B.Attention) u1 {
+    if (d.limits.maxComputeSharedMemorySize < SDPA_DECODE_SHARED)      { ret 0; }
+    if (d.limits.maxComputeWorkGroupInvocations < SDPA_DECODE_THREADS) { ret 0; }
+    if (d.limits.maxComputeWorkGroupSize[0] < SDPA_DECODE_THREADS)     { ret 0; }
+    var g_tile: usize = a.group;
+    if (g_tile > 4) { g_tile = 4; }
+    val q_groups: usize = (a.heads / a.group) * ceil(a.group, g_tile);
+    val br_total: usize = a.batch * a.rows;
+    ret q_groups <= d.limits.maxComputeWorkGroupCount[1]::usize &&
+        br_total <= d.limits.maxComputeWorkGroupCount[2]::usize;
 }
 
-fun choose_sdpa(d: *Device, c: *B.Command, s: *B.Sdpa) u32 {
-    if (c.dims[3] == 0 || s.depth == 0 || s.depth > 128 || c.dims[3] > 128) { ret SDPA_GENERAL; }
-    if (c.a.strides[3] != 1 || c.b.strides[3] != 1 || c.more[0].strides[3] != 1 || c.y.strides[3] != 1) {
-        ret SDPA_GENERAL;
-    }
-    if (!sdpa_no_alias(c)) { ret SDPA_GENERAL; }
-    if (c.dims[2] <= 4) {
-        if (s.depth <= 64 && c.dims[3] <= 64) { ret SDPA_DECODE_64; }
+fun sdpa_tile64_fits(d: *Device, a: *B.Attention) u1 {
+    if (d.limits.maxComputeSharedMemorySize < SDPA_TILE64_SHARED)      { ret 0; }
+    if (d.limits.maxComputeWorkGroupInvocations < SDPA_TILE64_THREADS) { ret 0; }
+    if (d.limits.maxComputeWorkGroupSize[0] < SDPA_TILE64_THREADS)     { ret 0; }
+    ret ceil(a.rows, 64) <= d.limits.maxComputeWorkGroupCount[0]::usize &&
+        a.heads <= d.limits.maxComputeWorkGroupCount[1]::usize &&
+        a.batch <= d.limits.maxComputeWorkGroupCount[2]::usize;
+}
+
+fun sdpa_coop_runs(d: *Device, format: u32, a: *B.Attention) u1 {
+    if (d.sdpa_modules[format] == nil)                                                 { ret 0; }
+    if (d.limits.maxComputeSharedMemorySize < SDPA_COOP_SHARED)                        { ret 0; }
+    if (d.limits.maxComputeWorkGroupInvocations < d.matrices.lanes * SDPA_COOP_GROUPS) { ret 0; }
+    if (d.limits.maxComputeWorkGroupSize[0] < d.matrices.lanes)                        { ret 0; }
+    if (d.limits.maxComputeWorkGroupSize[1] < SDPA_COOP_GROUPS)                        { ret 0; }
+    ret ceil(a.rows, 64) <= d.limits.maxComputeWorkGroupCount[0]::usize &&
+        a.heads <= d.limits.maxComputeWorkGroupCount[1]::usize &&
+        a.batch <= d.limits.maxComputeWorkGroupCount[2]::usize;
+}
+
+fun sdpa_fast_rows(a: *B.Attention) u1 {
+    ret a.rows >= SDPA_CHUNK_MIN_ROWS || (a.rows >= SDPA_FAST_MIN_ROWS && a.rows * 2 >= a.keys);
+}
+
+fun sdpa_mixed_rows(a: *B.Attention) u1 {
+    ret a.rows >= SDPA_MIXED_MIN_ROWS && a.rows * 2 >= a.keys;
+}
+
+fun sdpa_code(o: opt[B.DType]) u32 {
+    if (sel o.some) { ret storage(o.some); }
+    ret L.MIXED;
+}
+
+fun choose_sdpa(d: *Device, q: *B.Query) u32 {
+    if (d == nil || d.adam_layout == nil || sel q.bias.some)                                            { ret SDPA_NONE; }
+    if (!sdpa_dtype_ok(q.y) || !sdpa_dtype_ok(q.a) || !sdpa_dtype_ok(q.b) || !sdpa_dtype_ok(q.more[0])) { ret SDPA_NONE; }
+
+    val a: *B.Attention = ?q.sdpa;
+    if (!a.dense || !a.apart || a.batch == 0 || a.heads == 0 || a.group == 0) { ret SDPA_NONE; }
+    if (a.rows == 0 || a.keys == 0 || a.depth == 0 || a.width == 0)           { ret SDPA_NONE; }
+
+    if (a.rows <= SDPA_DECODE_MAX_ROWS && a.group >= 2 && a.depth <= 128 && a.width <= 128 && sdpa_decode_fits(d, a)) {
+        if (a.depth <= 64 && a.width <= 64) { ret SDPA_DECODE_64; }
         ret SDPA_DECODE_128;
     }
-    val small_d:  u1  = s.depth <= 64 && c.dims[3] <= 64;
-    val shared:   u32 = d.limits.maxComputeSharedMemorySize;
-    val all_half: u1  = sel c.a.buffer.dtype.half && sel c.b.buffer.dtype.half &&
-        sel c.more[0].buffer.dtype.half && sel c.y.buffer.dtype.half;
-    if (all_half && d.sdpa_modules[C.HALF] != nil && shared >= SDPA_COOP_SHARED) {
-        if (small_d) { ret SDPA_COOP_HALF_64; }
-        ret SDPA_COOP_HALF_128;
+
+    if (a.depth > 64 || a.width > 64) { ret SDPA_NONE; }
+
+    val yc:       u32 = sdpa_code(q.y);
+    val all_same: u1  = yc == sdpa_code(q.a) && yc == sdpa_code(q.b) && yc == sdpa_code(q.more[0]);
+    if (all_same && yc == L.HALF && sdpa_coop_runs(d, C.HALF, a)) {
+        if (sdpa_fast_rows(a)) { ret SDPA_COOP_HALF_64; }
+        ret SDPA_NONE;
     }
-    val all_bf: u1 = sel c.a.buffer.dtype.bfloat && sel c.b.buffer.dtype.bfloat &&
-        sel c.more[0].buffer.dtype.bfloat && sel c.y.buffer.dtype.bfloat;
-    if (all_bf && d.sdpa_modules[C.BFLOAT] != nil && shared >= SDPA_COOP_SHARED) {
-        if (small_d) { ret SDPA_COOP_BFLOAT_64; }
-        ret SDPA_COOP_BFLOAT_128;
+
+    if (all_same && yc == L.BFLOAT && sdpa_coop_runs(d, C.BFLOAT, a)) {
+        if (sdpa_fast_rows(a)) { ret SDPA_COOP_BFLOAT_64; }
+        ret SDPA_NONE;
     }
-    val all_f32: u1 = sel c.a.buffer.dtype.single && sel c.b.buffer.dtype.single &&
-        sel c.more[0].buffer.dtype.single && sel c.y.buffer.dtype.single;
-    if (small_d && shared >= SDPA_TILE64_SHARED) {
-        if (all_f32) { ret SDPA_TILE64_SINGLE; }
-        ret SDPA_TILE64_MIXED;
+
+    if (!sdpa_tile64_fits(d, a)) { ret SDPA_NONE; }
+    if (all_same && yc == L.SINGLE) {
+        if (sdpa_fast_rows(a)) { ret SDPA_TILE64_SINGLE; }
+        ret SDPA_NONE;
     }
-    if (shared >= SDPA_TILE128_SHARED) {
-        if (all_f32) { ret SDPA_TILE128_SINGLE; }
-        ret SDPA_TILE128_MIXED;
-    }
-    ret SDPA_GENERAL;
+    if (sdpa_mixed_rows(a)) { ret SDPA_TILE64_MIXED; }
+    ret SDPA_NONE;
 }
 
 fun encode_sdpa(c: *B.Command, s: *B.Sdpa) L.Sdpa {
-    var types: u32 = (input(?c.a, ?c.y) << (L.SDPA_Q * L.TYPE_WIDTH)) |
+    val types: u32 = (input(?c.a, ?c.y) << (L.SDPA_Q * L.TYPE_WIDTH)) |
         (input(?c.b, ?c.y) << (L.SDPA_K * L.TYPE_WIDTH)) |
         (input(?c.more[0], ?c.y) << (L.SDPA_V * L.TYPE_WIDTH)) |
         (storage(c.y.buffer.dtype) << (L.SDPA_Y * L.TYPE_WIDTH));
-    if (c.bias.buffer != nil) {
-        types = types | (input(?c.bias, ?c.y) << (L.SDPA_B * L.TYPE_WIDTH));
-    }
     var flags: u32 = 0;
-    if (c.bias.buffer != nil) { flags = flags | L.SDPA_HAS_BIAS; }
-    if (s.visible < c.inner)  { flags = flags | L.SDPA_CAUSAL; }
+    if (s.visible < c.inner) { flags = flags | L.SDPA_CAUSAL; }
     ret L.Sdpa{
         d0:         c.dims[0]::u32,
         d1:         c.dims[1]::u32,
@@ -3237,66 +3288,24 @@ fun encode_sdpa(c: *B.Command, s: *B.Sdpa) L.Sdpa {
         y1:         c.y.strides[1]::u32,
         y2:         c.y.strides[2]::u32,
         y3:         c.y.strides[3]::u32,
-        b:          c.bias.offset::u32,
-        b0:         c.bias.strides[0]::u32,
-        b1:         c.bias.strides[1]::u32,
-        b2:         c.bias.strides[2]::u32,
-        b3:         c.bias.strides[3]::u32,
         splits:     1,
         g_tile:     1
     };
 }
 
-fun sdpa_is_coop(id: u32) u1 {
-    ret id >= SDPA_COOP_HALF_64 && id <= SDPA_COOP_BFLOAT_128;
-}
-
 fun sdpa_pipeline(d: *Device, id: u32) vk.Pipeline {
+    if (id >= SDPA_PIPELINES)        { ret nil; }
     if (d.sdpa_pipelines[id] != nil) { ret d.sdpa_pipelines[id]; }
 
-    var mod:  vk.ShaderModule = d.modules[SDPA_MODULE];
-    var name: *u8             = "general";
-    if (id == SDPA_DECODE_64)      { name = "decode_64"; }
-    or (id == SDPA_DECODE_128)     { name = "decode_128"; }
-    or (id == SDPA_DECODE_COMBINE) { name = "decode_combine"; }
-    or (id == SDPA_TILE64_SINGLE) {
-        mod  = d.modules[SDPA_TILE64_MODULE];
-        name = "single";
-    }
-    or (id == SDPA_TILE64_MIXED) {
-        mod  = d.modules[SDPA_TILE64_MODULE];
-        name = "mixed";
-    }
-    or (id == SDPA_TILE128_SINGLE) {
-        mod  = d.modules[SDPA_TILE128_MODULE];
-        name = "single";
-    }
-    or (id == SDPA_TILE128_MIXED) {
-        mod  = d.modules[SDPA_TILE128_MODULE];
-        name = "mixed";
-    }
-    or (id == SDPA_COOP_HALF_64) {
-        mod  = d.sdpa_modules[C.HALF];
-        name = "coop_64_entry";
-    }
-    or (id == SDPA_COOP_HALF_128) {
-        mod  = d.sdpa_modules[C.HALF];
-        name = "coop_128_entry";
-    }
-    or (id == SDPA_COOP_BFLOAT_64) {
-        mod  = d.sdpa_modules[C.BFLOAT];
-        name = "coop_64_entry";
-    }
-    or (id == SDPA_COOP_BFLOAT_128) {
-        mod  = d.sdpa_modules[C.BFLOAT];
-        name = "coop_128_entry";
-    }
+    val entry: SdpaEntry       = SDPA_ENTRIES[id];
+    var mod:   vk.ShaderModule = d.modules[entry.module];
+    if (entry.coop) { mod = d.sdpa_modules[entry.module]; }
     if (mod == nil) { ret nil; }
 
     var info: vk.ComputePipelineCreateInfo = vk.ComputePipelineCreateInfo{
         sType: vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, layout: d.adam_layout,
         stage: vk.PipelineShaderStageCreateInfo{sType: vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            stage: vk.SHADER_STAGE_COMPUTE_BIT::i32, module: mod, pName: name}
+            stage: vk.SHADER_STAGE_COMPUTE_BIT::i32, module: mod, pName: entry.name}
     };
     var spec_entry: vk.SpecializationMapEntry = vk.SpecializationMapEntry{constantID: 0, offset: 0, size: $size_of(u32)};
     var lanes_val:  u32                       = d.matrices.lanes;
@@ -3306,7 +3315,7 @@ fun sdpa_pipeline(d: *Device, id: u32) vk.Pipeline {
     var subgroup: vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo = vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo{
         sType: vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, requiredSubgroupSize: d.matrices.lanes
     };
-    if (sdpa_is_coop(id)) {
+    if (entry.coop) {
         info.stage.pSpecializationInfo = ?special;
         info.stage.pNext               = ?subgroup;
         info.stage.flags               = vk.PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
@@ -3379,11 +3388,12 @@ fun sdpa_record(
 }
 
 fun dispatch_sdpa(d: *Device, c: *B.Command, s: *B.Sdpa) u1 {
-    if (d.adam_layout == nil || c.bias.buffer != nil)                                           { ret 0; }
     if (c.a.buffer == nil || c.b.buffer == nil || c.more[0].buffer == nil || c.y.buffer == nil) { ret 0; }
     if (c.dims[0] == 0 || c.dims[1] == 0 || c.dims[2] == 0 || c.dims[3] == 0)                   { ret 1; }
 
-    val id:   u32         = choose_sdpa(d, c, s);
+    val cmd_q: B.Query = B.query(c);
+    val id:    u32     = choose_sdpa(d, ?cmd_q);
+    if (id == SDPA_NONE) { ret 0; }
     val code: vk.Pipeline = sdpa_pipeline(d, id);
     if (code == nil) { ret 0; }
 
@@ -3451,14 +3461,9 @@ fun dispatch_sdpa(d: *Device, c: *B.Command, s: *B.Sdpa) u1 {
             c.dims[2], c.dims[1], c.dims[0]);
     }
 
-    var gx: usize = c.dims[2];
-    if (id == SDPA_TILE64_SINGLE || id == SDPA_TILE64_MIXED || sdpa_is_coop(id)) { gx = ceil(c.dims[2], 64); }
-    or (id == SDPA_TILE128_SINGLE || id == SDPA_TILE128_MIXED)                   { gx = ceil(c.dims[2], 32); }
+    val gx: usize = ceil(c.dims[2], 64);
     val gy: usize = c.dims[1];
     val gz: usize = c.dims[0];
-    if (gx > d.limits.maxComputeWorkGroupCount[0]::usize ||
-        gy > d.limits.maxComputeWorkGroupCount[1]::usize ||
-        gz > d.limits.maxComputeWorkGroupCount[2]::usize) { ret 0; }
 
     var reads:      [4]vk.Buffer = [4]vk.Buffer{q.buffer, k.buffer, v.buffer, y.buffer};
     var writes_buf: [1]vk.Buffer = [1]vk.Buffer{y.buffer};
@@ -4043,8 +4048,11 @@ fun ref_shader_hash(d: *Device) u64 {
         }
         i = i + 1;
     }
-    if (sdpa_coop_fits(d, C.HALF))   { h = ref_fnv1a(h, ?SDPA_HALF_CODE[0], $length_of(SDPA_HALF_CODE)); }
-    if (sdpa_coop_fits(d, C.BFLOAT)) { h = ref_fnv1a(h, ?SDPA_BFLOAT_CODE[0], $length_of(SDPA_BFLOAT_CODE)); }
+    i = 0;
+    for (i < C.FORMATS) {
+        if (sdpa_coop_fits(d, i)) { h = ref_fnv1a(h, SDPA_COOP_CODES[i].code, SDPA_COOP_CODES[i].size); }
+        i = i + 1;
+    }
     ret h;
 }
 
@@ -4841,7 +4849,7 @@ fun reset_custom_frames(d: *Device, recording: u1) {
             cmd:         (0x210 + i::usize):~ptr,
             descriptors: (0x220 + i::usize):~ptr,
             fence:       (0x230 + i::usize):~ptr,
-            pipeline:    ADAM_PIPELINE + 1
+            pipeline:    NO_PIPELINE
         };
         i = i + 1;
     }
@@ -5156,8 +5164,8 @@ test custom_dispatch_records_and_orders_hazards {
     }
     if (cm.push_calls != 1 || cm.last_push_layout != k3_pipe_layout ||
         cm.last_push_size != 16) { ret 37; }
-    if (cm.dispatch_calls != 1 || cm.last_gx != 5 || cm.last_gy != 3 || cm.last_gz != 2)               { ret 38; }
-    if (f0.pipeline != ADAM_PIPELINE + 1 || f0.bound != nil || f0.beside != nil || f0.dispatches != 1) { ret 39; }
+    if (cm.dispatch_calls != 1 || cm.last_gx != 5 || cm.last_gy != 3 || cm.last_gz != 2)         { ret 38; }
+    if (f0.pipeline != NO_PIPELINE || f0.bound != nil || f0.beside != nil || f0.dispatches != 1) { ret 39; }
 
     # Recording: 0-binding, 0-param kernel skips descriptor ops and push constants
     f0.recording = 1;
@@ -5168,10 +5176,10 @@ test custom_dispatch_records_and_orders_hazards {
     var cmd0: B.Command = B.Command{
         kind: B.Kind.custom{B.Custom{kernel: ?k0, grid: [3]u32{2, 1, 1}}}
     };
-    if (!dispatch(?d, ?cmd0))                                                                          { ret 50; }
-    if (cm.alloc_calls != 0 || cm.update_calls != 0 || cm.push_calls != 0)                             { ret 51; }
-    if (cm.dispatch_calls != 1 || cm.last_gx != 2 || cm.last_gy != 1 || cm.last_gz != 1)               { ret 52; }
-    if (f0.pipeline != ADAM_PIPELINE + 1 || f0.bound != nil || f0.beside != nil || f0.dispatches != 2) { ret 53; }
+    if (!dispatch(?d, ?cmd0))                                                                    { ret 50; }
+    if (cm.alloc_calls != 0 || cm.update_calls != 0 || cm.push_calls != 0)                       { ret 51; }
+    if (cm.dispatch_calls != 1 || cm.last_gx != 2 || cm.last_gy != 1 || cm.last_gz != 1)         { ret 52; }
+    if (f0.pipeline != NO_PIPELINE || f0.bound != nil || f0.beside != nil || f0.dispatches != 2) { ret 53; }
 
     # Hazards interleaved with built-in order()
     val bA: vk.Buffer = allocs[0].buffer;
@@ -5928,12 +5936,11 @@ test paired_dispatch__checks_eligibility {
 }
 
 test sdpa_spirv_modules_valid {
-    var mods: [5]Shader = [5]Shader{
-        Shader{code: ?SDPA_CODE[0], size: $length_of(SDPA_CODE)},
-        Shader{code: ?SDPA_TILE64_CODE[0], size: $length_of(SDPA_TILE64_CODE)},
-        Shader{code: ?SDPA_TILE128_CODE[0], size: $length_of(SDPA_TILE128_CODE)},
-        Shader{code: ?SDPA_HALF_CODE[0], size: $length_of(SDPA_HALF_CODE)},
-        Shader{code: ?SDPA_BFLOAT_CODE[0], size: $length_of(SDPA_BFLOAT_CODE)}
+    var mods: [4]Shader = [4]Shader{
+        Shader{code: ?SDPA_CODE, size: $length_of(SDPA_CODE)},
+        Shader{code: ?SDPA_TILE64_CODE, size: $length_of(SDPA_TILE64_CODE)},
+        Shader{code: ?SDPA_HALF_CODE, size: $length_of(SDPA_HALF_CODE)},
+        Shader{code: ?SDPA_BFLOAT_CODE, size: $length_of(SDPA_BFLOAT_CODE)}
     };
     var i: usize = 0;
     for (i < $length_of(mods)) {
@@ -5951,6 +5958,9 @@ test sdpa_supports_and_routing {
     d.adam_layout                                = 0x100::usize:~ptr;
     d.limits.maxPerStageDescriptorStorageBuffers = ADAM_BINDINGS;
     d.limits.maxComputeSharedMemorySize          = SDPA_TILE64_SHARED;
+    d.limits.maxComputeWorkGroupInvocations      = 256;
+    d.limits.maxComputeWorkGroupSize             = [3]u32{256, 256, 64};
+    d.limits.maxComputeWorkGroupCount            = [3]u32{65535, 65535, 65535};
     d.matrices.lanes                             = 32;
     d.sdpa_modules[C.HALF]                       = 0x200::usize:~ptr;
     d.sdpa_modules[C.BFLOAT]                     = 0x300::usize:~ptr;
@@ -5962,9 +5972,10 @@ test sdpa_supports_and_routing {
 
     var q: B.Query = B.Query{
         op:   B.Operation.sdpa{}, y: fs, a: fs, b: fs,
-        more: [B.MORE]opt[B.DType]{fs, opt[B.DType].none{}, opt[B.DType].none{}}
+        more: [B.MORE]opt[B.DType]{fs, opt[B.DType].none{}, opt[B.DType].none{}},
+        sdpa: B.Attention{batch: 2, heads: 8, group: 2, rows: 64, keys: 128, depth: 64, width: 64, dense: 1, apart: 1}
     };
-    if (!supports(?d, ?q)) { ret 1; }
+    if (!supports(?d, ?q) || choose_sdpa(?d, ?q) != SDPA_TILE64_SINGLE) { ret 1; }
     q.bias = fs;
     if (supports(?d, ?q)) { ret 2; }
     q.bias    = opt[B.DType].none{};
@@ -5972,12 +5983,111 @@ test sdpa_supports_and_routing {
     if (supports(?d, ?q)) { ret 3; }
     q.more[0] = fi;
     if (supports(?d, ?q)) { ret 4; }
-    q.more[0] = fh;
-    q.b       = fb;
-    if (!supports(?d, ?q)) { ret 5; }
-    d.adam_layout = nil;
+    q.more[0] = fs;
+
+    # layout and alias gates
+    q.sdpa.dense = 0;
+    if (supports(?d, ?q)) { ret 5; }
+    q.sdpa.dense = 1;
+    q.sdpa.apart = 0;
     if (supports(?d, ?q)) { ret 6; }
+    q.sdpa.apart  = 1;
+    d.adam_layout = nil;
+    if (supports(?d, ?q)) { ret 7; }
     d.adam_layout = 0x100::usize:~ptr;
+
+    # block row gates for prompts and chunked prefill
+    q.sdpa.rows = 16;
+    q.sdpa.keys = 512;
+    if (supports(?d, ?q)) { ret 8; }
+    q.sdpa.rows = 32;
+    q.sdpa.keys = 32;
+    if (choose_sdpa(?d, ?q) != SDPA_TILE64_SINGLE) { ret 9; }
+    q.y       = fh;
+    q.a       = fh;
+    q.b       = fh;
+    q.more[0] = fh;
+    if (choose_sdpa(?d, ?q) != SDPA_COOP_HALF_64) { ret 10; }
+    q.y       = fb;
+    q.a       = fb;
+    q.b       = fb;
+    q.more[0] = fb;
+    if (choose_sdpa(?d, ?q) != SDPA_COOP_BFLOAT_64) { ret 11; }
+    q.b = fh;
+    if (supports(?d, ?q)) { ret 12; }
+
+    q.sdpa.rows = 64;
+    q.sdpa.keys = 64;
+    if (choose_sdpa(?d, ?q) != SDPA_TILE64_MIXED) { ret 13; }
+    q.y                    = fh;
+    q.a                    = fh;
+    q.b                    = fh;
+    q.more[0]              = fh;
+    d.sdpa_modules[C.HALF] = nil;
+    if (choose_sdpa(?d, ?q) != SDPA_TILE64_MIXED) { ret 14; }
+    d.sdpa_modules[C.HALF] = 0x200::usize:~ptr;
+
+    q.sdpa.rows = 70;
+    q.sdpa.keys = 130;
+    if (choose_sdpa(?d, ?q) != SDPA_COOP_HALF_64) { ret 15; }
+    q.sdpa.rows = 64;
+    q.sdpa.keys = 512;
+    if (supports(?d, ?q)) { ret 16; }
+    q.sdpa.rows = 128;
+    if (choose_sdpa(?d, ?q) != SDPA_COOP_HALF_64) { ret 17; }
+    q.b = fb;
+    if (supports(?d, ?q)) { ret 18; }
+    q.y       = fs;
+    q.a       = fs;
+    q.b       = fs;
+    q.more[0] = fs;
+    if (choose_sdpa(?d, ?q) != SDPA_TILE64_SINGLE) { ret 19; }
+
+    # depth and width > 64 declined for multi-row prompts
+    q.sdpa.keys  = 128;
+    q.sdpa.depth = 65;
+    if (supports(?d, ?q)) { ret 20; }
+    q.sdpa.depth = 64;
+    q.sdpa.width = 65;
+    if (supports(?d, ?q)) { ret 21; }
+
+    # decode claims only rows <= 2 and group >= 2
+    q.sdpa.rows  = 1;
+    q.sdpa.depth = 64;
+    q.sdpa.width = 64;
+    if (choose_sdpa(?d, ?q) != SDPA_DECODE_64) { ret 22; }
+    q.sdpa.rows  = 2;
+    q.sdpa.depth = 100;
+    q.sdpa.width = 99;
+    if (choose_sdpa(?d, ?q) != SDPA_DECODE_128) { ret 23; }
+    q.sdpa.rows = 4;
+    if (supports(?d, ?q)) { ret 24; }
+    q.sdpa.rows  = 1;
+    q.sdpa.group = 1;
+    q.sdpa.depth = 64;
+    q.sdpa.width = 64;
+    if (supports(?d, ?q)) { ret 25; }
+
+    # device limit gates reject prompts when workgroup invocations, size, or shared memory fall short
+    q.sdpa.rows                             = 64;
+    q.sdpa.keys                             = 64;
+    q.sdpa.group                            = 2;
+    d.limits.maxComputeWorkGroupInvocations = 128;
+    if (supports(?d, ?q)) { ret 26; }
+    d.limits.maxComputeWorkGroupInvocations = 256;
+    d.limits.maxComputeWorkGroupSize[0]     = 128;
+    if (supports(?d, ?q)) { ret 27; }
+    d.limits.maxComputeWorkGroupSize[0] = 256;
+    d.limits.maxComputeSharedMemorySize = 32768;
+    if (supports(?d, ?q)) { ret 28; }
+    q.y                    = fh;
+    q.a                    = fh;
+    q.b                    = fh;
+    q.more[0]              = fh;
+    d.sdpa_modules[C.HALF] = nil;
+    if (supports(?d, ?q)) { ret 29; }
+    d.limits.maxComputeSharedMemorySize = SDPA_TILE64_SHARED;
+    d.sdpa_modules[C.HALF]              = 0x200::usize:~ptr;
 
     var buf_q: B.Buffer  = B.Buffer{dtype: B.DType.single{}};
     var buf_k: B.Buffer  = B.Buffer{dtype: B.DType.single{}};
@@ -5992,64 +6102,11 @@ test sdpa_supports_and_routing {
         y:    B.View{buffer: ?buf_y, strides: [B.RANK]usize{8192, 4096, 64, 1}}
     };
 
-    if (choose_sdpa(?d, ?cmd, ?sp) != SDPA_TILE64_SINGLE) { ret 10; }
-    d.limits.maxComputeSharedMemorySize = SDPA_TILE128_SHARED;
-    if (choose_sdpa(?d, ?cmd, ?sp) != SDPA_TILE128_SINGLE) { ret 9; }
-    d.limits.maxComputeSharedMemorySize = SDPA_TILE64_SHARED;
-    buf_k.dtype                         = B.DType.half{};
-    if (choose_sdpa(?d, ?cmd, ?sp) != SDPA_TILE64_MIXED) { ret 11; }
-
-    buf_q.dtype = B.DType.half{};
-    buf_v.dtype = B.DType.half{};
-    buf_y.dtype = B.DType.half{};
-    if (choose_sdpa(?d, ?cmd, ?sp) != SDPA_COOP_HALF_64) { ret 12; }
-
-    buf_q.dtype = B.DType.bfloat{};
-    buf_k.dtype = B.DType.bfloat{};
-    buf_v.dtype = B.DType.bfloat{};
-    buf_y.dtype = B.DType.bfloat{};
-    if (choose_sdpa(?d, ?cmd, ?sp) != SDPA_COOP_BFLOAT_64) { ret 13; }
-
-    sp.depth    = 128;
-    cmd.dims[3] = 128;
-    if (choose_sdpa(?d, ?cmd, ?sp) != SDPA_COOP_BFLOAT_128) { ret 14; }
-    buf_q.dtype = B.DType.half{};
-    buf_k.dtype = B.DType.half{};
-    buf_v.dtype = B.DType.half{};
-    buf_y.dtype = B.DType.half{};
-    if (choose_sdpa(?d, ?cmd, ?sp) != SDPA_COOP_HALF_128) { ret 15; }
-
-    buf_q.dtype = B.DType.single{};
-    buf_k.dtype = B.DType.single{};
-    buf_v.dtype = B.DType.single{};
-    buf_y.dtype = B.DType.single{};
-    if (choose_sdpa(?d, ?cmd, ?sp) != SDPA_TILE128_SINGLE) { ret 16; }
-    buf_k.dtype = B.DType.bfloat{};
-    if (choose_sdpa(?d, ?cmd, ?sp) != SDPA_TILE128_MIXED) { ret 17; }
-
-    cmd.dims[2] = 1;
-    if (choose_sdpa(?d, ?cmd, ?sp) != SDPA_DECODE_128) { ret 18; }
-    sp.depth    = 64;
-    cmd.dims[3] = 64;
-    if (choose_sdpa(?d, ?cmd, ?sp) != SDPA_DECODE_64) { ret 19; }
-
-    cmd.dims[2]      = 32;
-    cmd.b.strides[3] = 2;
-    if (choose_sdpa(?d, ?cmd, ?sp) != SDPA_GENERAL) { ret 20; }
-    cmd.b.strides[3] = 1;
-    cmd.a.buffer     = ?buf_y;
-    if (choose_sdpa(?d, ?cmd, ?sp) != SDPA_GENERAL) { ret 21; }
-    cmd.a.buffer = ?buf_q;
-    sp.depth     = 130;
-    if (choose_sdpa(?d, ?cmd, ?sp) != SDPA_GENERAL) { ret 22; }
-
-    sp.depth    = 64;
-    cmd.dims[3] = 64;
     val enc: L.Sdpa = encode_sdpa(?cmd, ?sp);
-    if (enc.d0 != 2 || enc.d1 != 8 || enc.d2 != 32 || enc.d3 != 64 || enc.inner != 128) { ret 30; }
-    if (enc.depth != 64 || enc.visible != 16 || enc.group != 2)                         { ret 31; }
-    if ((enc.flags & L.SDPA_CAUSAL) == 0 || (enc.flags & L.SDPA_HAS_BIAS) != 0)         { ret 32; }
-    if (enc.scale != 0.125f32)                                                          { ret 33; }
-    if (sdpa_is_coop(SDPA_DECODE_COMBINE) || sdpa_is_coop(SDPA_GENERAL))                { ret 34; }
-    if (!sdpa_is_coop(SDPA_COOP_HALF_64) || !sdpa_is_coop(SDPA_COOP_BFLOAT_128))        { ret 35; }
+    if (enc.d0 != 2 || enc.d1 != 8 || enc.d2 != 64 || enc.d3 != 64 || enc.inner != 128)   { ret 30; }
+    if (enc.depth != 64 || enc.visible != 16 || enc.group != 2)                           { ret 31; }
+    if ((enc.flags & L.SDPA_CAUSAL) == 0)                                                 { ret 32; }
+    if (enc.scale != 0.125f32)                                                            { ret 33; }
+    if (SDPA_ENTRIES[SDPA_DECODE_COMBINE].coop || SDPA_ENTRIES[SDPA_TILE64_SINGLE].coop)  { ret 34; }
+    if (!SDPA_ENTRIES[SDPA_COOP_HALF_64].coop || !SDPA_ENTRIES[SDPA_COOP_BFLOAT_64].coop) { ret 35; }
 }

@@ -1,6 +1,5 @@
-# cooperative-matrix 16x16x16 FlashAttention-2 shaders in binary16
+# cooperative-matrix 16x16x16 FlashAttention-2 shader in binary16
 
-use smll_be_vk.matrix.sdpa_block.coop_128;
 use smll_be_vk.matrix.sdpa_block.coop_64;
 use smll_be_vk.matrix.sdpa_block.lanes;
 
@@ -22,11 +21,4 @@ def Sum;
 #[gpu.workgroup(lanes, GROUPS, 1)]
 pub fun coop_64_entry() {
     coop_64[Left, Right, Sum, f16]();
-}
-
-#[relax("float-contract")]
-#[gpu.stage("compute")]
-#[gpu.workgroup(lanes, GROUPS, 1)]
-pub fun coop_128_entry() {
-    coop_128[Left, Right, Sum, f16]();
 }

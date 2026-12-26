@@ -197,10 +197,8 @@ pub val SDPA_Q: u32 = 0;  # query binding in Sdpa.types
 pub val SDPA_K: u32 = 1;  # key binding in Sdpa.types
 pub val SDPA_V: u32 = 2;  # value binding in Sdpa.types
 pub val SDPA_Y: u32 = 3;  # output binding in Sdpa.types
-pub val SDPA_B: u32 = 4;  # bias binding in Sdpa.types
 
-pub val SDPA_HAS_BIAS: u32 = 1;  # additive score bias present
-pub val SDPA_CAUSAL:   u32 = 2;  # rows grow monotonically visible within keys
+pub val SDPA_CAUSAL: u32 = 2;  # rows grow monotonically visible within keys
 
 pub val ELEMENT: u32 = 0;  # one invocation per output element
 pub val GROUPED: u32 = 1;  # one workgroup per output and inner chunk
@@ -546,7 +544,7 @@ pub rec Combine {
 # visible:    visible keys for query row zero
 # group:      query heads per key/value head
 # types:      storage code (plus ALIASED bit) of each operand at its slot shift
-# flags:      option bitmask (SDPA_HAS_BIAS, SDPA_CAUSAL)
+# flags:      option bitmask (SDPA_CAUSAL)
 # scale:      softmax score scale factor
 # scale_log2: scale divided by ln(2) for exp2 evaluation
 # alpha:      output multiplier
@@ -571,11 +569,6 @@ pub rec Combine {
 # y1:         output head stride
 # y2:         output row stride
 # y3:         output depth stride
-# b:          bias offset
-# b0:         bias batch stride
-# b1:         bias head stride
-# b2:         bias row stride
-# b3:         bias key stride
 # splits:     split-K partitions for short-query decode (1 when direct)
 # g_tile:     query heads grouped per decode workgroup
 pub rec Sdpa {
@@ -613,11 +606,6 @@ pub rec Sdpa {
     y1:         u32;
     y2:         u32;
     y3:         u32;
-    b:          u32;
-    b0:         u32;
-    b1:         u32;
-    b2:         u32;
-    b3:         u32;
     splits:     u32;
     g_tile:     u32;
 }

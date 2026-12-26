@@ -1,4 +1,4 @@
-# Vulkan 1.1 SDPA kernels: general strided fallback and split-K GQA-4 warp-per-key FlashDecoding
+# Vulkan 1.1 split-K GQA-4 warp-per-key FlashDecoding SDPA kernels
 
 use shader.math;
 use L: smll_be_vk.layout;
@@ -7,7 +7,6 @@ use smll_be_vk.sdpa_common.group;
 use smll_be_vk.sdpa_common.lane;
 use smll_be_vk.sdpa_common.p;
 
-val WG:                     u32 = 128;
 val WARP:                   u32 = 32;
 val WORKGROUP:              u32 = 2;
 val SHARED_ACQUIRE_RELEASE: u32 = 0x108;
@@ -15,8 +14,6 @@ val SHARED_ACQUIRE_RELEASE: u32 = 0x108;
 #[intrinsic("spirv", "core", "OpControlBarrier")]
 fun control_barrier(execution: u32, memory: u32, semantics: u32);
 
-#[gpu.shared]
-var sh_gen: [128]f32;
 #[gpu.shared]
 var sh_red: [256]f32x4;
 #[gpu.shared]
@@ -33,82 +30,6 @@ fun read_scalar(slot: u32, f32_ok: u1, off: u32, cond: u1) f32 {
         ret C.v_buf.values[off]:~f32;
     }
     ret C.sdpa_read(slot, off);
-}
-
-# general fallback handling arbitrary strides, arbitrary depths, aliasing, and mixed precisions
-#[relax("float-contract")]
-#[gpu.stage("compute")]
-#[gpu.workgroup(128, 1, 1)]
-pub fun general() {
-    val r: u32 = group[0];
-    val h: u32 = group[1];
-    val b: u32 = group[2];
-    if (r >= p.d2 || h >= p.d1 || b >= p.d0) { ret; }
-
-    val kh:     u32 = h / p.group;
-    val q_row:  u32 = p.q + b * p.q0 + h * p.q1 + r * p.q2;
-    val k_base: u32 = p.k + b * p.k0 + kh * p.k1;
-    val v_base: u32 = p.v + b * p.v0 + kh * p.v1;
-    val y_row:  u32 = p.y + b * p.y0 + h * p.y1 + r * p.y2;
-    val vis:    u32 = C.row_visible(r);
-
-    var col_base: u32 = 0;
-    for (col_base < p.d3) {
-        val col:   u32 = col_base + lane;
-        val has_v: u1  = col < p.d3;
-        var m:     f32 = C.NEG_INF:~f32;
-        var l:     f32 = 0.0;
-        var acc:   f32 = 0.0;
-        var has:   u1  = 0;
-
-        var k: u32 = 0;
-        for (k < vis) {
-            var partial: f32 = 0.0;
-            val k_row:   u32 = k_base + k * p.k2;
-            var d:       u32 = lane;
-            for (d < p.depth) {
-                partial = partial + C.sdpa_read(L.SDPA_Q, q_row + d * p.q3) * C.sdpa_read(L.SDPA_K, k_row + d * p.k3);
-                d       = d + WG;
-            }
-            sh_gen[lane] = partial;
-            control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
-            if (lane < 64) { sh_gen[lane] = sh_gen[lane] + sh_gen[lane + 64]; }
-            control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
-            if (lane < 32) { sh_gen[lane] = sh_gen[lane] + sh_gen[lane + 32]; }
-            control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
-            if (lane < 16) { sh_gen[lane] = sh_gen[lane] + sh_gen[lane + 16]; }
-            control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
-            if (lane < 8) { sh_gen[lane] = sh_gen[lane] + sh_gen[lane + 8]; }
-            control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
-            if (lane < 4) { sh_gen[lane] = sh_gen[lane] + sh_gen[lane + 4]; }
-            control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
-            if (lane < 2) { sh_gen[lane] = sh_gen[lane] + sh_gen[lane + 2]; }
-            control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
-            val score: f32 = (sh_gen[0] + sh_gen[1]) * p.scale;
-            control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
-
-            if (score:~u32 != C.NEG_INF) {
-                var vv: f32 = 0.0;
-                if (has_v) { vv = C.sdpa_read(L.SDPA_V, v_base + k * p.v2 + col * p.v3); }
-                val m_new:   f32 = math.max(m, score);
-                var rescale: f32 = 0.0;
-                if (has) { rescale = math.exp(m - m_new); }
-                val w: f32 = math.exp(score - m_new);
-                l   = l * rescale + w;
-                acc = acc * rescale + w * vv;
-                m   = m_new;
-                has = 1;
-            }
-            k = k + 1;
-        }
-
-        if (has_v) {
-            var res: f32 = acc / l;
-            if (!has) { res = 0.0 / 0.0; }
-            C.sdpa_store(y_row + col * p.y3, res);
-        }
-        col_base = col_base + WG;
-    }
 }
 
 # split-K warp-per-key FlashDecoding sharing KV loads across up to 4 GQA query heads per workgroup
@@ -577,14 +498,14 @@ fun decode_run($chunks: u32) {
                 if (t == 0) {
                     var kept_l: f32 = 0.0;
                     if (any_g) { kept_l = l_tot; }
-                    C.b_buf.values[slot]     = m_max:~u32;
-                    C.b_buf.values[slot + 1] = kept_l:~u32;
+                    C.scratch_buf.values[slot]     = m_max:~u32;
+                    C.scratch_buf.values[slot + 1] = kept_l:~u32;
                 }
-                if (d0 < p.d3) { C.b_buf.values[slot + 2 + d0] = acc[0]:~u32; }
-                if (d1 < p.d3) { C.b_buf.values[slot + 2 + d1] = acc[1]:~u32; }
+                if (d0 < p.d3) { C.scratch_buf.values[slot + 2 + d0] = acc[0]:~u32; }
+                if (d1 < p.d3) { C.scratch_buf.values[slot + 2 + d1] = acc[1]:~u32; }
                 $if (chunks > 1) {
-                    if (d2 < p.d3) { C.b_buf.values[slot + 2 + d2] = acc[2]:~u32; }
-                    if (d3 < p.d3) { C.b_buf.values[slot + 2 + d3] = acc[3]:~u32; }
+                    if (d2 < p.d3) { C.scratch_buf.values[slot + 2 + d2] = acc[2]:~u32; }
+                    if (d3 < p.d3) { C.scratch_buf.values[slot + 2 + d3] = acc[3]:~u32; }
                 }
             }
         }
@@ -612,9 +533,9 @@ pub fun decode_combine() {
     var s:     u32 = 0;
     for (s < p.splits) {
         val off: u32 = base + s * p_stride;
-        val ls:  f32 = C.b_buf.values[off + 1]:~f32;
+        val ls:  f32 = C.scratch_buf.values[off + 1]:~f32;
         if (ls != 0.0) {
-            val ms: f32 = C.b_buf.values[off]:~f32;
+            val ms: f32 = C.scratch_buf.values[off]:~f32;
             if (!any_s) { m_max = ms; }
             or          { m_max = math.max(m_max, ms); }
             any_s = 1;
@@ -627,12 +548,12 @@ pub fun decode_combine() {
     s = 0;
     for (s < p.splits) {
         val off: u32 = base + s * p_stride;
-        val ls:  f32 = C.b_buf.values[off + 1]:~f32;
+        val ls:  f32 = C.scratch_buf.values[off + 1]:~f32;
         if (ls != 0.0) {
-            val ms: f32 = C.b_buf.values[off]:~f32;
+            val ms: f32 = C.scratch_buf.values[off]:~f32;
             val sc: f32 = math.exp2(ms - m_max);
             l_tot = l_tot + ls * sc;
-            acc   = acc + C.b_buf.values[off + 2 + col]:~f32 * sc;
+            acc   = acc + C.scratch_buf.values[off + 2 + col]:~f32 * sc;
         }
         s = s + 1;
     }

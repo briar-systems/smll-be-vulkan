@@ -153,8 +153,6 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `SDPA_K` | `u32` | `1` | key binding in Sdpa.types |
 | `SDPA_V` | `u32` | `2` | value binding in Sdpa.types |
 | `SDPA_Y` | `u32` | `3` | output binding in Sdpa.types |
-| `SDPA_B` | `u32` | `4` | bias binding in Sdpa.types |
-| `SDPA_HAS_BIAS` | `u32` | `1` | additive score bias present |
 | `SDPA_CAUSAL` | `u32` | `2` | rows grow monotonically visible within keys |
 | `ELEMENT` | `u32` | `0` | one invocation per output element |
 | `GROUPED` | `u32` | `1` | one workgroup per output and inner chunk |
@@ -593,11 +591,6 @@ pub rec Sdpa {
     y1:         u32;
     y2:         u32;
     y3:         u32;
-    b:          u32;
-    b0:         u32;
-    b1:         u32;
-    b2:         u32;
-    b3:         u32;
     splits:     u32;
     g_tile:     u32;
 }
@@ -616,7 +609,7 @@ uniform block of fused forward scaled dot-product attention over 4-D strided ten
 | `visible` | `u32` | visible keys for query row zero |
 | `group` | `u32` | query heads per key/value head |
 | `types` | `u32` | storage code (plus ALIASED bit) of each operand at its slot shift |
-| `flags` | `u32` | option bitmask (SDPA_HAS_BIAS, SDPA_CAUSAL) |
+| `flags` | `u32` | option bitmask (SDPA_CAUSAL) |
 | `scale` | `f32` | softmax score scale factor |
 | `scale_log2` | `f32` | scale divided by ln(2) for exp2 evaluation |
 | `alpha` | `f32` | output multiplier |
@@ -641,11 +634,6 @@ uniform block of fused forward scaled dot-product attention over 4-D strided ten
 | `y1` | `u32` | output head stride |
 | `y2` | `u32` | output row stride |
 | `y3` | `u32` | output depth stride |
-| `b` | `u32` | bias offset |
-| `b0` | `u32` | bias batch stride |
-| `b1` | `u32` | bias head stride |
-| `b2` | `u32` | bias row stride |
-| `b3` | `u32` | bias key stride |
 | `splits` | `u32` | split-K partitions for short-query decode (1 when direct) |
 | `g_tile` | `u32` | query heads grouped per decode workgroup |
 

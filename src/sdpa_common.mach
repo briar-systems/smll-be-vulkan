@@ -51,8 +51,9 @@ pub var y_buf:   Words;
 #[gpu.storage(0, 3)]
 pub var y_quads: Quads;
 
+# split-K partial accumulator scratch buffer
 #[gpu.storage(0, 4)]
-pub var b_buf: Words;
+pub var scratch_buf: Words;
 
 #[gpu.uniform(0, 5)]
 pub var p: L.Sdpa;
@@ -89,8 +90,7 @@ fun word(slot: u32, i: u32) u32 {
     if (slot == L.SDPA_Q) { ret q_buf.values[i]; }
     if (slot == L.SDPA_K) { ret k_buf.values[i]; }
     if (slot == L.SDPA_V) { ret v_buf.values[i]; }
-    if (slot == L.SDPA_Y) { ret y_buf.values[i]; }
-    ret b_buf.values[i];
+    ret y_buf.values[i];
 }
 
 #[relax("float-contract")]
@@ -99,8 +99,7 @@ fun shared_word(slot: u32, i: u32) u32 {
     if ((slot_bits(slot) & L.ALIASED) == 0) { ret word(slot, i); }
     if (slot == L.SDPA_Q)                   { ret atomic.atomic_load_u32(?q_buf.values[i], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED); }
     if (slot == L.SDPA_K)                   { ret atomic.atomic_load_u32(?k_buf.values[i], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED); }
-    if (slot == L.SDPA_V)                   { ret atomic.atomic_load_u32(?v_buf.values[i], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED); }
-    ret atomic.atomic_load_u32(?b_buf.values[i], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED);
+    ret atomic.atomic_load_u32(?v_buf.values[i], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED);
 }
 
 # load element i of an SDPA operand as f32

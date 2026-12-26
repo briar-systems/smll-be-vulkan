@@ -47,7 +47,7 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | `v_u16` | `Elements` |  |  |
 | `y_buf` | `Words` |  |  |
 | `y_quads` | `Quads` |  |  |
-| `b_buf` | `Words` |  |  |
+| `scratch_buf` | `Words` |  | split-K partial accumulator scratch buffer |
 | `p` | `smll_be_vk.layout.Sdpa` |  |  |
 | `group` | `u32x3` |  |  |
 | `groups` | `u32x3` |  |  |
