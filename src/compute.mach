@@ -314,30 +314,31 @@ fun row() {
     }
 }
 
+# position of the invocation in the whole dispatch
+fun slot() u32 {
+    ret (group[1] * groups[0] + group[0]) * L.GROUP + lane;
+}
+
+# a scaled by b and shifted by the element bstep after b
+fun moved(p: Place) f32 {
+    ret real(L.A, p.a) * real(L.B, p.b) + real(L.B, p.b + s.bstep);
+}
+
+# the element after p along the last axis
+fun after(p: Place) Place {
+    ret Place{a: p.a + s.a3, b: p.b + s.b3, y: p.y + 1};
+}
+
 # write two neighbouring 16-bit real outputs per word without atomics
 fun pair() {
-    val half_d3: u32 = s.d3 >> 1;
-    val index:   u32 = (group[1] * groups[0] + group[0]) * L.GROUP + lane;
-    if (index >= s.d0 * s.d1 * s.d2 * half_d3) { ret; }
+    val first: u32 = slot() << 1;
+    if (first >= s.d0 * s.d1 * s.d2 * s.d3) { ret; }
 
-    var r: u32 = index;
-    val k: u32 = r % half_d3;
-    r = r / half_d3;
-    val i2: u32 = r % s.d2;
-    r = r / s.d2;
-    val i1: u32 = r % s.d1;
-    val i0: u32 = r / s.d1;
-    val i3: u32 = k << 1;
-
-    val p0: Place = Place{
-        a: s.a + i0 * s.a0 + i1 * s.a1 + i2 * s.a2 + i3 * s.a3,
-        b: s.b + i0 * s.b0 + i1 * s.b1 + i2 * s.b2 + i3 * s.b3,
-        y: s.y + i0 * s.y0 + i1 * s.y1 + i2 * s.y2 + i3
-    };
-    val p1: Place = Place{a: p0.a + s.a3, b: p0.b + s.b3, y: p0.y + 1};
-    val v0: f32   = pointwise[f32](p0);
-    val v1: f32   = pointwise[f32](p1);
-    store_pair(p0.y, v0, v1);
+    # both are read before either is written, as an input may be the output itself
+    val p: Place = place(first);
+    val x: f32   = pointwise[f32](p);
+    val y: f32   = pointwise[f32](after(p));
+    store_pair(p.y, x, y);
 }
 
 fun run[T]() {
@@ -365,34 +366,16 @@ fun main() {
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.TILE, L.TILE, 1)]
 fun affine() {
-    if (paired != 0) {
-        val half_d3: u32 = s.d3 >> 1;
-        val index:   u32 = (group[1] * groups[0] + group[0]) * L.GROUP + lane;
-        if (index >= s.d0 * s.d1 * s.d2 * half_d3) { ret; }
-
-        var r: u32 = index;
-        val k: u32 = r % half_d3;
-        r = r / half_d3;
-        val i2: u32 = r % s.d2;
-        r = r / s.d2;
-        val i1: u32 = r % s.d1;
-        val i0: u32 = r / s.d1;
-        val i3: u32 = k << 1;
-
-        val pa0: u32 = s.a + i0 * s.a0 + i1 * s.a1 + i2 * s.a2 + i3 * s.a3;
-        val pb0: u32 = s.b + i0 * s.b0 + i1 * s.b1 + i2 * s.b2 + i3 * s.b3;
-        val py0: u32 = s.y + i0 * s.y0 + i1 * s.y1 + i2 * s.y2 + i3;
-        val pa1: u32 = pa0 + s.a3;
-        val pb1: u32 = pb0 + s.b3;
-        val v0:  f32 = real(L.A, pa0) * real(L.B, pb0) + real(L.B, pb0 + s.bstep);
-        val v1:  f32 = real(L.A, pa1) * real(L.B, pb1) + real(L.B, pb1 + s.bstep);
-        store_pair(py0, v0, v1);
-        ret;
-    }
-
-    val index: u32 = (group[1] * groups[0] + group[0]) * L.GROUP + lane;
+    var index: u32 = slot();
+    if (paired != 0)                        { index = index << 1; }
     if (index >= s.d0 * s.d1 * s.d2 * s.d3) { ret; }
 
     val p: Place = place(index);
-    store_real(p.y, real(L.A, p.a) * real(L.B, p.b) + real(L.B, p.b + s.bstep));
+    if (paired != 0) {
+        val x: f32 = moved(p);
+        val y: f32 = moved(after(p));
+        store_pair(p.y, x, y);
+        ret;
+    }
+    store_real(p.y, moved(p));
 }
