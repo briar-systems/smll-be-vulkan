@@ -51,6 +51,10 @@ pub val NORM_LAYER: Blocking = Blocking{m: 1};
 # specialization of winograd.mach output stage (bias selected via spec id 6)
 pub val WINOGRAD: Blocking = Blocking{};
 
+# specialization of rotate.mach selecting single-pair (0) or paired-output (1) execution
+pub val ROTATE_SINGLE: Blocking = Blocking{m: 0};
+pub val ROTATE_PAIRED: Blocking = Blocking{m: 1};
+
 # blockings of a sweep, by maps and places
 pub val BROAD:      Blocking = Blocking{m: 64, n: 128, k: 8, rows: 4, cols: 8};
 pub val MEDIUM:     Blocking = Blocking{m: 64, n: 64, k: 16, rows: 4, cols: 4};
@@ -181,6 +185,8 @@ pub val TOTAL: u32 = 40;  # sum over the inner axis with a term of the second in
 
 pub val Q4_MIN: u32 = 41;  # product with packed asymmetric four-bit weights (scale and min)
 
+pub val ROTATE: u32 = 42;  # paired rotary turn of each element and its partner a step away
+
 pub val ELEMENT: u32 = 0;  # one invocation per output element
 pub val GROUPED: u32 = 1;  # one workgroup per output and inner chunk
 pub val ROW:     u32 = 2;  # one workgroup per dense row
@@ -210,7 +216,7 @@ pub val INTEGER: u32 = 1;  # exact two's complement arithmetic over int32 operan
 # push constants in physical elements, mirroring the backend command
 # ---
 # op:     operation code
-# mode:   invocation layout of the general kernel
+# mode:   invocation layout of the general kernel, or rotation direction for rotate (0 forward, 1 inverse)
 # types:  storage code of each operand at its shift
 # number: arithmetic, real or integer
 # inner:  contraction, reduction or plan length
@@ -229,20 +235,20 @@ pub val INTEGER: u32 = 1;  # exact two's complement arithmetic over int32 operan
 # a1:     first input stride along d1
 # a2:     first input stride along d2
 # a3:     first input stride along d3
-# astep:  first input stride along the inner axis
+# astep:  first input stride along the inner axis, or pair-half stride for rotate
 # b:      second input offset
 # b0:     second input stride along d0
 # b1:     second input stride along d1
 # b2:     second input stride along d2
 # b3:     second input stride along d3
-# bstep:  second input stride along the inner axis, or from a scale to its shift
+# bstep:  second input stride along the inner axis, from a scale to its shift, or pair-half stride for rotate
 # y:      output offset
 # y0:     output stride along d0
 # y1:     output stride along d1
 # y2:     output stride along d2
 # y3:     output stride along d3
 # ystep:  output stride per inner chunk, or per row for scatter, or strips of a softmax row per workgroup that shares it,
-#         or distance of neighbouring terms of a bias, or rows of a cooperative matrix of sums
+#         or distance of neighbouring terms of a bias, or rows of a cooperative matrix of sums, or pair-half stride for rotate
 # bias:   offset of the bias, or columns of a cooperative matrix of sums
 pub rec Shape {
     op:     u32;

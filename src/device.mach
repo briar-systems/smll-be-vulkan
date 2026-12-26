@@ -27,7 +27,7 @@ val NEWEST:          u32   = (1u32 << 22) | (3u32 << 12);  # version whose featu
 val BINDINGS:        u32   = 3;
 val ADAM_BINDINGS:   u32   = 5;  # storage buffers of the fused Adam/AdamW kernel
 val ADAM_SLOTS:      u32   = 6;  # those five plus its dynamic uniform block
-val PIPELINES:       u32   = WINOGRAD_OUTPUT + 1;
+val PIPELINES:       u32   = ROTATE_PAIRED + 1;
 val ADAM_PIPELINE:   u32   = PIPELINES * VARIANTS;
 val BESIDE:          u32   = 2;  # bindings of the second set, a plan and scratch or a bias
 val LAYOUTS:         u32   = 2;
@@ -107,6 +107,8 @@ val QUANT_CODE:    [_]u8;
 val NORM_CODE:     [_]u8;
 #[embed("{artifact.winograd.out}")]
 val WINOGRAD_CODE: [_]u8;
+#[embed("{artifact.rotate.out}")]
+val ROTATE_CODE:   [_]u8;
 
 # one SPIR-V module
 # ---
@@ -125,7 +127,7 @@ val MODULES: [SHADERS]Shader = [SHADERS]Shader{
     Shader{code: ?POOL_CODE, size: $length_of(POOL_CODE)}, Shader{code: ?SETTLE_CODE, size: $length_of(SETTLE_CODE)},
     Shader{code: ?ADAM_CODE, size: $length_of(ADAM_CODE)}, Shader{code: ?QUANT_CODE, size: $length_of(QUANT_CODE)},
     Shader{code: ?NORM_CODE, size: $length_of(NORM_CODE)}, Shader{code: ?WINOGRAD_CODE, size: $length_of(WINOGRAD_CODE)},
-    Shader{}, Shader{}
+    Shader{code: ?ROTATE_CODE, size: $length_of(ROTATE_CODE)}, Shader{}, Shader{}
 };
 val COMPUTE_MODULE:  u32 = 0;
 val TILE_MODULE:     u32 = 1;
@@ -139,7 +141,8 @@ val ADAM_MODULE:     u32 = 8;
 val QUANT_MODULE:    u32 = 9;
 val NORM_MODULE:     u32 = 10;
 val WINOGRAD_MODULE: u32 = 11;
-val MATRIX_MODULE:   u32 = 12;  # first of those the device multiplies matrices by, one for each format
+val ROTATE_MODULE:   u32 = 12;
+val MATRIX_MODULE:   u32 = 13;  # first of those the device multiplies matrices by, one for each format
 
 # products with at least this many large blocks use them, smaller ones spread small blocks over more workgroups
 val LARGE_BLOCKS: usize = 64;
@@ -229,7 +232,9 @@ val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
     Entry{shader: NORM_MODULE, blocking: ?L.NORM_LAYER, typed: 1},
     Entry{shader: WINOGRAD_MODULE, name: "filter"},
     Entry{shader: WINOGRAD_MODULE, name: "input"},
-    Entry{shader: WINOGRAD_MODULE, name: "output", blocking: ?L.WINOGRAD}
+    Entry{shader: WINOGRAD_MODULE, name: "output", blocking: ?L.WINOGRAD},
+    Entry{shader: ROTATE_MODULE, blocking: ?L.ROTATE_SINGLE, typed: 1},
+    Entry{shader: ROTATE_MODULE, blocking: ?L.ROTATE_PAIRED, typed: 1}
 };
 # entry points of the typed kernels by storage code, with none for integers alone
 val STORED:              [STORAGES]*u8 = [STORAGES]*u8{"single", "mixed", "half", "bfloat", "mixed"};
@@ -271,6 +276,8 @@ val NORM_LAYER:          u32 = NORM_RMS + 1;
 val WINOGRAD_FILTER:     u32 = NORM_LAYER + 1;
 val WINOGRAD_INPUT:      u32 = WINOGRAD_FILTER + 1;
 val WINOGRAD_OUTPUT:     u32 = WINOGRAD_INPUT + 1;
+val ROTATE:              u32 = WINOGRAD_OUTPUT + 1;
+val ROTATE_PAIRED:       u32 = ROTATE + 1;
 
 # one allocation of driver memory, shared out to buffers of its memory type as regions
 # ---
@@ -1985,6 +1992,7 @@ fun opcode(op: B.Operation) u32 {
     if (sel op.scatter)       { ret L.SCATTER; }
     if (B.convolution(op))    { ret L.CONVOLVE; }
     if (sel op.affine)        { ret L.AFFINE; }
+    if (sel op.rotate)        { ret L.ROTATE; }
     if (sel op.softmax)       { ret L.SOFTMAX; }
     if (sel op.softmax_grad)  { ret L.SOFTMAX_GRAD; }
     if (sel op.pool_max)      { ret L.POOL_MAX; }
@@ -3054,6 +3062,14 @@ fun dispatch_custom(d: *Device, custom: *B.Custom) u1 {
     ret 1;
 }
 
+# whether a rotate command can write two neighbouring 16-bit outputs per word without atomics
+fun rotate_paired(c: *B.Command, s: *L.Shape) u1 {
+    ret (sel c.y.buffer.dtype.half || sel c.y.buffer.dtype.bfloat) &&
+        c.y.buffer != c.a.buffer && c.y.buffer != c.b.buffer &&
+        s.d3 >= 2 && (s.d3 & 1) == 0 && s.y3 == 1 && s.ystep >= s.d3 &&
+        ((s.y | s.ystep | s.y0 | s.y1 | s.y2) & 1) == 0;
+}
+
 fun dispatch(context: ptr, command: *B.Command) u1 {
     val d: *Device = context;
     if (!d.profile.active) { ret dispatch_inner(d, command); }
@@ -3123,6 +3139,11 @@ fun dispatch_inner(d: *Device, command: *B.Command) u1 {
     }
     or (sel c.kind.affine) {
         ret spread(d, AFFINE, ?s, a, b, y, ceil(count, L.GROUP::usize));
+    }
+    or (sel c.kind.rotate) {
+        s.mode = (c.kind.rotate.inverse != 0)::u32;
+        if (rotate_paired(c, ?s)) { ret spread(d, ROTATE_PAIRED, ?s, a, b, y, ceil(count / 2, L.GROUP::usize)); }
+        ret spread(d, ROTATE, ?s, a, b, y, ceil(count, L.GROUP::usize));
     }
     or (sel c.kind.contract) {
         val is_product: u1 = sel c.kind.contract.product;
@@ -3402,6 +3423,37 @@ test adam_support_and_encoding {
     if (encode_adam(?c, ?p).grad != L.HALF) { ret 20; }
     g_buf.dtype = B.DType.bfloat{};
     if (encode_adam(?c, ?p).grad != L.BFLOAT) { ret 21; }
+}
+
+test rotate_pairs_only_whole_words {
+    var a:       B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    var y:       B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    var apart:   B.Command = B.Command{kind: B.Kind.rotate{B.Rotate{}}, a: B.View{buffer: ?a}, b: B.View{buffer: ?a}, y: B.View{buffer: ?y}};
+    var over:    B.Command = B.Command{kind: B.Kind.rotate{B.Rotate{}}, a: B.View{buffer: ?y}, b: B.View{buffer: ?a}, y: B.View{buffer: ?y}};
+    var turning: B.Command = B.Command{kind: B.Kind.rotate{B.Rotate{}}, a: B.View{buffer: ?a}, b: B.View{buffer: ?y}, y: B.View{buffer: ?y}};
+    var even:    L.Shape   = L.Shape{d3: 4, y: 2, ystep: 4, y0: 16, y1: 8, y2: 8, y3: 1};
+    if (!rotate_paired(?apart, ?even))                                 { ret 1; }
+    if (rotate_paired(?over, ?even) || rotate_paired(?turning, ?even)) { ret 2; }
+
+    # an odd place, distance or extent, elements apart and halves that overlap
+    val odd: [8]L.Shape = [8]L.Shape{
+        L.Shape{d3: 4, y: 3, ystep: 4, y0: 16, y1: 8, y2: 8, y3: 1},
+        L.Shape{d3: 4, y: 2, ystep: 5, y0: 16, y1: 8, y2: 8, y3: 1},
+        L.Shape{d3: 4, y: 2, ystep: 4, y0: 17, y1: 8, y2: 8, y3: 1},
+        L.Shape{d3: 4, y: 2, ystep: 4, y0: 16, y1: 9, y2: 8, y3: 1},
+        L.Shape{d3: 4, y: 2, ystep: 4, y0: 16, y1: 8, y2: 9, y3: 1},
+        L.Shape{d3: 3, y: 2, ystep: 4, y0: 16, y1: 8, y2: 8, y3: 1},
+        L.Shape{d3: 4, y: 2, ystep: 8, y0: 32, y1: 16, y2: 16, y3: 2},
+        L.Shape{d3: 4, y: 2, ystep: 2, y0: 16, y1: 8, y2: 8, y3: 1}
+    };
+    var i: usize = 0;
+    for (i < $length_of(odd)) {
+        var s: L.Shape = odd[i];
+        if (rotate_paired(?apart, ?s)) { ret 10 + i::i32; }
+        i = i + 1;
+    }
+    y.dtype = B.DType.single{};
+    if (rotate_paired(?apart, ?even)) { ret 3; }
 }
 
 test refuses_byte_dtypes {
