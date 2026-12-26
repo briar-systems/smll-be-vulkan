@@ -14,9 +14,6 @@ val WARP:       u32 = 32;
 val ROWS:       u32 = 4;
 val RED_STRIDE: u32 = 512;  # 4 query heads * 128 lanes, double-buffered
 
-val WORKGROUP:              u32 = 2;
-val SHARED_ACQUIRE_RELEASE: u32 = 0x108;
-
 val SLOT_Q: u32 = 0;
 val SLOT_K: u32 = 1;
 val SLOT_V: u32 = 2;
@@ -61,15 +58,6 @@ var s_m:   [16]f32;
 var s_l:   [16]f32;
 #[gpu.shared]
 var s_out: [256]f32;
-
-#[intrinsic("spirv", "core", "OpControlBarrier")]
-fun control_barrier(execution: u32, memory: u32, semantics: u32);
-
-#[inline("always")]
-#[relax("float-contract")]
-fun barrier() {
-    control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
-}
 
 # one online softmax update step
 # ---
@@ -252,7 +240,7 @@ fun reduce_scores(base: u32, t: u32, h_count: u32, p0: f32, p1: f32, p2: f32, p3
     if (h_count > 1u32) { s_red[base + LANES + t] = p1; }
     if (h_count > 2u32) { s_red[base + 2u32 * LANES + t] = p2; }
     if (h_count > 3u32) { s_red[base + 3u32 * LANES + t] = p3; }
-    barrier();
+    O.barrier();
     if (t < 8u32) {
         val b0: u32 = base + t;
         s_red[b0] = s_red[b0] + s_red[b0 + 8u32] + s_red[b0 + 16u32] + s_red[b0 + 24u32];
@@ -269,7 +257,7 @@ fun reduce_scores(base: u32, t: u32, h_count: u32, p0: f32, p1: f32, p2: f32, p3
             s_red[b3] = s_red[b3] + s_red[b3 + 8u32] + s_red[b3 + 16u32] + s_red[b3 + 24u32];
         }
     }
-    barrier();
+    O.barrier();
 }
 
 #[inline("always")]
@@ -287,7 +275,7 @@ fun emit_item(j: u32, acc_j: f32, scale_r: f32, norm: f32, r: u32, t: u32, depth
     val rb: u32 = (j & 1u32) * LANES;
     if (j * WARP < depth) {
         s_red[rb + r * WARP + t] = acc_j * scale_r;
-        barrier();
+        O.barrier();
         if (r == 0u32 && d < depth) {
             val sum: f32 = s_red[rb + t] + s_red[rb + WARP + t] + s_red[rb + 2u32 * WARP + t] + s_red[rb + 3u32 * WARP + t];
             val v:   f32 = sum * norm;
@@ -299,7 +287,7 @@ fun emit_item(j: u32, acc_j: f32, scale_r: f32, norm: f32, r: u32, t: u32, depth
                 out_buf.values[part_base + L.PART_HEAD + d] = v:~u32;
             }
         }
-        if ((j + 1u32) * WARP < depth) { barrier(); }
+        if ((j + 1u32) * WARP < depth) { O.barrier(); }
     }
 }
 
@@ -363,7 +351,7 @@ fun merge_and_emit[V](
 
     if (is_single) {
         if (ap.q_code != L.SINGLE) {
-            barrier();
+            O.barrier();
             val pairs: u32 = depth >> 1;
             if (lane < pairs) {
                 val lo: f32 = s_out[lane * 2u32];
@@ -505,19 +493,19 @@ fun scan[V](kv_code: u32, wide: u1, seq: u32, kv_head: u32, h_base: u32, h_count
             s_l[3u32 * ROWS + r] = l3;
         }
     }
-    barrier();
+    O.barrier();
 
     merge_and_emit[V](wide, 0u32, seq, h_base, split_id, r, t, depth, m0, l0, a0, a_hi);
     if (h_count > 1u32) {
-        barrier();
+        O.barrier();
         merge_and_emit[V](0, 1u32, seq, h_base + 1u32, split_id, r, t, depth, m1, l1, a1, a1);
     }
     if (h_count > 2u32) {
-        barrier();
+        O.barrier();
         merge_and_emit[V](0, 2u32, seq, h_base + 2u32, split_id, r, t, depth, m2, l2, a2, a2);
     }
     if (h_count > 3u32) {
-        barrier();
+        O.barrier();
         merge_and_emit[V](0, 3u32, seq, h_base + 3u32, split_id, r, t, depth, m3, l3, a3, a3);
     }
 }
@@ -617,7 +605,7 @@ pub fun combine() {
     }
 
     if (cp.out_code != L.SINGLE) {
-        barrier();
+        O.barrier();
         val pairs: u32 = depth >> 1;
         if (lane < pairs) {
             val lo: f32 = s_out[lane * 2u32];
