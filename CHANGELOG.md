@@ -9,6 +9,17 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-26
+
+### Added
+
+- The gradients of an attention run as one command, `sdpa_grad`, for 32 or more query rows with heads of depth 64 or less and no bias. On an RTX 2080 SUPER a training step of SmolLM2-135M over one sequence of 512 tokens takes 169 ms instead of 182 in `single` and about 99 instead of 125 under `autocast` to `half`. Other shapes keep separate commands ([#46](https://github.com/briar-systems/smll-be-vulkan/issues/46)).
+- Attention in one command writes the log-sum-exp of each query row where a command asks for it ([#46](https://github.com/briar-systems/smll-be-vulkan/issues/46)).
+
+### Changed
+
+- The backend moves to SMLL 0.16.
+
 ## [0.15.0] - 2026-12-26
 
 ### Changed
