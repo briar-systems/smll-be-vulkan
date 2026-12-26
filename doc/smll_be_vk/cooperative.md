@@ -24,8 +24,7 @@ Source: [`src/cooperative.mach`](../../src/cooperative.mach)
 | [`extensions`](#extensions) | extensions the matrices of a device need |
 | [`request`](#request) | ask for the features the matrices of a device need, in a chain for its creation |
 | [`offer`](#offer-1) | what a device offers, which is nothing without the extension, a feature its shaders need or a size with a module |
-| [`plan`](#plan-1) | choose tile size and split-K count for a dense cooperative-matrix product |
-| [`packed_plan`](#packed_plan) | choose tile size and split-K count for a packed cooperative-matrix product (PR 1 policy) |
+| [`plan`](#plan-1) | choose tile size and split-K count for a cooperative-matrix product |
 | [`shared`](#shared) | matrices of a device in the format both operands of a product share, or nil |
 | [`packed_format`](#packed_format) | matrices of a device in the format of the activations of a packed product, or nil |
 | [`packed_way`](#packed_way) | whether cooperative matrices should run a tiled packed product |
@@ -43,7 +42,8 @@ Source: [`src/cooperative.mach`](../../src/cooperative.mach)
 | `WAYS` | `u32` | `4` | how the matrices are read, by whether the elements of each operand lie side by side along the contraction or the outputs |
 | `NONE` | `u32` | `WAYS` |  |
 | `SUMS` | `usize` | `8388608` | sums scratch holds at most, a larger product running without a split of its contraction |
-| `SPLIT_LARGE` | `u1` | `0` | switch between the two cooperative-matrix tail strategies for dense products:   0 = Candidate A: use 64x64 small tiles below SMALL_LIMIT (512) large tiles   1 = Candidate B: keep 128x128 large tiles and split K (non-power-of-two) toward SPLIT_TARGET (192) pieces |
+| `LARGE_TILES` | `usize` | `48` | fewest large tiles before cooperative matrices switch from 64x64 to 128x128 |
+| `SMALL_LIMIT` | `usize` | `512` |  |
 | `ALIGNMENT` | `usize` | `16` | bytes the shaders read at once, which a device may want aligned to as many |
 
 ## Types
@@ -118,6 +118,14 @@ pub rec Plan {
 
 tile and split-K configuration for one cooperative-matrix product
 
+| Field | Type | |
+| :--- | :--- | :--- |
+| `large` | `u1` | whether the 128x128 tile is selected |
+| `splits` | `usize` | number of split-K chunks dispatched along axis z |
+| `gx` | `usize` | workgroups along output columns |
+| `gy` | `usize` | workgroups along output rows |
+| `chunk` | `usize` | contraction elements handled by each split-K chunk |
+
 ## Functions
 
 ### offered
@@ -165,37 +173,19 @@ what a device offers, which is nothing without the extension, a feature its shad
 ### plan
 
 ```mach
-pub fun plan(
-    batches: usize,
-    rows: usize,
-    cols: usize,
-    inner: usize,
-    size: *Size,
-    can_large: u1,
-    biased: u1,
-    max_z: usize,
-    split_large: u1,
-) Plan
+pub fun plan(c: *smll.backend.Command, size: *Size, groups: u32, max_z: usize, large_min: usize, step_k: usize) Plan
 ```
 
-choose tile size and split-K count for a dense cooperative-matrix product
+choose tile size and split-K count for a cooperative-matrix product
 
-### packed_plan
-
-```mach
-pub fun packed_plan(
-    batches: usize,
-    rows: usize,
-    cols: usize,
-    inner: usize,
-    size: *Size,
-    can_large: u1,
-    biased: u1,
-    max_z: usize,
-) Plan
-```
-
-choose tile size and split-K count for a packed cooperative-matrix product (PR 1 policy)
+| Parameter | |
+| :--- | :--- |
+| `c` | product command |
+| `size` | cooperative matrix size in use |
+| `groups` | subgroups available per workgroup on the device |
+| `max_z` | maximum workgroups allowed along dispatch axis z |
+| `large_min` | fewest large tiles required to pick the 128x128 tile |
+| `step_k` | contraction step each split-K chunk aligns to |
 
 ### shared
 

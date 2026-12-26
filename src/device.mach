@@ -197,10 +197,6 @@ val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
     Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_SPLIT_OUTER_INNER, typed: 1},
     Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_SPLIT_INNER_OUTER, typed: 1},
     Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_SPLIT_INNER_INNER, typed: 1},
-    Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_SPLIT_OUTER_OUTER, typed: 1},
-    Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_SPLIT_OUTER_INNER, typed: 1},
-    Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_SPLIT_INNER_OUTER, typed: 1},
-    Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_SPLIT_INNER_INNER, typed: 1},
     Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_INNER_INNER, typed: 1},
     Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_INNER_INNER, typed: 1},
     Entry{shader: MATRIX_MODULE, blocking: ?L.MATRIX_SPLIT_INNER_INNER, typed: 1},
@@ -260,17 +256,16 @@ val ROWS:                u32 = 6;
 val COLUMNS:             u32 = 7;
 val PACKED:              u32 = 8;
 val AFFINE:              u32 = 9;
-val SOFTMAX:             u32 = 10;                           # first kernel of the rows of a softmax, the ways of each kind being neighbours
-val MATRIX:              u32 = SOFTMAX + 3 * L.WAYS;         # first way of reading cooperative matrices (large tile)
-val MATRIX_SMALL:        u32 = MATRIX + C.WAYS;              # first way of reading cooperative matrices (small tile)
-val MATRIX_SPLIT:        u32 = MATRIX_SMALL + C.WAYS;        # first way of reading cooperative matrices (small tile, split-K)
-val MATRIX_LARGE_SPLIT:  u32 = MATRIX_SPLIT + C.WAYS;        # first way of reading cooperative matrices (large tile, split-K)
-val MATRIX_PACKED_LARGE: u32 = MATRIX_LARGE_SPLIT + C.WAYS;  # packed weights on cooperative matrices (large tile)
-val MATRIX_PACKED_SMALL: u32 = MATRIX_PACKED_LARGE + 1;      # packed weights on cooperative matrices (small tile)
-val MATRIX_PACKED_SPLIT: u32 = MATRIX_PACKED_SMALL + 1;      # packed weights on cooperative matrices (small tile, split-K)
-val SETTLED:             u32 = MATRIX_PACKED_SPLIT + 1;      # split-K reduction of partial sums in scratch
-val JOIN:                u32 = SETTLED + 1;                  # what the parts of a window left
-val SWEEP:               u32 = JOIN + 1;                     # first kernel of a sweep, the others in the order of a plan
+val SOFTMAX:             u32 = 10;                       # first kernel of the rows of a softmax, the ways of each kind being neighbours
+val MATRIX:              u32 = SOFTMAX + 3 * L.WAYS;     # first way of reading cooperative matrices (large tile)
+val MATRIX_SMALL:        u32 = MATRIX + C.WAYS;          # first way of reading cooperative matrices (small tile)
+val MATRIX_SPLIT:        u32 = MATRIX_SMALL + C.WAYS;    # first way of reading cooperative matrices (small tile, split-K)
+val MATRIX_PACKED_LARGE: u32 = MATRIX_SPLIT + C.WAYS;    # packed weights on cooperative matrices (large tile)
+val MATRIX_PACKED_SMALL: u32 = MATRIX_PACKED_LARGE + 1;  # packed weights on cooperative matrices (small tile)
+val MATRIX_PACKED_SPLIT: u32 = MATRIX_PACKED_SMALL + 1;  # packed weights on cooperative matrices (small tile, split-K)
+val SETTLED:             u32 = MATRIX_PACKED_SPLIT + 1;  # split-K reduction of partial sums in scratch
+val JOIN:                u32 = SETTLED + 1;              # what the parts of a window left
+val SWEEP:               u32 = JOIN + 1;                 # first kernel of a sweep, the others in the order of a plan
 val QUANT_LARGE:         u32 = SWEEP + S.KERNELS;
 val QUANT_MEDIUM:        u32 = QUANT_LARGE + 1;
 val QUANT_SMALL:         u32 = QUANT_MEDIUM + 1;
@@ -811,16 +806,6 @@ fun variant(entry: u32, types: u32, biased: u1) u32 {
     ret first + a;
 }
 
-# resolve entry-point name for a cooperative-matrix pipeline slot with bounded index checks
-fun matrix_entry_name(entry_idx: u32, storage: u32) *u8 {
-    if (entry_idx >= MATRIX && entry_idx < MATRIX + C.WAYS)                         { ret STORED[storage]; }
-    if (entry_idx >= MATRIX_LARGE_SPLIT && entry_idx < MATRIX_LARGE_SPLIT + C.WAYS) { ret STORED[storage]; }
-    if (entry_idx >= MATRIX_SMALL && entry_idx < MATRIX_SMALL + C.WAYS)             { ret SMALL_STORED[storage]; }
-    if (entry_idx >= MATRIX_SPLIT && entry_idx < MATRIX_SPLIT + C.WAYS)             { ret SMALL_STORED[storage]; }
-    if (entry_idx == MATRIX_PACKED_LARGE)                                           { ret PACKED_STORED[storage]; }
-    ret PACKED_SMALL_STORED[storage];
-}
-
 # a pipeline by number, built when it is first used because a driver may take long over each
 fun pipeline(d: *Device, number: u32) vk.Pipeline {
     if (d.pipelines[number] != nil) { ret d.pipelines[number]; }
@@ -832,7 +817,9 @@ fun pipeline(d: *Device, number: u32) vk.Pipeline {
     if (e.typed)            { name = STORED[part % STORAGES]; }
     if (e.typed && e.joins) { name = JOINED[part % STORAGES]; }
     if (e.shader == MATRIX_MODULE) {
-        name = matrix_entry_name(entry_idx, part % STORAGES);
+        if (entry_idx == MATRIX_PACKED_LARGE)                                     { name = PACKED_STORED[part % STORAGES]; }
+        or (entry_idx == MATRIX_PACKED_SMALL || entry_idx == MATRIX_PACKED_SPLIT) { name = PACKED_SMALL_STORED[part % STORAGES]; }
+        or (entry_idx >= MATRIX_SMALL)                                            { name = SMALL_STORED[part % STORAGES]; }
     }
     if (e.shader == QUANT_MODULE) {
         if (entry_idx == QUANT_MEDIUM || entry_idx == QUANT_MEDIUM_SPLIT) { name = QUANT_MID_STORED[part % STORAGES]; }
@@ -2701,21 +2688,20 @@ fun tiled(d: *Device, c: *B.Command) u1 {
 
 # run a product on cooperative matrices, settling directly to y when splits == 1 or via split-K scratch reduction
 fun matrices(d: *Device, c: *B.Command, s: *L.Shape, size: *C.Size, way: u32, a: *Allocation, b: *Allocation, y: *Allocation) u1 {
-    val batches:   usize  = c.dims[0] * c.dims[1];
-    val can_large: u1     = d.matrices.groups >= L.LARGE_GROUPS;
-    val p:         C.Plan = C.plan(batches, c.dims[2], c.dims[3], c.inner, size, can_large, c.bias.buffer != nil, d.limits.maxComputeWorkGroupCount[2]::usize, C.SPLIT_LARGE);
+    val batches: usize = c.dims[0] * c.dims[1];
+    # block_small only prefetches when b lies along the contraction
+    var large_min: usize = C.LARGE_TILES;
+    if ((way & 1) != 0) { large_min = C.SMALL_LIMIT; }
+    val p: C.Plan = C.plan(c, size, d.matrices.groups, d.limits.maxComputeWorkGroupCount[2]::usize, large_min, (4 * size.deep)::usize);
 
     if (p.splits > 1) {
         if (!reserve(d, batches * p.splits * c.dims[2] * c.dims[3] * WORD)) { ret 0; }
-
-        var entry: u32 = MATRIX_SPLIT + way;
-        if (p.large) { entry = MATRIX_LARGE_SPLIT + way; }
 
         var part: L.Shape = @s;
         part.types  = retype(s.types, L.Y, L.SINGLE);
         part.chunk  = p.chunk::u32;
         part.chunks = p.splits::u32;
-        if (!record(d, entry, ?part, a, b, nil, ?d.scratch, p.gx::u32, p.gy::u32, (batches * p.splits)::u32, 0)) { ret 0; }
+        if (!record(d, MATRIX_SPLIT + way, ?part, a, b, nil, ?d.scratch, p.gx::u32, p.gy::u32, (batches * p.splits)::u32, 0)) { ret 0; }
 
         var outputs: L.Shape = @s;
         var each:    usize   = 1;
@@ -2740,9 +2726,8 @@ fun matrices(d: *Device, c: *B.Command, s: *L.Shape, size: *C.Size, way: u32, a:
 
 # run a multi-row packed product on cooperative matrices, settling directly to y when splits == 1 or via split-K scratch reduction
 fun matrices_packed(d: *Device, c: *B.Command, s: *L.Shape, size: *C.Size, a: *Allocation, b: *Allocation, y: *Allocation) u1 {
-    val batches:   usize  = c.dims[0] * c.dims[1];
-    val can_large: u1     = d.matrices.groups >= L.LARGE_GROUPS;
-    val p:         C.Plan = C.packed_plan(batches, c.dims[2], c.dims[3], c.inner, size, can_large, c.bias.buffer != nil, d.limits.maxComputeWorkGroupCount[2]::usize);
+    val batches: usize  = c.dims[0] * c.dims[1];
+    val p:       C.Plan = C.plan(c, size, d.matrices.groups, d.limits.maxComputeWorkGroupCount[2]::usize, C.LARGE_TILES, P.GROUP::usize);
 
     var ps: L.Shape = @s;
     ps.types = alone(s.types);
@@ -5371,43 +5356,4 @@ test winograd__checks_eligibility {
     if (product_entry(?d, ?pc, ?ps) != LARGE) { ret 19; }
     d.limits.maxComputeSharedMemorySize = 32768;
     if (product_entry(?d, ?pc, ?ps) != LARGE_NN) { ret 20; }
-}
-
-test matrix_pipeline_names_and_blocking {
-    var i: u32 = 0;
-    for (i < C.WAYS) {
-        val large_idx:       u32 = MATRIX + i;
-        val small_idx:       u32 = MATRIX_SMALL + i;
-        val split_idx:       u32 = MATRIX_SPLIT + i;
-        val large_split_idx: u32 = MATRIX_LARGE_SPLIT + i;
-
-        if (ENTRIES[large_idx].blocking == nil || ENTRIES[large_idx].blocking.rows != 0)             { ret 1; }
-        if (ENTRIES[small_idx].blocking == nil || ENTRIES[small_idx].blocking.rows != 0)             { ret 2; }
-        if (ENTRIES[split_idx].blocking == nil || ENTRIES[split_idx].blocking.rows != 1)             { ret 3; }
-        if (ENTRIES[large_split_idx].blocking == nil || ENTRIES[large_split_idx].blocking.rows != 1) { ret 4; }
-
-        if (!str_eq(matrix_entry_name(large_idx, L.HALF), "half"))                { ret 5; }
-        if (!str_eq(matrix_entry_name(large_idx, L.BFLOAT), "bfloat"))            { ret 6; }
-        if (!str_eq(matrix_entry_name(small_idx, L.HALF), "half_small"))          { ret 7; }
-        if (!str_eq(matrix_entry_name(small_idx, L.BFLOAT), "bfloat_small"))      { ret 8; }
-        if (!str_eq(matrix_entry_name(split_idx, L.HALF), "half_small"))          { ret 9; }
-        if (!str_eq(matrix_entry_name(split_idx, L.BFLOAT), "bfloat_small"))      { ret 10; }
-        if (!str_eq(matrix_entry_name(large_split_idx, L.HALF), "half"))          { ret 11; }
-        if (!str_eq(matrix_entry_name(large_split_idx, L.BFLOAT), "bfloat"))      { ret 12; }
-        if (str_eq(matrix_entry_name(large_split_idx, L.HALF), "half_small"))     { ret 13; }
-        if (str_eq(matrix_entry_name(large_split_idx, L.BFLOAT), "bfloat_small")) { ret 14; }
-        i = i + 1;
-    }
-
-    if (ENTRIES[MATRIX_PACKED_LARGE].blocking == nil || ENTRIES[MATRIX_PACKED_LARGE].blocking.rows != 0) { ret 15; }
-    if (ENTRIES[MATRIX_PACKED_SMALL].blocking == nil || ENTRIES[MATRIX_PACKED_SMALL].blocking.rows != 0) { ret 16; }
-    if (ENTRIES[MATRIX_PACKED_SPLIT].blocking == nil || ENTRIES[MATRIX_PACKED_SPLIT].blocking.rows != 1) { ret 17; }
-
-    if (!str_eq(matrix_entry_name(MATRIX_PACKED_LARGE, L.HALF), "half_packed"))           { ret 18; }
-    if (!str_eq(matrix_entry_name(MATRIX_PACKED_LARGE, L.BFLOAT), "bfloat_packed"))       { ret 19; }
-    if (!str_eq(matrix_entry_name(MATRIX_PACKED_SMALL, L.HALF), "half_packed_small"))     { ret 20; }
-    if (!str_eq(matrix_entry_name(MATRIX_PACKED_SMALL, L.BFLOAT), "bfloat_packed_small")) { ret 21; }
-    if (!str_eq(matrix_entry_name(MATRIX_PACKED_SPLIT, L.HALF), "half_packed_small"))     { ret 22; }
-    if (!str_eq(matrix_entry_name(MATRIX_PACKED_SPLIT, L.BFLOAT), "bfloat_packed_small")) { ret 23; }
-    ret 0;
 }

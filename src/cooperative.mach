@@ -6,7 +6,6 @@
 # body, the pass after it and the choice of a product read it from there
 
 use B: smll.backend;
-use P: smll.backend.packing;
 use T: smll.tensor;
 use L: smll_be_vk.layout;
 use std.types.size.usize;
@@ -253,16 +252,17 @@ val SPREAD: usize = 1024;
 # sums scratch holds at most, a larger product running without a split of its contraction
 pub val SUMS: usize = 8388608;
 
-# switch between the two cooperative-matrix tail strategies for dense products:
-#   0 = Candidate A: use 64x64 small tiles below SMALL_LIMIT (512) large tiles
-#   1 = Candidate B: keep 128x128 large tiles and split K (non-power-of-two) toward SPLIT_TARGET (192) pieces
-pub val SPLIT_LARGE: u1 = 0;
-
-val LARGE_TILES:  usize = 48;
-val SMALL_LIMIT:  usize = 512;
-val SPLIT_TARGET: usize = 192;
+# fewest large tiles before cooperative matrices switch from 64x64 to 128x128
+pub val LARGE_TILES: usize = 48;
+pub val SMALL_LIMIT: usize = 512;
 
 # tile and split-K configuration for one cooperative-matrix product
+# ---
+# large:  whether the 128x128 tile is selected
+# splits: number of split-K chunks dispatched along axis z
+# gx:     workgroups along output columns
+# gy:     workgroups along output rows
+# chunk:  contraction elements handled by each split-K chunk
 pub rec Plan {
     large:  u1;
     splits: usize;
@@ -284,128 +284,49 @@ fun fits_split(batches: usize, splits: usize, rows: usize, cols: usize, max_z: u
     ret cols <= (per_batch / splits) / rows;
 }
 
-# compute a small-tile plan with optional power-of-two split-K for low tile counts
-fun small_split_plan(
-    batches: usize,
-    rows: usize,
-    cols: usize,
-    inner: usize,
-    small_gx: usize,
-    small_gy: usize,
-    small_tiles: usize,
-    block_k: usize,
-    biased: u1,
-    max_z: usize,
-) Plan {
+# choose tile size and split-K count for a cooperative-matrix product
+# ---
+# c:         product command
+# size:      cooperative matrix size in use
+# groups:    subgroups available per workgroup on the device
+# max_z:     maximum workgroups allowed along dispatch axis z
+# large_min: fewest large tiles required to pick the 128x128 tile
+# step_k:    contraction step each split-K chunk aligns to
+pub fun plan(c: *B.Command, size: *Size, groups: u32, max_z: usize, large_min: usize, step_k: usize) Plan {
+    val batches: usize = c.dims[0] * c.dims[1];
+    val large_m: usize = (8 * size.high)::usize;
+    val large_n: usize = (8 * size.wide)::usize;
+    val small_m: usize = (4 * size.high)::usize;
+    val small_n: usize = (4 * size.wide)::usize;
+
+    val large_gx:  usize = ceil_div(c.dims[3], large_n);
+    val large_gy:  usize = ceil_div(c.dims[2], large_m);
+    val small_gx:  usize = ceil_div(c.dims[3], small_n);
+    val small_gy:  usize = ceil_div(c.dims[2], small_m);
+    val use_large: u1    = groups >= L.LARGE_GROUPS && c.dims[2] > small_m && c.dims[3] > small_n &&
+        batches * large_gx * large_gy >= large_min;
+
+    if (use_large) {
+        ret Plan{large: 1, splits: 1, gx: large_gx, gy: large_gy, chunk: c.inner};
+    }
+
+    val tiles:     usize = batches * small_gx * small_gy;
     var splits:    usize = 1;
-    val min_chunk: usize = 4 * block_k;
-    if (!biased && small_tiles < 128 && inner >= 2 * min_chunk) {
-        for (splits < 8 && small_tiles * splits < 128 && inner >= (splits * 2) * min_chunk &&
-            fits_split(batches, splits * 2, rows, cols, max_z)) {
+    val min_chunk: usize = 4 * step_k;
+    if (c.bias.buffer == nil && tiles < 128 && c.inner >= 2 * min_chunk) {
+        for (splits < 8 && tiles * splits < 128 && c.inner >= (splits * 2) * min_chunk &&
+            fits_split(batches, splits * 2, c.dims[2], c.dims[3], max_z)) {
             splits = splits * 2;
         }
     }
     if (splits > 1) {
-        val chunk: usize = ceil_div(ceil_div(inner, splits), block_k) * block_k;
-        splits = ceil_div(inner, chunk);
+        val chunk: usize = ceil_div(ceil_div(c.inner, splits), step_k) * step_k;
+        splits = ceil_div(c.inner, chunk);
         if (splits > 1) {
             ret Plan{large: 0, splits: splits, gx: small_gx, gy: small_gy, chunk: chunk};
         }
     }
-    ret Plan{large: 0, splits: 1, gx: small_gx, gy: small_gy, chunk: inner};
-}
-
-# choose tile size and split-K count for a dense cooperative-matrix product
-pub fun plan(
-    batches: usize,
-    rows: usize,
-    cols: usize,
-    inner: usize,
-    size: *Size,
-    can_large: u1,
-    biased: u1,
-    max_z: usize,
-    split_large: u1,
-) Plan {
-    val large_m: usize = (8 * size.high)::usize;
-    val large_n: usize = (8 * size.wide)::usize;
-    val large_k: usize = (2 * size.deep)::usize;
-    val small_m: usize = (4 * size.high)::usize;
-    val small_n: usize = (4 * size.wide)::usize;
-    val small_k: usize = (4 * size.deep)::usize;
-
-    val large_gx:    usize = ceil_div(cols, large_n);
-    val large_gy:    usize = ceil_div(rows, large_m);
-    val large_tiles: usize = batches * large_gx * large_gy;
-
-    val small_gx:    usize = ceil_div(cols, small_n);
-    val small_gy:    usize = ceil_div(rows, small_m);
-    val small_tiles: usize = batches * small_gx * small_gy;
-
-    if (batches == 0 || rows == 0 || cols == 0 || inner == 0) {
-        ret Plan{large: 0, splits: 1, gx: small_gx, gy: small_gy, chunk: inner};
-    }
-
-    var large_min: usize = SMALL_LIMIT;
-    if (split_large != 0) { large_min = LARGE_TILES; }
-    val use_large: u1 = can_large && rows > small_m && cols > small_n && large_tiles >= large_min;
-
-    if (use_large) {
-        if (split_large != 0 && !biased && large_tiles < SPLIT_TARGET) {
-            var wanted: usize = ceil_div(SPLIT_TARGET, large_tiles);
-            if (wanted > 8) { wanted = 8; }
-            val min_chunk: usize = 4 * large_k;
-            for (wanted > 1) {
-                if (inner >= wanted * min_chunk && fits_split(batches, wanted, rows, cols, max_z)) {
-                    val chunk:  usize = ceil_div(ceil_div(inner, wanted), large_k) * large_k;
-                    val actual: usize = ceil_div(inner, chunk);
-                    if (actual > 1) {
-                        ret Plan{large: 1, splits: actual, gx: large_gx, gy: large_gy, chunk: chunk};
-                    }
-                }
-                wanted = wanted - 1;
-            }
-        }
-        ret Plan{large: 1, splits: 1, gx: large_gx, gy: large_gy, chunk: inner};
-    }
-
-    ret small_split_plan(batches, rows, cols, inner, small_gx, small_gy, small_tiles, small_k, biased, max_z);
-}
-
-# choose tile size and split-K count for a packed cooperative-matrix product (PR 1 policy)
-pub fun packed_plan(
-    batches: usize,
-    rows: usize,
-    cols: usize,
-    inner: usize,
-    size: *Size,
-    can_large: u1,
-    biased: u1,
-    max_z: usize,
-) Plan {
-    val large_m: usize = (8 * size.high)::usize;
-    val large_n: usize = (8 * size.wide)::usize;
-    val small_m: usize = (4 * size.high)::usize;
-    val small_n: usize = (4 * size.wide)::usize;
-
-    val large_gx:    usize = ceil_div(cols, large_n);
-    val large_gy:    usize = ceil_div(rows, large_m);
-    val large_tiles: usize = batches * large_gx * large_gy;
-
-    val small_gx:    usize = ceil_div(cols, small_n);
-    val small_gy:    usize = ceil_div(rows, small_m);
-    val small_tiles: usize = batches * small_gx * small_gy;
-
-    if (batches == 0 || rows == 0 || cols == 0 || inner == 0) {
-        ret Plan{large: 0, splits: 1, gx: small_gx, gy: small_gy, chunk: inner};
-    }
-
-    val use_large: u1 = can_large && rows > small_m && cols > small_n && large_tiles >= LARGE_TILES;
-    if (use_large) {
-        ret Plan{large: 1, splits: 1, gx: large_gx, gy: large_gy, chunk: inner};
-    }
-
-    ret small_split_plan(batches, rows, cols, inner, small_gx, small_gy, small_tiles, P.GROUP::usize, biased, max_z);
+    ret Plan{large: 0, splits: 1, gx: small_gx, gy: small_gy, chunk: c.inner};
 }
 
 # bytes the shaders read at once, which a device may want aligned to as many
@@ -662,130 +583,55 @@ test packed_way__gates_size_alias_and_work {
 }
 
 #[testing]
-rec PlanCase {
-    batches:     usize;
-    rows:        usize;
-    cols:        usize;
-    inner:       usize;
-    size_idx:    usize;
-    can_large:   u1;
-    biased:      u1;
-    max_z:       usize;
-    split_large: u1;
-    want:        Plan;
+rec PlanRow {
+    rows:      usize;
+    cols:      usize;
+    inner:     usize;
+    size:      *Size;
+    biased:    u1;
+    groups:    u32;
+    large_min: usize;
+    step_k:    usize;
+    want:      Plan;
 }
 
-#[testing]
-fun plan_eq(a: Plan, b: Plan) u1 {
-    ret a.large == b.large && a.splits == b.splits && a.gx == b.gx && a.gy == b.gy && a.chunk == b.chunk;
-}
+test plan__chooses_tiles_and_splits {
+    var a:    B.Buffer = B.Buffer{dtype: B.DType.half{}};
+    var b:    B.Buffer = B.Buffer{dtype: B.DType.half{}};
+    var y:    B.Buffer = B.Buffer{dtype: B.DType.half{}};
+    var bias: B.Buffer = B.Buffer{dtype: B.DType.single{}};
+    var huge: Size     = Size{high: 128, wide: 64, deep: 16};
 
-test plan__matches_candidates_and_guards {
-    val max_z: usize       = 65535;
-    val cases: [_]PlanCase = [_]PlanCase{
-        # Candidate A (split_large = 0) on SIZES[0] (16x16x16)
-        PlanCase{batches: 1, rows: 512, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 0, want: Plan{large: 0, splits: 1, gx: 32, gy: 8, chunk: 2048}},
-        PlanCase{batches: 1, rows: 640, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 0, want: Plan{large: 0, splits: 1, gx: 32, gy: 10, chunk: 2048}},
-        PlanCase{batches: 1, rows: 768, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 0, want: Plan{large: 0, splits: 1, gx: 32, gy: 12, chunk: 2048}},
-        PlanCase{batches: 1, rows: 896, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 0, want: Plan{large: 0, splits: 1, gx: 32, gy: 14, chunk: 2048}},
-        PlanCase{batches: 1, rows: 1152, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 0, want: Plan{large: 0, splits: 1, gx: 32, gy: 18, chunk: 2048}},
-        PlanCase{batches: 1, rows: 1536, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 0, want: Plan{large: 0, splits: 1, gx: 32, gy: 24, chunk: 2048}},
-        PlanCase{batches: 1, rows: 512, cols: 8192, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 0, want: Plan{large: 0, splits: 1, gx: 128, gy: 8, chunk: 2048}},
-        PlanCase{batches: 1, rows: 512, cols: 2048, inner: 8192, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 0, want: Plan{large: 0, splits: 1, gx: 32, gy: 8, chunk: 8192}},
-        PlanCase{batches: 1, rows: 2048, cols: 4096, inner: 4096, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 0, want: Plan{large: 1, splits: 1, gx: 32, gy: 16, chunk: 4096}},
-        # Candidate B (split_large = 1) on SIZES[0] (16x16x16)
-        PlanCase{batches: 1, rows: 384, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 1, splits: 4, gx: 16, gy: 3, chunk: 512}},
-        PlanCase{batches: 1, rows: 512, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 1, splits: 3, gx: 16, gy: 4, chunk: 704}},
-        PlanCase{batches: 1, rows: 640, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 1, splits: 3, gx: 16, gy: 5, chunk: 704}},
-        PlanCase{batches: 1, rows: 768, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 1, splits: 2, gx: 16, gy: 6, chunk: 1024}},
-        PlanCase{batches: 1, rows: 896, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 1, splits: 2, gx: 16, gy: 7, chunk: 1024}},
-        PlanCase{batches: 1, rows: 1152, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 1, splits: 2, gx: 16, gy: 9, chunk: 1024}},
-        PlanCase{batches: 1, rows: 1536, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 1, splits: 1, gx: 16, gy: 12, chunk: 2048}},
-        PlanCase{batches: 1, rows: 512, cols: 8192, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 1, splits: 1, gx: 64, gy: 4, chunk: 2048}},
-        PlanCase{batches: 1, rows: 512, cols: 2048, inner: 8192, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 1, splits: 3, gx: 16, gy: 4, chunk: 2752}},
-        PlanCase{batches: 1, rows: 512, cols: 2048, inner: 400, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 1, splits: 3, gx: 16, gy: 4, chunk: 160}},
-        PlanCase{batches: 1, rows: 512, cols: 2048, inner: 256, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 1, splits: 2, gx: 16, gy: 4, chunk: 128}},
-        PlanCase{batches: 1, rows: 512, cols: 2048, inner: 128, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 1, splits: 1, gx: 16, gy: 4, chunk: 128}},
-        # Guards: biased, can_large, max_z, batches, zero dims
-        PlanCase{batches: 1, rows: 512, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 1, max_z: max_z, split_large: 1, want: Plan{large: 1, splits: 1, gx: 16, gy: 4, chunk: 2048}},
-        PlanCase{batches: 1, rows: 512, cols: 2048, inner: 2048, size_idx: 0, can_large: 0, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 0, splits: 1, gx: 32, gy: 8, chunk: 2048}},
-        PlanCase{batches: 1, rows: 512, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: 1, split_large: 1, want: Plan{large: 1, splits: 1, gx: 16, gy: 4, chunk: 2048}},
-        PlanCase{batches: 1, rows: 512, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: 2, split_large: 1, want: Plan{large: 1, splits: 2, gx: 16, gy: 4, chunk: 1024}},
-        PlanCase{batches: 2, rows: 512, cols: 1024, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: 2, split_large: 1, want: Plan{large: 1, splits: 1, gx: 8, gy: 4, chunk: 2048}},
-        PlanCase{batches: 2, rows: 512, cols: 1024, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 1, splits: 3, gx: 8, gy: 4, chunk: 704}},
-        PlanCase{batches: 0, rows: 512, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 0, splits: 1, gx: 32, gy: 8, chunk: 2048}},
-        PlanCase{batches: 1, rows: 0, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 0, splits: 1, gx: 32, gy: 0, chunk: 2048}},
-        PlanCase{batches: 1, rows: 512, cols: 0, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 0, splits: 1, gx: 0, gy: 8, chunk: 2048}},
-        PlanCase{batches: 1, rows: 512, cols: 2048, inner: 0, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 0, splits: 1, gx: 32, gy: 8, chunk: 0}},
-        # Non-16x16x16 geometry: SIZES[1] (16x8x16) and SIZES[2] (8x8x16)
-        PlanCase{batches: 1, rows: 512, cols: 1024, inner: 2048, size_idx: 1, can_large: 1, biased: 0, max_z: max_z, split_large: 0, want: Plan{large: 0, splits: 1, gx: 32, gy: 8, chunk: 2048}},
-        PlanCase{batches: 1, rows: 512, cols: 1024, inner: 2048, size_idx: 1, can_large: 1, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 1, splits: 3, gx: 16, gy: 4, chunk: 704}},
-        PlanCase{batches: 1, rows: 256, cols: 1024, inner: 2048, size_idx: 2, can_large: 1, biased: 0, max_z: max_z, split_large: 0, want: Plan{large: 0, splits: 1, gx: 32, gy: 8, chunk: 2048}},
-        PlanCase{batches: 1, rows: 256, cols: 1024, inner: 2048, size_idx: 2, can_large: 1, biased: 0, max_z: max_z, split_large: 1, want: Plan{large: 1, splits: 3, gx: 16, gy: 4, chunk: 704}}
+    val cases: [_]PlanRow = [_]PlanRow{
+        # small
+        PlanRow{rows: 512, cols: 2048, inner: 2048, size: ?SIZES[0], biased: 0, groups: L.LARGE_GROUPS, large_min: SMALL_LIMIT, step_k: 64, want: Plan{large: 0, splits: 1, gx: 32, gy: 8, chunk: 2048}},
+        # large
+        PlanRow{rows: 2048, cols: 4096, inner: 4096, size: ?SIZES[0], biased: 0, groups: L.LARGE_GROUPS, large_min: SMALL_LIMIT, step_k: 64, want: Plan{large: 1, splits: 1, gx: 32, gy: 16, chunk: 4096}},
+        # split
+        PlanRow{rows: 64, cols: 2048, inner: 2048, size: ?SIZES[0], biased: 0, groups: L.LARGE_GROUPS, large_min: SMALL_LIMIT, step_k: 64, want: Plan{large: 0, splits: 4, gx: 32, gy: 1, chunk: 512}},
+        # biased
+        PlanRow{rows: 64, cols: 2048, inner: 2048, size: ?SIZES[0], biased: 1, groups: L.LARGE_GROUPS, large_min: SMALL_LIMIT, step_k: 64, want: Plan{large: 0, splits: 1, gx: 32, gy: 1, chunk: 2048}},
+        # too large for SUMS (17 tiles: splits=2 fits 4,196,352 <= 8,388,608; splits=4 exceeds 8,392,704 > 8,388,608)
+        PlanRow{rows: 512, cols: 4098, inner: 4096, size: ?huge, biased: 0, groups: L.LARGE_GROUPS, large_min: SMALL_LIMIT, step_k: 64, want: Plan{large: 0, splits: 2, gx: 17, gy: 1, chunk: 2048}},
+        # device without large tiles
+        PlanRow{rows: 2048, cols: 4096, inner: 4096, size: ?SIZES[0], biased: 0, groups: L.SMALL_GROUPS, large_min: SMALL_LIMIT, step_k: 64, want: Plan{large: 0, splits: 1, gx: 64, gy: 32, chunk: 4096}},
+        # other matrix size (16x8x16)
+        PlanRow{rows: 512, cols: 1024, inner: 2048, size: ?SIZES[1], biased: 0, groups: L.LARGE_GROUPS, large_min: SMALL_LIMIT, step_k: 64, want: Plan{large: 0, splits: 1, gx: 32, gy: 8, chunk: 2048}},
+        # large kept (LARGE_TILES)
+        PlanRow{rows: 512, cols: 2048, inner: 2048, size: ?SIZES[0], biased: 0, groups: L.LARGE_GROUPS, large_min: LARGE_TILES, step_k: 32, want: Plan{large: 1, splits: 1, gx: 16, gy: 4, chunk: 2048}},
+        # packed small split (step_k = 32)
+        PlanRow{rows: 16, cols: 2048, inner: 400, size: ?SIZES[0], biased: 0, groups: L.LARGE_GROUPS, large_min: LARGE_TILES, step_k: 32, want: Plan{large: 0, splits: 2, gx: 32, gy: 1, chunk: 224}}
     };
+
     var i: usize = 0;
     for (i < $length_of(cases)) {
-        val c:   PlanCase = cases[i];
-        val got: Plan     = plan(c.batches, c.rows, c.cols, c.inner, ?SIZES[c.size_idx], c.can_large, c.biased, c.max_z, c.split_large);
-        if (!plan_eq(got, c.want)) { ret (i + 1)::i32; }
-        i = i + 1;
-    }
-
-    # Few-row / decode guardrails must match between Candidate A and Candidate B
-    val decode: [_]PlanCase = [_]PlanCase{
-        PlanCase{batches: 1, rows: 1, cols: 2048, inner: 2048, max_z: max_z, want: Plan{large: 0, splits: 4, gx: 32, gy: 1, chunk: 512}},
-        PlanCase{batches: 1, rows: 8, cols: 2048, inner: 2048, max_z: max_z, want: Plan{large: 0, splits: 4, gx: 32, gy: 1, chunk: 512}},
-        PlanCase{batches: 1, rows: 32, cols: 2048, inner: 2048, max_z: max_z, want: Plan{large: 0, splits: 4, gx: 32, gy: 1, chunk: 512}},
-        PlanCase{batches: 1, rows: 64, cols: 2048, inner: 2048, max_z: max_z, want: Plan{large: 0, splits: 4, gx: 32, gy: 1, chunk: 512}},
-        PlanCase{batches: 1, rows: 128, cols: 2048, inner: 2048, max_z: max_z, want: Plan{large: 0, splits: 2, gx: 32, gy: 2, chunk: 1024}}
-    };
-    var j: usize = 0;
-    for (j < $length_of(decode)) {
-        val d:  PlanCase = decode[j];
-        val pa: Plan     = plan(d.batches, d.rows, d.cols, d.inner, ?SIZES[0], 1, 0, d.max_z, 0);
-        val pb: Plan     = plan(d.batches, d.rows, d.cols, d.inner, ?SIZES[0], 1, 0, d.max_z, 1);
-        if (!plan_eq(pa, d.want)) { ret (100 + j * 2)::i32; }
-        if (!plan_eq(pb, d.want)) { ret (101 + j * 2)::i32; }
-        j = j + 1;
-    }
-
-    # Switch constant selects either Candidate A or Candidate B
-    val active: Plan = plan(1, 512, 2048, 2048, ?SIZES[0], 1, 0, max_z, SPLIT_LARGE);
-    if (SPLIT_LARGE == 0) {
-        if (!plan_eq(active, Plan{large: 0, splits: 1, gx: 32, gy: 8, chunk: 2048})) { ret 115; }
-    }
-    or {
-        if (!plan_eq(active, Plan{large: 1, splits: 3, gx: 16, gy: 4, chunk: 704})) { ret 116; }
-    }
-
-    # Direct SUMS and max_z boundary checks on fits_split
-    if (!fits_split(1, 2, 2048, 2048, max_z)) { ret 120; }
-    if (fits_split(1, 3, 2048, 2048, max_z))  { ret 121; }
-    if (!fits_split(2, 2, 2048, 1024, max_z)) { ret 122; }
-    if (fits_split(2, 2, 2048, 1025, max_z))  { ret 123; }
-    if (fits_split(1, 0, 512, 512, max_z))    { ret 124; }
-    if (fits_split(0, 1, 512, 512, max_z))    { ret 125; }
-    if (fits_split(2, 2, 512, 512, 3))        { ret 126; }
-    ret 0;
-}
-
-test packed_plan__preserves_pr1_behavior {
-    val max_z: usize       = 65535;
-    val cases: [_]PlanCase = [_]PlanCase{
-        PlanCase{batches: 1, rows: 384, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, want: Plan{large: 1, splits: 1, gx: 16, gy: 3, chunk: 2048}},
-        PlanCase{batches: 1, rows: 512, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, want: Plan{large: 1, splits: 1, gx: 16, gy: 4, chunk: 2048}},
-        PlanCase{batches: 1, rows: 512, cols: 2048, inner: 2048, size_idx: 0, can_large: 0, biased: 0, max_z: max_z, want: Plan{large: 0, splits: 1, gx: 32, gy: 8, chunk: 2048}},
-        PlanCase{batches: 1, rows: 128, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, want: Plan{large: 0, splits: 2, gx: 32, gy: 2, chunk: 1024}},
-        PlanCase{batches: 1, rows: 16, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, want: Plan{large: 0, splits: 4, gx: 32, gy: 1, chunk: 512}},
-        PlanCase{batches: 1, rows: 16, cols: 2048, inner: 400, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, want: Plan{large: 0, splits: 2, gx: 32, gy: 1, chunk: 224}},
-        PlanCase{batches: 1, rows: 16, cols: 2048, inner: 2048, size_idx: 0, can_large: 1, biased: 1, max_z: max_z, want: Plan{large: 0, splits: 1, gx: 32, gy: 1, chunk: 2048}},
-        PlanCase{batches: 1, rows: 16, cols: 2048, inner: 0, size_idx: 0, can_large: 1, biased: 0, max_z: max_z, want: Plan{large: 0, splits: 1, gx: 32, gy: 1, chunk: 0}}
-    };
-    var i: usize = 0;
-    for (i < $length_of(cases)) {
-        val c:   PlanCase = cases[i];
-        val got: Plan     = packed_plan(c.batches, c.rows, c.cols, c.inner, ?SIZES[c.size_idx], c.can_large, c.biased, c.max_z);
-        if (!plan_eq(got, c.want)) { ret (i + 1)::i32; }
+        val c:   PlanRow   = cases[i];
+        var cmd: B.Command = dense(?a, ?b, ?y, c.rows, c.inner, c.cols);
+        if (c.biased) { cmd.bias.buffer = ?bias; }
+        val got: Plan = plan(?cmd, c.size, c.groups, 65535, c.large_min, c.step_k);
+        if (got.large != c.want.large || got.splits != c.want.splits || got.gx != c.want.gx || got.gy != c.want.gy || got.chunk != c.want.chunk) {
+            ret (i + 1)::i32;
+        }
         i = i + 1;
     }
     ret 0;
