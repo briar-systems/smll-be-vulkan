@@ -22,6 +22,7 @@ Source: [`src/paged_attention.mach`](../../src/paged_attention.mach)
 ### attend
 
 ```mach
+#[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(128, 1, 1)]
 pub fun attend()
@@ -30,6 +31,7 @@ pub fun attend()
 ### combine
 
 ```mach
+#[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(128, 1, 1)]
 pub fun combine()

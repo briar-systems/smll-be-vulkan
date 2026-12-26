@@ -1,6 +1,6 @@
 [project]
 id = "smll_be_vk"
-version = "0.14.0"
+version = "0.15.0"
 mach = "^8.24.10"
 src = "src"
 work = "out/{target.name}/{profile.name}"
@@ -231,8 +231,8 @@ pin = "e0f0c11ebc45d0d873631be79ccfefc2a09d21bf"
 
 [dep.smll]
 git = "https://github.com/briar-systems/smll"
-version = "^0.14.0"
-pin = "92a5e10c22b47768828995a61f8c8522576f4e74"
+version = "^0.15.0"
+pin = "7e02dbcc49202f61a7dfb87b7dd4fd7658e4ac5c"
 
 [dep.vk]
 git = "https://github.com/briar-systems/mach-vk"

@@ -9,6 +9,13 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-26
+
+### Changed
+
+- The backend moves to SMLL 0.15, whose training steps take up to 29% less time on this backend.
+- The kernels of single products and of paged attention are written with loops over their lanes, with the same results ([#78](https://github.com/briar-systems/smll-be-vulkan/issues/78), [#83](https://github.com/briar-systems/smll-be-vulkan/issues/83)).
+
 ## [0.14.0] - 2026-12-26
 
 SMLL 0.14 and this package need Mach 8.24.10 or newer in the 8 series.
