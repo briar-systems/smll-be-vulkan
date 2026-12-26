@@ -1,0 +1,162 @@
+# shared bindings and operand helpers for fused forward SDPA compute shaders
+
+use shader.atomic;
+use shader.sync;
+use L: smll_be_vk.layout;
+use O: smll_be_vk.operand;
+
+val WORKGROUP:              u32 = 2;
+val SHARED_ACQUIRE_RELEASE: u32 = 0x108;
+
+pub val NEG_INF: u32 = 0xff800000;
+
+# 32-bit word view of a storage buffer
+pub rec Words {
+    values: []u32;
+}
+
+# 128-bit vector view of a storage buffer
+pub rec Quads {
+    values: []u32x4;
+}
+
+# 16-bit element view of a storage buffer
+pub rec Elements {
+    data: []u16;
+}
+
+#[gpu.storage(0, 0, "readonly")]
+pub var q_buf:   Words;
+#[gpu.storage(0, 0, "readonly")]
+pub var q_quads: Quads;
+#[gpu.storage(0, 0, "readonly")]
+pub var q_u16:   Elements;
+
+#[gpu.storage(0, 1, "readonly")]
+pub var k_buf:   Words;
+#[gpu.storage(0, 1, "readonly")]
+pub var k_quads: Quads;
+#[gpu.storage(0, 1, "readonly")]
+pub var k_u16:   Elements;
+
+#[gpu.storage(0, 2, "readonly")]
+pub var v_buf:   Words;
+#[gpu.storage(0, 2, "readonly")]
+pub var v_quads: Quads;
+#[gpu.storage(0, 2, "readonly")]
+pub var v_u16:   Elements;
+
+#[gpu.storage(0, 3)]
+pub var y_buf:   Words;
+#[gpu.storage(0, 3)]
+pub var y_quads: Quads;
+
+# split-K partial accumulator scratch buffer
+#[gpu.storage(0, 4)]
+pub var scratch_buf: Words;
+
+#[gpu.uniform(0, 5)]
+pub var p: L.Sdpa;
+
+#[gpu.builtin("workgroup_id")]
+pub var group:  u32x3;
+#[gpu.builtin("num_workgroups")]
+pub var groups: u32x3;
+#[gpu.builtin("local_invocation_index")]
+pub var lane:   u32;
+
+#[intrinsic("spirv", "core", "OpControlBarrier")]
+fun control_barrier(execution: u32, memory: u32, semantics: u32);
+
+# workgroup execution and shared-memory barrier
+pub fun sdpa_barrier() {
+    control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+}
+
+# storage code and alias bit for one SDPA slot
+#[relax("float-contract")]
+pub fun slot_bits(slot: u32) u32 {
+    ret (p.types >> (slot * L.TYPE_WIDTH)) & (L.TYPE_MASK | L.ALIASED);
+}
+
+# storage code for one SDPA slot
+#[relax("float-contract")]
+pub fun slot_code(slot: u32) u32 {
+    ret slot_bits(slot) & L.TYPE_MASK;
+}
+
+#[relax("float-contract")]
+fun word(slot: u32, i: u32) u32 {
+    if (slot == L.SDPA_Q) { ret q_buf.values[i]; }
+    if (slot == L.SDPA_K) { ret k_buf.values[i]; }
+    if (slot == L.SDPA_V) { ret v_buf.values[i]; }
+    ret y_buf.values[i];
+}
+
+#[relax("float-contract")]
+fun shared_word(slot: u32, i: u32) u32 {
+    if (slot == L.SDPA_Y)                   { ret atomic.atomic_load_u32(?y_buf.values[i], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED); }
+    if ((slot_bits(slot) & L.ALIASED) == 0) { ret word(slot, i); }
+    if (slot == L.SDPA_Q)                   { ret atomic.atomic_load_u32(?q_buf.values[i], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED); }
+    if (slot == L.SDPA_K)                   { ret atomic.atomic_load_u32(?k_buf.values[i], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED); }
+    ret atomic.atomic_load_u32(?v_buf.values[i], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED);
+}
+
+# load element i of an SDPA operand as f32
+#[relax("float-contract")]
+pub fun sdpa_read(slot: u32, i: u32) f32 {
+    val code: u32 = slot_code(slot);
+    if (code == L.SINGLE) { ret word(slot, i):~f32; }
+
+    val half: u32 = (shared_word(slot, i >> 1) >> ((i & 1) * O.HALF_BITS)) & O.HALF_MASK;
+    if (code == L.HALF) { ret O.widen(half); }
+    ret (half << O.HALF_BITS):~f32;
+}
+
+#[relax("float-contract")]
+fun put_16(i: u32, h: u32) {
+    val shift: u32 = (i & 1) * O.HALF_BITS;
+    atomic.atomic_and_u32(?y_buf.values[i >> 1], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED, ~(O.HALF_MASK << shift));
+    atomic.atomic_or_u32(?y_buf.values[i >> 1], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED, h << shift);
+}
+
+# scale, optional blend, and store one f32 value to output element i
+#[relax("float-contract")]
+pub fun sdpa_store(i: u32, value: f32) {
+    var out: f32 = p.alpha * value;
+    if (p.beta != 0.0) { out = out + p.beta * sdpa_read(L.SDPA_Y, i); }
+
+    val code: u32 = slot_code(L.SDPA_Y);
+    if (code == L.SINGLE) { y_buf.values[i] = out:~u32; }
+    or (code == L.HALF)   { put_16(i, O.half(out)); }
+    or                    { put_16(i, O.bfloat(out)); }
+}
+
+#[relax("float-contract")]
+fun blend(i: u32, value: f32) f32 {
+    if (p.beta == 0.0) { ret p.alpha * value; }
+    ret p.alpha * value + p.beta * sdpa_read(L.SDPA_Y, i);
+}
+
+# store two neighbouring outputs starting at even index i for 16-bit outputs or any aligned pair
+#[relax("float-contract")]
+pub fun sdpa_store_pair(i: u32, first: f32, second: f32) {
+    val x:    f32 = blend(i, first);
+    val y:    f32 = blend(i + 1, second);
+    val code: u32 = slot_code(L.SDPA_Y);
+    if (code == L.SINGLE) {
+        y_buf.values[i]     = x:~u32;
+        y_buf.values[i + 1] = y:~u32;
+    }
+    or (code == L.HALF) { y_buf.values[i >> 1] = O.half(x) | (O.half(y) << O.HALF_BITS); }
+    or                  { y_buf.values[i >> 1] = O.bfloat(x) | (O.bfloat(y) << O.HALF_BITS); }
+}
+
+# visible key prefix count for query row r
+#[relax("float-contract")]
+pub fun row_visible(row: u32) u32 {
+    if (row >= p.d2) { ret 0; }
+    val v: u32 = p.visible + row;
+    if (v > p.inner) { ret p.inner; }
+    ret v;
+}

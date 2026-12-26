@@ -191,6 +191,15 @@ pub val Q4_MIN: u32 = 41;  # product with packed asymmetric four-bit weights (sc
 
 pub val ROTATE: u32 = 42;  # paired rotary turn of each element and its partner a step away
 
+pub val SDPA: u32 = 43;  # fused scaled dot-product attention
+
+pub val SDPA_Q: u32 = 0;  # query binding in Sdpa.types
+pub val SDPA_K: u32 = 1;  # key binding in Sdpa.types
+pub val SDPA_V: u32 = 2;  # value binding in Sdpa.types
+pub val SDPA_Y: u32 = 3;  # output binding in Sdpa.types
+
+pub val SDPA_CAUSAL: u32 = 2;  # rows grow monotonically visible within keys
+
 pub val ELEMENT: u32 = 0;  # one invocation per output element
 pub val GROUPED: u32 = 1;  # one workgroup per output and inner chunk
 pub val ROW:     u32 = 2;  # one workgroup per dense row
@@ -522,4 +531,81 @@ pub rec Combine {
     splits:     u32;
     out_offset: u32;
     out_code:   u32;
+}
+
+# uniform block of fused forward scaled dot-product attention over 4-D strided tensors
+# ---
+# d0:         batch count
+# d1:         query head count
+# d2:         query row count
+# d3:         value depth
+# inner:      key count
+# depth:      query and key depth
+# visible:    visible keys for query row zero
+# group:      query heads per key/value head
+# types:      storage code (plus ALIASED bit) of each operand at its slot shift
+# flags:      option bitmask (SDPA_CAUSAL)
+# scale:      softmax score scale factor
+# scale_log2: scale divided by ln(2) for exp2 evaluation
+# alpha:      output multiplier
+# beta:       prior output multiplier
+# q:          query offset
+# q0:         query batch stride
+# q1:         query head stride
+# q2:         query row stride
+# q3:         query depth stride
+# k:          key offset
+# k0:         key batch stride
+# k1:         key head stride
+# k2:         key row stride
+# k3:         key depth stride
+# v:          value offset
+# v0:         value batch stride
+# v1:         value head stride
+# v2:         value row stride
+# v3:         value depth stride
+# y:          output offset
+# y0:         output batch stride
+# y1:         output head stride
+# y2:         output row stride
+# y3:         output depth stride
+# splits:     split-K partitions for short-query decode (1 when direct)
+# g_tile:     query heads grouped per decode workgroup
+pub rec Sdpa {
+    d0:         u32;
+    d1:         u32;
+    d2:         u32;
+    d3:         u32;
+    inner:      u32;
+    depth:      u32;
+    visible:    u32;
+    group:      u32;
+    types:      u32;
+    flags:      u32;
+    scale:      f32;
+    scale_log2: f32;
+    alpha:      f32;
+    beta:       f32;
+    q:          u32;
+    q0:         u32;
+    q1:         u32;
+    q2:         u32;
+    q3:         u32;
+    k:          u32;
+    k0:         u32;
+    k1:         u32;
+    k2:         u32;
+    k3:         u32;
+    v:          u32;
+    v0:         u32;
+    v1:         u32;
+    v2:         u32;
+    v3:         u32;
+    y:          u32;
+    y0:         u32;
+    y1:         u32;
+    y2:         u32;
+    y3:         u32;
+    splits:     u32;
+    g_tile:     u32;
 }

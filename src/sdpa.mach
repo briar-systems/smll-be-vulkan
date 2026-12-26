@@ -1,0 +1,584 @@
+# Vulkan 1.1 split-K GQA-4 warp-per-key FlashDecoding SDPA kernels
+
+use shader.math;
+use L: smll_be_vk.layout;
+use C: smll_be_vk.sdpa_common;
+use smll_be_vk.sdpa_common.group;
+use smll_be_vk.sdpa_common.lane;
+use smll_be_vk.sdpa_common.p;
+
+val WARP:                   u32 = 32;
+val WORKGROUP:              u32 = 2;
+val SHARED_ACQUIRE_RELEASE: u32 = 0x108;
+
+#[intrinsic("spirv", "core", "OpControlBarrier")]
+fun control_barrier(execution: u32, memory: u32, semantics: u32);
+
+#[gpu.shared]
+var sh_red: [256]f32x4;
+#[gpu.shared]
+var sh_out: [128]f32x4;
+#[gpu.shared]
+var sh_ml:  [8]f32;
+
+#[relax("float-contract")]
+fun read_scalar(slot: u32, f32_ok: u1, off: u32, cond: u1) f32 {
+    if (!cond) { ret 0.0; }
+    if (f32_ok) {
+        if (slot == L.SDPA_Q) { ret C.q_buf.values[off]:~f32; }
+        if (slot == L.SDPA_K) { ret C.k_buf.values[off]:~f32; }
+        ret C.v_buf.values[off]:~f32;
+    }
+    ret C.sdpa_read(slot, off);
+}
+
+# split-K warp-per-key FlashDecoding sharing KV loads across up to 4 GQA query heads per workgroup
+#[relax("float-contract")]
+fun decode_run($chunks: u32) {
+    val split_id: u32 = group[0];
+    val qg:       u32 = group[1];
+    val br:       u32 = group[2];
+    if (split_id >= p.splits || br >= p.d0 * p.d2) { ret; }
+
+    val b:          u32 = br / p.d2;
+    val r:          u32 = br % p.d2;
+    val g_tile:     u32 = p.g_tile;
+    val sub_groups: u32 = (p.group + g_tile - 1) / g_tile;
+    val kh:         u32 = qg / sub_groups;
+    val sg_idx:     u32 = qg % sub_groups;
+    if (kh >= p.d1 / p.group) { ret; }
+
+    val h0:    u32 = kh * p.group + sg_idx * g_tile;
+    val g_end: u32 = kh * p.group + p.group;
+    var g_cnt: u32 = g_tile;
+    if (h0 + g_cnt > g_end) { g_cnt = g_end - h0; }
+
+    val g:  u32 = lane >> 5;
+    val t:  u32 = lane & (WARP - 1);
+    val d0: u32 = t;
+    val d1: u32 = t + WARP;
+    val d2: u32 = t + 2 * WARP;
+    val d3: u32 = t + 3 * WARP;
+
+    val q_off0: u32 = p.q + b * p.q0 + h0 * p.q1 + r * p.q2;
+    val k_base: u32 = p.k + b * p.k0 + kh * p.k1;
+    val v_base: u32 = p.v + b * p.v0 + kh * p.v1;
+    val y_off0: u32 = p.y + b * p.y0 + h0 * p.y1 + r * p.y2;
+
+    val q_f32: u1 = C.slot_code(L.SDPA_Q) == L.SINGLE;
+    val k_f32: u1 = C.slot_code(L.SDPA_K) == L.SINGLE;
+    val v_f32: u1 = C.slot_code(L.SDPA_V) == L.SINGLE;
+    val y_f32: u1 = C.slot_code(L.SDPA_Y) == L.SINGLE;
+
+    val s_l2: f32 = p.scale_log2;
+    val q0_0: f32 = read_scalar(L.SDPA_Q, q_f32, q_off0 + d0, d0 < p.depth) * s_l2;
+    val q0_1: f32 = read_scalar(L.SDPA_Q, q_f32, q_off0 + d1, d1 < p.depth) * s_l2;
+    var q0_2: f32 = 0.0;
+    var q0_3: f32 = 0.0;
+    $if (chunks > 1) {
+        q0_2 = read_scalar(L.SDPA_Q, q_f32, q_off0 + d2, d2 < p.depth) * s_l2;
+        q0_3 = read_scalar(L.SDPA_Q, q_f32, q_off0 + d3, d3 < p.depth) * s_l2;
+    }
+
+    var q1_0: f32 = 0.0;
+    var q1_1: f32 = 0.0;
+    var q1_2: f32 = 0.0;
+    var q1_3: f32 = 0.0;
+    if (g_cnt > 1) {
+        q1_0 = read_scalar(L.SDPA_Q, q_f32, q_off0 + p.q1 + d0, d0 < p.depth) * s_l2;
+        q1_1 = read_scalar(L.SDPA_Q, q_f32, q_off0 + p.q1 + d1, d1 < p.depth) * s_l2;
+        $if (chunks > 1) {
+            q1_2 = read_scalar(L.SDPA_Q, q_f32, q_off0 + p.q1 + d2, d2 < p.depth) * s_l2;
+            q1_3 = read_scalar(L.SDPA_Q, q_f32, q_off0 + p.q1 + d3, d3 < p.depth) * s_l2;
+        }
+    }
+
+    var q2_0: f32 = 0.0;
+    var q2_1: f32 = 0.0;
+    var q2_2: f32 = 0.0;
+    var q2_3: f32 = 0.0;
+    if (g_cnt > 2) {
+        q2_0 = read_scalar(L.SDPA_Q, q_f32, q_off0 + 2 * p.q1 + d0, d0 < p.depth) * s_l2;
+        q2_1 = read_scalar(L.SDPA_Q, q_f32, q_off0 + 2 * p.q1 + d1, d1 < p.depth) * s_l2;
+        $if (chunks > 1) {
+            q2_2 = read_scalar(L.SDPA_Q, q_f32, q_off0 + 2 * p.q1 + d2, d2 < p.depth) * s_l2;
+            q2_3 = read_scalar(L.SDPA_Q, q_f32, q_off0 + 2 * p.q1 + d3, d3 < p.depth) * s_l2;
+        }
+    }
+
+    var q3_0: f32 = 0.0;
+    var q3_1: f32 = 0.0;
+    var q3_2: f32 = 0.0;
+    var q3_3: f32 = 0.0;
+    if (g_cnt > 3) {
+        q3_0 = read_scalar(L.SDPA_Q, q_f32, q_off0 + 3 * p.q1 + d0, d0 < p.depth) * s_l2;
+        q3_1 = read_scalar(L.SDPA_Q, q_f32, q_off0 + 3 * p.q1 + d1, d1 < p.depth) * s_l2;
+        $if (chunks > 1) {
+            q3_2 = read_scalar(L.SDPA_Q, q_f32, q_off0 + 3 * p.q1 + d2, d2 < p.depth) * s_l2;
+            q3_3 = read_scalar(L.SDPA_Q, q_f32, q_off0 + 3 * p.q1 + d3, d3 < p.depth) * s_l2;
+        }
+    }
+
+    val vis:       u32 = C.row_visible(r);
+    val per_split: u32 = (vis + p.splits - 1) / p.splits;
+    val k_start:   u32 = split_id * per_split;
+    var k_end:     u32 = k_start + per_split;
+    if (k_end > vis) { k_end = vis; }
+
+    val neg_inf: f32 = C.NEG_INF:~f32;
+    var m0:      f32 = neg_inf;
+    var m1:      f32 = neg_inf;
+    var m2:      f32 = neg_inf;
+    var m3:      f32 = neg_inf;
+    var l0:      f32 = 0.0;
+    var l1:      f32 = 0.0;
+    var l2:      f32 = 0.0;
+    var l3:      f32 = 0.0;
+
+    var o0_0: f32 = 0.0;
+    var o0_1: f32 = 0.0;
+    var o0_2: f32 = 0.0;
+    var o0_3: f32 = 0.0;
+    var o1_0: f32 = 0.0;
+    var o1_1: f32 = 0.0;
+    var o1_2: f32 = 0.0;
+    var o1_3: f32 = 0.0;
+    var o2_0: f32 = 0.0;
+    var o2_1: f32 = 0.0;
+    var o2_2: f32 = 0.0;
+    var o2_3: f32 = 0.0;
+    var o3_0: f32 = 0.0;
+    var o3_1: f32 = 0.0;
+    var o3_2: f32 = 0.0;
+    var o3_3: f32 = 0.0;
+
+    var fast_k: u1 = k_f32 && p.depth == 64;
+    var fast_v: u1 = v_f32 && p.d3 == 64;
+    $if (chunks > 1) {
+        fast_k = k_f32 && p.depth == 128;
+        fast_v = v_f32 && p.d3 == 128;
+    }
+
+    var buf: u32 = 0;
+    var kc:  u32 = k_start;
+    for (kc < k_end) {
+        val k:      u32 = kc + g;
+        val active: u1  = k < k_end;
+        var p0:     f32 = 0.0;
+        var p1:     f32 = 0.0;
+        var p2:     f32 = 0.0;
+        var p3:     f32 = 0.0;
+
+        if (active) {
+            val k_row: u32 = k_base + k * p.k2;
+            var k0:    f32 = 0.0;
+            var k1:    f32 = 0.0;
+            var k2:    f32 = 0.0;
+            var k3:    f32 = 0.0;
+            if (fast_k) {
+                k0 = C.k_buf.values[k_row + d0]:~f32;
+                k1 = C.k_buf.values[k_row + d1]:~f32;
+                $if (chunks > 1) {
+                    k2 = C.k_buf.values[k_row + d2]:~f32;
+                    k3 = C.k_buf.values[k_row + d3]:~f32;
+                }
+            }
+            or (k_f32) {
+                if (d0 < p.depth) { k0 = C.k_buf.values[k_row + d0]:~f32; }
+                if (d1 < p.depth) { k1 = C.k_buf.values[k_row + d1]:~f32; }
+                $if (chunks > 1) {
+                    if (d2 < p.depth) { k2 = C.k_buf.values[k_row + d2]:~f32; }
+                    if (d3 < p.depth) { k3 = C.k_buf.values[k_row + d3]:~f32; }
+                }
+            }
+            or {
+                if (d0 < p.depth) { k0 = C.sdpa_read(L.SDPA_K, k_row + d0); }
+                if (d1 < p.depth) { k1 = C.sdpa_read(L.SDPA_K, k_row + d1); }
+                $if (chunks > 1) {
+                    if (d2 < p.depth) { k2 = C.sdpa_read(L.SDPA_K, k_row + d2); }
+                    if (d3 < p.depth) { k3 = C.sdpa_read(L.SDPA_K, k_row + d3); }
+                }
+            }
+
+            p0 = q0_0 * k0 + q0_1 * k1;
+            $if (chunks > 1) { p0 = p0 + q0_2 * k2 + q0_3 * k3; }
+            if (g_cnt > 1) {
+                p1 = q1_0 * k0 + q1_1 * k1;
+                $if (chunks > 1) { p1 = p1 + q1_2 * k2 + q1_3 * k3; }
+            }
+            if (g_cnt > 2) {
+                p2 = q2_0 * k0 + q2_1 * k1;
+                $if (chunks > 1) { p2 = p2 + q2_2 * k2 + q2_3 * k3; }
+            }
+            if (g_cnt > 3) {
+                p3 = q3_0 * k0 + q3_1 * k1;
+                $if (chunks > 1) { p3 = p3 + q3_2 * k2 + q3_3 * k3; }
+            }
+        }
+
+        val rb: u32 = buf * 128 + g * WARP;
+        sh_red[rb + t] = f32x4{p0, p1, p2, p3};
+        control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+        if (t < 8) { sh_red[rb + t] = sh_red[rb + t] + sh_red[rb + t + 8] + sh_red[rb + t + 16] + sh_red[rb + t + 24]; }
+        control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+
+        if (active) {
+            val sc: f32x4 = ((sh_red[rb] + sh_red[rb + 1]) + (sh_red[rb + 2] + sh_red[rb + 3])) +
+                ((sh_red[rb + 4] + sh_red[rb + 5]) + (sh_red[rb + 6] + sh_red[rb + 7]));
+
+            val v_row: u32 = v_base + k * p.v2;
+            var v0:    f32 = 0.0;
+            var v1:    f32 = 0.0;
+            var v2:    f32 = 0.0;
+            var v3:    f32 = 0.0;
+            if (fast_v) {
+                v0 = C.v_buf.values[v_row + d0]:~f32;
+                v1 = C.v_buf.values[v_row + d1]:~f32;
+                $if (chunks > 1) {
+                    v2 = C.v_buf.values[v_row + d2]:~f32;
+                    v3 = C.v_buf.values[v_row + d3]:~f32;
+                }
+            }
+            or (v_f32) {
+                if (d0 < p.d3) { v0 = C.v_buf.values[v_row + d0]:~f32; }
+                if (d1 < p.d3) { v1 = C.v_buf.values[v_row + d1]:~f32; }
+                $if (chunks > 1) {
+                    if (d2 < p.d3) { v2 = C.v_buf.values[v_row + d2]:~f32; }
+                    if (d3 < p.d3) { v3 = C.v_buf.values[v_row + d3]:~f32; }
+                }
+            }
+            or {
+                if (d0 < p.d3) { v0 = C.sdpa_read(L.SDPA_V, v_row + d0); }
+                if (d1 < p.d3) { v1 = C.sdpa_read(L.SDPA_V, v_row + d1); }
+                $if (chunks > 1) {
+                    if (d2 < p.d3) { v2 = C.sdpa_read(L.SDPA_V, v_row + d2); }
+                    if (d3 < p.d3) { v3 = C.sdpa_read(L.SDPA_V, v_row + d3); }
+                }
+            }
+
+            val s0: f32 = sc[0];
+            if (s0:~u32 != C.NEG_INF) {
+                if (l0 == 0.0) {
+                    m0   = s0;
+                    l0   = 1.0;
+                    o0_0 = v0;
+                    o0_1 = v1;
+                    $if (chunks > 1) {
+                        o0_2 = v2;
+                        o0_3 = v3;
+                    }
+                }
+                or (s0 > m0) {
+                    val rs: f32 = math.exp2(m0 - s0);
+                    m0   = s0;
+                    l0   = l0 * rs + 1.0;
+                    o0_0 = o0_0 * rs + v0;
+                    o0_1 = o0_1 * rs + v1;
+                    $if (chunks > 1) {
+                        o0_2 = o0_2 * rs + v2;
+                        o0_3 = o0_3 * rs + v3;
+                    }
+                }
+                or {
+                    val w: f32 = math.exp2(s0 - m0);
+                    l0   = l0 + w;
+                    o0_0 = o0_0 + w * v0;
+                    o0_1 = o0_1 + w * v1;
+                    $if (chunks > 1) {
+                        o0_2 = o0_2 + w * v2;
+                        o0_3 = o0_3 + w * v3;
+                    }
+                }
+            }
+
+            if (g_cnt > 1) {
+                val s1: f32 = sc[1];
+                if (s1:~u32 != C.NEG_INF) {
+                    if (l1 == 0.0) {
+                        m1   = s1;
+                        l1   = 1.0;
+                        o1_0 = v0;
+                        o1_1 = v1;
+                        $if (chunks > 1) {
+                            o1_2 = v2;
+                            o1_3 = v3;
+                        }
+                    }
+                    or (s1 > m1) {
+                        val rs: f32 = math.exp2(m1 - s1);
+                        m1   = s1;
+                        l1   = l1 * rs + 1.0;
+                        o1_0 = o1_0 * rs + v0;
+                        o1_1 = o1_1 * rs + v1;
+                        $if (chunks > 1) {
+                            o1_2 = o1_2 * rs + v2;
+                            o1_3 = o1_3 * rs + v3;
+                        }
+                    }
+                    or {
+                        val w: f32 = math.exp2(s1 - m1);
+                        l1   = l1 + w;
+                        o1_0 = o1_0 + w * v0;
+                        o1_1 = o1_1 + w * v1;
+                        $if (chunks > 1) {
+                            o1_2 = o1_2 + w * v2;
+                            o1_3 = o1_3 + w * v3;
+                        }
+                    }
+                }
+            }
+
+            if (g_cnt > 2) {
+                val s2: f32 = sc[2];
+                if (s2:~u32 != C.NEG_INF) {
+                    if (l2 == 0.0) {
+                        m2   = s2;
+                        l2   = 1.0;
+                        o2_0 = v0;
+                        o2_1 = v1;
+                        $if (chunks > 1) {
+                            o2_2 = v2;
+                            o2_3 = v3;
+                        }
+                    }
+                    or (s2 > m2) {
+                        val rs: f32 = math.exp2(m2 - s2);
+                        m2   = s2;
+                        l2   = l2 * rs + 1.0;
+                        o2_0 = o2_0 * rs + v0;
+                        o2_1 = o2_1 * rs + v1;
+                        $if (chunks > 1) {
+                            o2_2 = o2_2 * rs + v2;
+                            o2_3 = o2_3 * rs + v3;
+                        }
+                    }
+                    or {
+                        val w: f32 = math.exp2(s2 - m2);
+                        l2   = l2 + w;
+                        o2_0 = o2_0 + w * v0;
+                        o2_1 = o2_1 + w * v1;
+                        $if (chunks > 1) {
+                            o2_2 = o2_2 + w * v2;
+                            o2_3 = o2_3 + w * v3;
+                        }
+                    }
+                }
+            }
+
+            if (g_cnt > 3) {
+                val s3: f32 = sc[3];
+                if (s3:~u32 != C.NEG_INF) {
+                    if (l3 == 0.0) {
+                        m3   = s3;
+                        l3   = 1.0;
+                        o3_0 = v0;
+                        o3_1 = v1;
+                        $if (chunks > 1) {
+                            o3_2 = v2;
+                            o3_3 = v3;
+                        }
+                    }
+                    or (s3 > m3) {
+                        val rs: f32 = math.exp2(m3 - s3);
+                        m3   = s3;
+                        l3   = l3 * rs + 1.0;
+                        o3_0 = o3_0 * rs + v0;
+                        o3_1 = o3_1 * rs + v1;
+                        $if (chunks > 1) {
+                            o3_2 = o3_2 * rs + v2;
+                            o3_3 = o3_3 * rs + v3;
+                        }
+                    }
+                    or {
+                        val w: f32 = math.exp2(s3 - m3);
+                        l3   = l3 + w;
+                        o3_0 = o3_0 + w * v0;
+                        o3_1 = o3_1 + w * v1;
+                        $if (chunks > 1) {
+                            o3_2 = o3_2 + w * v2;
+                            o3_3 = o3_3 + w * v3;
+                        }
+                    }
+                }
+            }
+        }
+        buf = buf ^ 1;
+        kc  = kc + 4;
+    }
+
+    val p_stride: u32 = p.d3 + 2;
+    var hi:       u32 = 0;
+    for (hi < g_cnt) {
+        var m_hi: f32   = m0;
+        var l_hi: f32   = l0;
+        var o_v:  f32x4 = f32x4{o0_0, o0_1, o0_2, o0_3};
+        if (hi == 1) {
+            m_hi = m1;
+            l_hi = l1;
+            o_v  = f32x4{o1_0, o1_1, o1_2, o1_3};
+        }
+        or (hi == 2) {
+            m_hi = m2;
+            l_hi = l2;
+            o_v  = f32x4{o2_0, o2_1, o2_2, o2_3};
+        }
+        or (hi == 3) {
+            m_hi = m3;
+            l_hi = l3;
+            o_v  = f32x4{o3_0, o3_1, o3_2, o3_3};
+        }
+
+        if (t == 0) {
+            sh_ml[g]     = m_hi;
+            sh_ml[4 + g] = l_hi;
+        }
+        sh_out[g * WARP + t] = o_v;
+        control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+
+        if (g == 0) {
+            var any_g: u1  = 0;
+            var m_max: f32 = neg_inf;
+            var gi:    u32 = 0;
+            for (gi < 4) {
+                if (sh_ml[4 + gi] != 0.0) {
+                    val mg: f32 = sh_ml[gi];
+                    if (!any_g) { m_max = mg; }
+                    or          { m_max = math.max(m_max, mg); }
+                    any_g = 1;
+                }
+                gi = gi + 1;
+            }
+
+            var l_tot: f32   = 0.0;
+            var acc:   f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+            gi = 0;
+            for (gi < 4) {
+                val lg: f32 = sh_ml[4 + gi];
+                if (lg != 0.0) {
+                    val sc: f32 = math.exp2(sh_ml[gi] - m_max);
+                    l_tot = l_tot + lg * sc;
+                    acc   = acc + sh_out[gi * WARP + t] * f32x4{sc, sc, sc, sc};
+                }
+                gi = gi + 1;
+            }
+
+            if (p.splits == 1) {
+                val inv_l: f32 = 1.0 / l_tot;
+                val qnan:  f32 = 0.0 / 0.0;
+                var y0:    f32 = acc[0] * inv_l;
+                var y1:    f32 = acc[1] * inv_l;
+                var y2:    f32 = acc[2] * inv_l;
+                var y3:    f32 = acc[3] * inv_l;
+                if (!any_g) {
+                    y0 = qnan;
+                    y1 = qnan;
+                    y2 = qnan;
+                    y3 = qnan;
+                }
+                val y_off_hi: u32 = y_off0 + hi * p.y1;
+                if (y_f32 && p.beta == 0.0) {
+                    if (d0 < p.d3) { C.y_buf.values[y_off_hi + d0] = (p.alpha * y0):~u32; }
+                    if (d1 < p.d3) { C.y_buf.values[y_off_hi + d1] = (p.alpha * y1):~u32; }
+                    $if (chunks > 1) {
+                        if (d2 < p.d3) { C.y_buf.values[y_off_hi + d2] = (p.alpha * y2):~u32; }
+                        if (d3 < p.d3) { C.y_buf.values[y_off_hi + d3] = (p.alpha * y3):~u32; }
+                    }
+                }
+                or {
+                    if (d0 < p.d3) { C.sdpa_store(y_off_hi + d0, y0); }
+                    if (d1 < p.d3) { C.sdpa_store(y_off_hi + d1, y1); }
+                    $if (chunks > 1) {
+                        if (d2 < p.d3) { C.sdpa_store(y_off_hi + d2, y2); }
+                        if (d3 < p.d3) { C.sdpa_store(y_off_hi + d3, y3); }
+                    }
+                }
+            }
+            or {
+                val slot: u32 = ((br * p.d1 + (h0 + hi)) * p.splits + split_id) * p_stride;
+                if (t == 0) {
+                    var kept_l: f32 = 0.0;
+                    if (any_g) { kept_l = l_tot; }
+                    C.scratch_buf.values[slot]     = m_max:~u32;
+                    C.scratch_buf.values[slot + 1] = kept_l:~u32;
+                }
+                if (d0 < p.d3) { C.scratch_buf.values[slot + 2 + d0] = acc[0]:~u32; }
+                if (d1 < p.d3) { C.scratch_buf.values[slot + 2 + d1] = acc[1]:~u32; }
+                $if (chunks > 1) {
+                    if (d2 < p.d3) { C.scratch_buf.values[slot + 2 + d2] = acc[2]:~u32; }
+                    if (d3 < p.d3) { C.scratch_buf.values[slot + 2 + d3] = acc[3]:~u32; }
+                }
+            }
+        }
+        if (hi + 1 < g_cnt) { control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE); }
+        hi = hi + 1;
+    }
+}
+
+# combine split-K partial accumulators into final SDPA output (grid d2, d1, d0)
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(128, 1, 1)]
+pub fun decode_combine() {
+    val r:   u32 = group[0];
+    val h:   u32 = group[1];
+    val b:   u32 = group[2];
+    val col: u32 = lane;
+    if (r >= p.d2 || h >= p.d1 || b >= p.d0 || col >= p.d3) { ret; }
+
+    val p_stride: u32 = p.d3 + 2;
+    val base:     u32 = (((b * p.d2 + r) * p.d1 + h) * p.splits) * p_stride;
+
+    var any_s: u1  = 0;
+    var m_max: f32 = C.NEG_INF:~f32;
+    var s:     u32 = 0;
+    for (s < p.splits) {
+        val off: u32 = base + s * p_stride;
+        val ls:  f32 = C.scratch_buf.values[off + 1]:~f32;
+        if (ls != 0.0) {
+            val ms: f32 = C.scratch_buf.values[off]:~f32;
+            if (!any_s) { m_max = ms; }
+            or          { m_max = math.max(m_max, ms); }
+            any_s = 1;
+        }
+        s = s + 1;
+    }
+
+    var l_tot: f32 = 0.0;
+    var acc:   f32 = 0.0;
+    s = 0;
+    for (s < p.splits) {
+        val off: u32 = base + s * p_stride;
+        val ls:  f32 = C.scratch_buf.values[off + 1]:~f32;
+        if (ls != 0.0) {
+            val ms: f32 = C.scratch_buf.values[off]:~f32;
+            val sc: f32 = math.exp2(ms - m_max);
+            l_tot = l_tot + ls * sc;
+            acc   = acc + C.scratch_buf.values[off + 2 + col]:~f32 * sc;
+        }
+        s = s + 1;
+    }
+
+    var res: f32 = acc / l_tot;
+    if (!any_s) { res = 0.0 / 0.0; }
+
+    val y_off: u32 = p.y + b * p.y0 + h * p.y1 + r * p.y2 + col;
+    if (C.slot_code(L.SDPA_Y) == L.SINGLE && p.beta == 0.0) {
+        C.y_buf.values[y_off] = (p.alpha * res):~u32;
+        ret;
+    }
+    C.sdpa_store(y_off, res);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(128, 1, 1)]
+pub fun decode_64() {
+    decode_run(1);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(128, 1, 1)]
+pub fun decode_128() {
+    decode_run(2);
+}

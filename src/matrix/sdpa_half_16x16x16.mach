@@ -1,0 +1,24 @@
+# cooperative-matrix 16x16x16 FlashAttention-2 shader in binary16
+
+use smll_be_vk.matrix.sdpa_block.coop_64;
+use smll_be_vk.matrix.sdpa_block.lanes;
+
+val HIGH:     u32 = 16;
+val DEEP:     u32 = 16;
+val WIDE:     u32 = 16;
+val SUBGROUP: u32 = 3;
+val GROUPS:   u32 = 4;
+
+#[handle("spirv", "cooperative_matrix", f16, SUBGROUP, HIGH, DEEP, 0)]
+def Left;
+#[handle("spirv", "cooperative_matrix", f16, SUBGROUP, DEEP, WIDE, 1)]
+def Right;
+#[handle("spirv", "cooperative_matrix", f32, SUBGROUP, HIGH, WIDE, 2)]
+def Sum;
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(lanes, GROUPS, 1)]
+pub fun coop_64_entry() {
+    coop_64[Left, Right, Sum, f16]();
+}
