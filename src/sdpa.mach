@@ -463,6 +463,7 @@ fun decode_run($chunks: u32) {
             }
 
             if (p.splits == 1) {
+                if (t == 0) { C.sdpa_store_lse(b, h0 + hi, r, m_max, l_tot, any_g); }
                 val inv_l: f32 = 1.0 / l_tot;
                 val qnan:  f32 = 0.0 / 0.0;
                 var y0:    f32 = acc[0] * inv_l;

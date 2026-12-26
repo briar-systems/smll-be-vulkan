@@ -14,5 +14,8 @@
 | [`packed`](packed.md) | products of 16-bit activations with packed four-bit or eight-bit weights on cooperative matrices |
 | [`sdpa_bfloat_16x16x16`](sdpa_bfloat_16x16x16.md) | cooperative-matrix 16x16x16 FlashAttention-2 shader in bfloat16 |
 | [`sdpa_block`](sdpa_block.md) | Vulkan 1.3 cooperative-matrix 16x16x16 FlashAttention-2 kernel for 16-bit Q, K, and V (D \<= 64) |
+| [`sdpa_grad_bfloat_16x16x16`](sdpa_grad_bfloat_16x16x16.md) | cooperative-matrix 16x16x16 backward FlashAttention-2 shader in bfloat16 |
+| [`sdpa_grad_block`](sdpa_grad_block.md) | Vulkan 1.3 cooperative-matrix 16x16x16 backward FlashAttention-2 kernels for 16-bit operands (D \<= 64) |
+| [`sdpa_grad_half_16x16x16`](sdpa_grad_half_16x16x16.md) | cooperative-matrix 16x16x16 backward FlashAttention-2 shader in binary16 |
 | [`sdpa_half_16x16x16`](sdpa_half_16x16x16.md) | cooperative-matrix 16x16x16 FlashAttention-2 shader in binary16 |
 

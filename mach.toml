@@ -156,6 +156,12 @@ entry = "sdpa_tile64.mach"
 out = "{project.work}/shader/sdpa_tile64{artifact.suffix}"
 targets = ["gpu"]
 
+[artifact.sdpa_grad]
+kind = "module"
+entry = "sdpa_grad.mach"
+out = "{project.work}/shader/sdpa_grad{artifact.suffix}"
+targets = ["gpu"]
+
 [artifact.sdpa_half_16x16x16]
 kind = "module"
 entry = "matrix/sdpa_half_16x16x16.mach"
@@ -166,6 +172,18 @@ targets = ["matrix_half"]
 kind = "module"
 entry = "matrix/sdpa_bfloat_16x16x16.mach"
 out = "{project.work}/shader/sdpa_bfloat_16x16x16{artifact.suffix}"
+targets = ["matrix_bfloat"]
+
+[artifact.sdpa_grad_half_16x16x16]
+kind = "module"
+entry = "matrix/sdpa_grad_half_16x16x16.mach"
+out = "{project.work}/shader/sdpa_grad_half_16x16x16{artifact.suffix}"
+targets = ["matrix_half"]
+
+[artifact.sdpa_grad_bfloat_16x16x16]
+kind = "module"
+entry = "matrix/sdpa_grad_bfloat_16x16x16.mach"
+out = "{project.work}/shader/sdpa_grad_bfloat_16x16x16{artifact.suffix}"
 targets = ["matrix_bfloat"]
 
 [artifact.matrix_half_16x16x16]
@@ -206,7 +224,7 @@ targets = ["matrix_bfloat"]
 
 [artifact.smll_be_vk]
 default = true
-need = ["artifact.compute", "artifact.tile", "artifact.vector", "artifact.conv", "artifact.thin", "artifact.pool", "artifact.softmax", "artifact.settle", "artifact.adam", "artifact.quant", "artifact.norm", "artifact.winograd", "artifact.paged_attention", "artifact.rotate", "artifact.sdpa", "artifact.sdpa_tile64", "artifact.sdpa_half_16x16x16", "artifact.sdpa_bfloat_16x16x16", "artifact.matrix_half_16x16x16", "artifact.matrix_half_16x8x16", "artifact.matrix_half_8x8x16", "artifact.matrix_bfloat_16x16x16", "artifact.matrix_bfloat_16x8x16", "artifact.matrix_bfloat_8x8x16"]
+need = ["artifact.compute", "artifact.tile", "artifact.vector", "artifact.conv", "artifact.thin", "artifact.pool", "artifact.softmax", "artifact.settle", "artifact.adam", "artifact.quant", "artifact.norm", "artifact.winograd", "artifact.paged_attention", "artifact.rotate", "artifact.sdpa", "artifact.sdpa_tile64", "artifact.sdpa_grad", "artifact.sdpa_half_16x16x16", "artifact.sdpa_bfloat_16x16x16", "artifact.sdpa_grad_half_16x16x16", "artifact.sdpa_grad_bfloat_16x16x16", "artifact.matrix_half_16x16x16", "artifact.matrix_half_16x8x16", "artifact.matrix_half_8x8x16", "artifact.matrix_bfloat_16x16x16", "artifact.matrix_bfloat_16x8x16", "artifact.matrix_bfloat_8x8x16"]
 kind = "static"
 export = true
 entry = "lib/smll_be_vk.mach"
@@ -231,8 +249,8 @@ pin = "e0f0c11ebc45d0d873631be79ccfefc2a09d21bf"
 
 [dep.smll]
 git = "https://github.com/briar-systems/smll"
-version = "^0.15.0"
-pin = "7e02dbcc49202f61a7dfb87b7dd4fd7658e4ac5c"
+ref = "commit/ec8e6f41f782932cfbb66490f791f913282df6b1"
+pin = "ec8e6f41f782932cfbb66490f791f913282df6b1"
 
 [dep.vk]
 git = "https://github.com/briar-systems/mach-vk"
