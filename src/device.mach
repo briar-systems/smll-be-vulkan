@@ -2494,15 +2494,32 @@ rec WinogradPlan {
     entry:   u32;
 }
 
-fun winograd_entry(d: *Device, groups: usize, outputs: usize, p: usize) u32 {
-    val g16: usize = groups * 16;
-    if (can_nn(d)) {
-        if (outputs <= 64 && p > 64 && g16 * ceil(outputs, 64) * ceil(p, 128) >= 32) { ret BROAD_NN; }
-        or (outputs > 64 && p > 64 && g16 * ceil(outputs, 128) * ceil(p, 128) >= 48) { ret LARGE_NN; }
+# tiled product pipeline entry for one batch count, row count, column count and NN eligibility flag
+# ---
+# batches: number of independent matrix products
+# rows:    output rows per matrix
+# cols:    output columns per matrix
+# nn:      nonzero when the dedicated NN FP32 kernels are eligible
+# ret:     pipeline entry index into PIPELINES
+fun product_tile(batches: usize, rows: usize, cols: usize, nn: u1) u32 {
+    if (nn != 0) {
+        if (rows <= 64 && cols > 64 && batches * ceil(rows, 64) * ceil(cols, 128) >= 32) { ret BROAD_NN; }
+        or (rows > 64 && cols > 64 && batches * ceil(rows, 128) * ceil(cols, 128) >= 48) { ret LARGE_NN; }
         ret SMALL_NN;
     }
-    if (outputs > 64 && p > 64 && g16 * ceil(outputs, 128) * ceil(p, 128) >= LARGE_BLOCKS) { ret LARGE; }
+    if (rows > 64 && cols > 64 && batches * ceil(rows, L.LARGE.m::usize) * ceil(cols, L.LARGE.n::usize) >= LARGE_BLOCKS) { ret LARGE; }
     ret SMALL;
+}
+
+# Winograd F(2x2, 3x3) product pipeline entry
+# ---
+# d:       target device
+# groups:  convolution group count
+# outputs: output channels per group
+# p:       number of 2x2 output tiles across the batch
+# ret:     pipeline entry index into PIPELINES
+fun winograd_entry(d: *Device, groups: usize, outputs: usize, p: usize) u32 {
+    ret product_tile(groups * 16, outputs, p, can_nn(d));
 }
 
 # tiled product pipeline for command c, using NN FP32 kernels when layout and shared memory allow
@@ -2511,13 +2528,7 @@ fun product_entry(d: *Device, c: *B.Command, s: *L.Shape) u32 {
     val sa:      u32   = storage(c.a.buffer.dtype);
     val sb:      u32   = storage(c.b.buffer.dtype);
     val aliased: u1    = c.a.buffer == c.y.buffer || c.b.buffer == c.y.buffer;
-    if (can_nn(d) && s.number == L.REAL && sa == L.SINGLE && sb == L.SINGLE && !aliased && c.a.step == 1 && c.b.strides[3] == 1) {
-        if (c.dims[2] <= 64 && c.dims[3] > 64 && batches * ceil(c.dims[2], 64) * ceil(c.dims[3], 128) >= 32) { ret BROAD_NN; }
-        or (c.dims[2] > 64 && c.dims[3] > 64 && batches * ceil(c.dims[2], 128) * ceil(c.dims[3], 128) >= 48) { ret LARGE_NN; }
-        ret SMALL_NN;
-    }
-    if (c.dims[2] <= 64 || c.dims[3] <= 64 || blocks(c, ?L.LARGE) * batches < LARGE_BLOCKS) { ret SMALL; }
-    ret LARGE;
+    ret product_tile(batches, c.dims[2], c.dims[3], can_nn(d) && s.number == L.REAL && sa == L.SINGLE && sb == L.SINGLE && !aliased && c.a.step == 1 && c.b.strides[3] == 1);
 }
 
 fun winograd_fits(g16: usize, inputs: usize, outputs: usize, u_words: usize, p_s: usize, max_words: usize, out_v: *usize, out_m: *usize) u1 {
