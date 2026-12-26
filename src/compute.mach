@@ -27,6 +27,7 @@ use smll_be_vk.operand.real;
 use smll_be_vk.operand.right;
 use smll_be_vk.operand.s;
 use smll_be_vk.operand.store;
+use smll_be_vk.operand.store_pair;
 use smll_be_vk.operand.store_real;
 use smll_be_vk.operand.word;
 
@@ -43,6 +44,10 @@ val EXP_LAST: i32 = 21;
 val SIGMOID_ONE:   i32 = 37;
 val TANH_ONE:      i32 = 19;
 val TANH_NEGATIVE: i32 = -20;
+
+# 0 for one output per invocation, 1 for two neighbouring 16-bit outputs packed into one word
+#[gpu.spec(0)]
+var paired: u32 = 0;
 
 # workgroup staging holds the bits of either arithmetic
 #[gpu.shared]
@@ -309,6 +314,33 @@ fun row() {
     }
 }
 
+# position of the invocation in the whole dispatch
+fun slot() u32 {
+    ret (group[1] * groups[0] + group[0]) * L.GROUP + lane;
+}
+
+# a scaled by b and shifted by the element bstep after b
+fun moved(p: Place) f32 {
+    ret real(L.A, p.a) * real(L.B, p.b) + real(L.B, p.b + s.bstep);
+}
+
+# the element after p along the last axis
+fun after(p: Place) Place {
+    ret Place{a: p.a + s.a3, b: p.b + s.b3, y: p.y + 1};
+}
+
+# write two neighbouring 16-bit real outputs per word without atomics
+fun pair() {
+    val first: u32 = slot() << 1;
+    if (first >= s.d0 * s.d1 * s.d2 * s.d3) { ret; }
+
+    # both are read before either is written, as an input may be the output itself
+    val p: Place = place(first);
+    val x: f32   = pointwise[f32](p);
+    val y: f32   = pointwise[f32](after(p));
+    store_pair(p.y, x, y);
+}
+
 fun run[T]() {
     if (s.mode == L.GROUPED) { grouped[T](); }
     or                       { element[T](); }
@@ -317,6 +349,10 @@ fun run[T]() {
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.TILE, L.TILE, 1)]
 fun main() {
+    if (paired != 0) {
+        pair();
+        ret;
+    }
     if (s.mode == L.ROW) {
         row();
         ret;
@@ -330,9 +366,16 @@ fun main() {
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.TILE, L.TILE, 1)]
 fun affine() {
-    val index: u32 = (group[1] * groups[0] + group[0]) * L.GROUP + lane;
+    var index: u32 = slot();
+    if (paired != 0)                        { index = index << 1; }
     if (index >= s.d0 * s.d1 * s.d2 * s.d3) { ret; }
 
     val p: Place = place(index);
-    store_real(p.y, real(L.A, p.a) * real(L.B, p.b) + real(L.B, p.b + s.bstep));
+    if (paired != 0) {
+        val x: f32 = moved(p);
+        val y: f32 = moved(after(p));
+        store_pair(p.y, x, y);
+        ret;
+    }
+    store_real(p.y, moved(p));
 }
