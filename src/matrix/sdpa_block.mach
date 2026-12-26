@@ -1,0 +1,589 @@
+# Vulkan 1.3 cooperative-matrix 16x16x16 FlashAttention-2 kernels for 16-bit Q, K, and V
+#
+# coop_64 handles D <= 64 (Br = 64, Bc = 64) and coop_128 handles D <= 128 (Br = 64, Bc = 32), both in 27.5 KiB shared
+# memory across 4 subgroups of 32 lanes (128 threads). attention probabilities P are split into two 16-bit terms P_hi + P_lo
+# so Tensor Core P @ V retains near-binary32 precision across both binary16 and bfloat16
+
+use shader.math;
+use L: smll_be_vk.layout;
+use O: smll_be_vk.operand;
+use C: smll_be_vk.sdpa_common;
+use smll_be_vk.sdpa_common.group;
+use smll_be_vk.sdpa_common.groups;
+use smll_be_vk.sdpa_common.lane;
+use smll_be_vk.sdpa_common.p;
+
+val WG:   u32 = 128;
+val BR:   u32 = 64;
+val PAD:  u32 = 4;
+val ROWS: u32 = 0;
+val COLS: u32 = 1;
+
+#[gpu.builtin("subgroup_id")]
+var subgroup: u32;
+
+#[gpu.spec(0)]
+pub var lanes: u32 = 32;
+
+#[gpu.shared]
+var sh_kv:  [2304]u32;
+#[gpu.shared]
+var sh_sp:  [4608]u32;
+#[gpu.shared]
+var sh_red: [128]f32;
+
+#[intrinsic("spirv", "core", "OpCooperativeMatrixLoadKHR")]
+fun load_sh[M](from: *u32, layout: u32, stride: u32) M;
+
+#[intrinsic("spirv", "core", "OpCooperativeMatrixMulAddKHR")]
+fun multiply_add[Left, Right, Sum](a: Left, b: Right, sum: Sum) Sum;
+
+#[intrinsic("spirv", "core", "OpCooperativeMatrixStoreKHR")]
+fun store_sh[Sum](to: *u32, sum: Sum, layout: u32, stride: u32);
+
+#[relax("float-contract")]
+fun native_code[Elem]() u32 {
+    var probe: Elem;
+    $if ($type_of(probe) == bf16) { ret L.BFLOAT; }
+    ret L.HALF;
+}
+
+#[relax("float-contract")]
+fun encode_one[Elem](v: f32) u32 {
+    var probe: Elem;
+    $if ($type_of(probe) == bf16) { ret O.bfloat(v); }
+    ret O.half(v);
+}
+
+#[relax("float-contract")]
+fun pack_two[Elem](v0: f32, v1: f32) u32 {
+    ret encode_one[Elem](v0) | (encode_one[Elem](v1) << O.HALF_BITS);
+}
+
+# split a probability pair (v0, v1) into packed high and residual low 16-bit words so P_hi + P_lo ~= P
+#[relax("float-contract")]
+fun split_two[Elem](v0: f32, v1: f32, hi_word: *u32, lo_word: *u32) {
+    var probe: Elem;
+    $if ($type_of(probe) == bf16) {
+        val h0: u32 = O.bfloat(v0);
+        val h1: u32 = O.bfloat(v1);
+        val r0: f32 = v0 - ((h0 << O.HALF_BITS):~f32);
+        val r1: f32 = v1 - ((h1 << O.HALF_BITS):~f32);
+        @hi_word = h0 | (h1 << O.HALF_BITS);
+        @lo_word = O.bfloat(r0) | (O.bfloat(r1) << O.HALF_BITS);
+        ret;
+    }
+    $or {
+        val h0: u32 = O.half(v0);
+        val h1: u32 = O.half(v1);
+        val r0: f32 = v0 - O.widen(h0);
+        val r1: f32 = v1 - O.widen(h1);
+        @hi_word = h0 | (h1 << O.HALF_BITS);
+        @lo_word = O.half(r0) | (O.half(r1) << O.HALF_BITS);
+    }
+}
+
+#[relax("float-contract")]
+fun read_u16_word(slot: u32, off: u32, limit: u32, col: u32) u32 {
+    if (col >= limit)     { ret 0; }
+    if (slot == L.SDPA_Q) { ret C.q_u16.data[off + col]::u32; }
+    if (slot == L.SDPA_K) { ret C.k_u16.data[off + col]::u32; }
+    ret C.v_u16.data[off + col]::u32;
+}
+
+#[relax("float-contract")]
+fun pack_elem_word[Elem](slot: u32, off: u32, limit: u32, col: u32, native: u1) u32 {
+    if (native) {
+        val lo: u32 = read_u16_word(slot, off, limit, col);
+        val hi: u32 = read_u16_word(slot, off, limit, col + 1);
+        ret lo | (hi << O.HALF_BITS);
+    }
+    var x0: f32 = 0.0;
+    var x1: f32 = 0.0;
+    if (col < limit)     { x0 = C.sdpa_read(slot, off + col); }
+    if (col + 1 < limit) { x1 = C.sdpa_read(slot, off + col + 1); }
+    ret pack_two[Elem](x0, x1);
+}
+
+# stage rows x cols 16-bit elements into sh_kv (dst == 0) or sh_sp (dst == 1)
+#[relax("float-contract")]
+fun stage_tile[Elem](dst_sp: u1, slot: u32, base: u32, row_stride: u32, row_off: u32, row_limit: u32, col_limit: u32, rows: u32, cols: u32) {
+    val quads_per_row: u32 = cols / 8;
+    val sh_stride:     u32 = cols / 2 + PAD;
+    val total_quads:   u32 = rows * quads_per_row;
+    val native:        u1  = C.slot_code(slot) == native_code[Elem]();
+    val aligned:       u1  = native && ((base | row_stride) & 7) == 0 && col_limit == cols;
+
+    var idx: u32 = lane;
+    for (idx < total_quads) {
+        val r:   u32 = idx / quads_per_row;
+        val q:   u32 = idx % quads_per_row;
+        val d:   u32 = r * sh_stride + q * 4;
+        val row: u32 = row_off + r;
+        val col: u32 = q * 8;
+
+        var w0: u32 = 0;
+        var w1: u32 = 0;
+        var w2: u32 = 0;
+        var w3: u32 = 0;
+        if (aligned) {
+            if (row < row_limit) {
+                val q_idx: u32 = (base + row * row_stride + col) >> 3;
+                var v:     u32x4;
+                if (slot == L.SDPA_Q) { v = C.q_quads.values[q_idx]; }
+                or (slot == L.SDPA_K) { v = C.k_quads.values[q_idx]; }
+                or                    { v = C.v_quads.values[q_idx]; }
+                w0 = v[0];
+                w1 = v[1];
+                w2 = v[2];
+                w3 = v[3];
+            }
+        }
+        or (row < row_limit) {
+            val ro: u32 = base + row * row_stride;
+            w0 = pack_elem_word[Elem](slot, ro, col_limit, col, native);
+            w1 = pack_elem_word[Elem](slot, ro, col_limit, col + 2, native);
+            w2 = pack_elem_word[Elem](slot, ro, col_limit, col + 4, native);
+            w3 = pack_elem_word[Elem](slot, ro, col_limit, col + 6, native);
+        }
+
+        if (!dst_sp) {
+            sh_kv[d]     = w0;
+            sh_kv[d + 1] = w1;
+            sh_kv[d + 2] = w2;
+            sh_kv[d + 3] = w3;
+        }
+        or {
+            sh_sp[d]     = w0;
+            sh_sp[d + 1] = w1;
+            sh_sp[d + 2] = w2;
+            sh_sp[d + 3] = w3;
+        }
+        idx = idx + WG;
+    }
+}
+
+#[relax("float-contract")]
+fun store_o(y_base: u32, row: u32, col0: u32, n: u32, o: *[64]f32, inv_l: f32, all_neg: u1, pair_ok: u1) {
+    if (row >= p.d2) { ret; }
+    val off:  u32 = y_base + row * p.y2 + col0;
+    val qnan: f32 = 0.0 / 0.0;
+    if (pair_ok) {
+        var j: u32 = 0;
+        for (j + 1 < n && col0 + j + 1 < p.d3) {
+            var v0: f32 = (@o)[j] * inv_l;
+            var v1: f32 = (@o)[j + 1] * inv_l;
+            if (all_neg) {
+                v0 = qnan;
+                v1 = qnan;
+            }
+            C.sdpa_store_pair(off + j, v0, v1);
+            j = j + 2;
+        }
+        if (j < n && col0 + j < p.d3) {
+            var v: f32 = (@o)[j] * inv_l;
+            if (all_neg) { v = qnan; }
+            C.sdpa_store(off + j, v);
+        }
+        ret;
+    }
+    var j: u32 = 0;
+    for (j < n && col0 + j < p.d3) {
+        var v: f32 = (@o)[j] * inv_l;
+        if (all_neg) { v = qnan; }
+        C.sdpa_store(off + j, v);
+        j = j + 1;
+    }
+}
+
+# FlashAttention-2 with 16x16x16 cooperative matrices for D <= 64 (Bc = 64)
+#[relax("float-contract")]
+pub fun coop_64[Left, Right, Sum, Elem]() {
+    var rb: u32 = group[0];
+    if ((p.flags & L.SDPA_CAUSAL) != 0) { rb = groups[0] - 1 - group[0]; }
+    val r0: u32 = rb * BR;
+    val h:  u32 = group[1];
+    val b:  u32 = group[2];
+    if (r0 >= p.d2 || h >= p.d1 || b >= p.d0) { ret; }
+
+    val kh:     u32 = h / p.group;
+    val q_base: u32 = p.q + b * p.q0 + h * p.q1;
+    val k_base: u32 = p.k + b * p.k0 + kh * p.k1;
+    val v_base: u32 = p.v + b * p.v0 + kh * p.v1;
+    val y_base: u32 = p.y + b * p.y0 + h * p.y1;
+
+    val sg:      u32 = subgroup;
+    val st_64:   u32 = 36;  # 64/2 + 4
+    val st_f32:  u32 = 68;  # 64 + 4
+    val plo_off: u32 = 2304;
+
+    # stage Q (64x64) in sh_kv and keep all 4 Left fragments per subgroup in registers
+    stage_tile[Elem](0, L.SDPA_Q, q_base, p.q2, r0, p.d2, p.depth, BR, 64);
+    C.sdpa_barrier();
+
+    val q_sh_off: u32  = sg * 16 * st_64;
+    val q0:       Left = load_sh[Left](?sh_kv[q_sh_off], ROWS, st_64);
+    val q1:       Left = load_sh[Left](?sh_kv[q_sh_off + 8], ROWS, st_64);
+    val q2:       Left = load_sh[Left](?sh_kv[q_sh_off + 16], ROWS, st_64);
+    val q3:       Left = load_sh[Left](?sh_kv[q_sh_off + 24], ROWS, st_64);
+    C.sdpa_barrier();
+
+    val r:        u32 = lane >> 1;
+    val side:     u32 = lane & 1;
+    val col_off:  u32 = side * 32;
+    val vis:      u32 = C.row_visible(r0 + r);
+    var last_row: u32 = r0 + BR - 1;
+    if (last_row >= p.d2) { last_row = p.d2 - 1; }
+    val max_vis: u32 = C.row_visible(last_row);
+
+    var m_row:  f32 = C.NEG_INF:~f32;
+    var l_part: f32 = 0.0;
+    var o:      [64]f32;
+
+    val neg_inf: f32 = C.NEG_INF:~f32;
+    val s_base:  u32 = sg * 16 * st_f32;
+
+    var kc: u32 = 0;
+    for (kc < max_vis) {
+        stage_tile[Elem](0, L.SDPA_K, k_base, p.k2, kc, p.inner, p.depth, 64, 64);
+        C.sdpa_barrier();
+
+        var s0: Sum;
+        var s1: Sum;
+        var s2: Sum;
+        var s3: Sum;
+        var kk: u32 = 0;
+        for (kk < 4) {
+            var qk: Left = q0;
+            if (kk == 1) { qk = q1; }
+            or (kk == 2) { qk = q2; }
+            or (kk == 3) { qk = q3; }
+            val koff: u32   = kk * 8;
+            val k0:   Right = load_sh[Right](?sh_kv[koff], COLS, st_64);
+            val k1:   Right = load_sh[Right](?sh_kv[16 * st_64 + koff], COLS, st_64);
+            val k2:   Right = load_sh[Right](?sh_kv[32 * st_64 + koff], COLS, st_64);
+            val k3:   Right = load_sh[Right](?sh_kv[48 * st_64 + koff], COLS, st_64);
+            s0 = multiply_add[Left, Right, Sum](qk, k0, s0);
+            s1 = multiply_add[Left, Right, Sum](qk, k1, s1);
+            s2 = multiply_add[Left, Right, Sum](qk, k2, s2);
+            s3 = multiply_add[Left, Right, Sum](qk, k3, s3);
+            kk = kk + 1;
+        }
+        store_sh[Sum](?sh_sp[s_base], s0, ROWS, st_f32);
+        store_sh[Sum](?sh_sp[s_base + 16], s1, ROWS, st_f32);
+        store_sh[Sum](?sh_sp[s_base + 32], s2, ROWS, st_f32);
+        store_sh[Sum](?sh_sp[s_base + 48], s3, ROWS, st_f32);
+        C.sdpa_barrier();
+
+        # 2 threads per row read scores, run online softmax, and emit P_hi + P_lo
+        var scores: [32]f32;
+        var m_loc:  f32 = neg_inf;
+        val sr_off: u32 = r * st_f32 + col_off;
+        var j:      u32 = 0;
+        for (j < 32) {
+            var sv: f32 = neg_inf;
+            if (kc + col_off + j < vis) {
+                sv = sh_sp[sr_off + j]:~f32 * p.scale_log2;
+            }
+            scores[j] = sv;
+            m_loc     = math.max(m_loc, sv);
+            j         = j + 1;
+        }
+        sh_red[lane] = m_loc;
+        C.sdpa_barrier();
+
+        val mt:    f32 = math.max(sh_red[r * 2], sh_red[r * 2 + 1]);
+        val m_new: f32 = math.max(m_row, mt);
+        var resc:  f32 = 0.0;
+        if (m_row:~u32 != C.NEG_INF && m_new:~u32 != C.NEG_INF) { resc = math.exp2(m_row - m_new); }
+        m_row = m_new;
+
+        var lp:     f32 = 0.0;
+        val pw_off: u32 = r * st_64 + side * 16;
+        j = 0;
+        for (j < 16) {
+            val s_ev: f32 = scores[j * 2];
+            val s_od: f32 = scores[j * 2 + 1];
+            var w0:   f32 = 0.0;
+            var w1:   f32 = 0.0;
+            if (m_new:~u32 != C.NEG_INF && s_ev:~u32 != C.NEG_INF) { w0 = math.exp2(s_ev - m_new); }
+            if (m_new:~u32 != C.NEG_INF && s_od:~u32 != C.NEG_INF) { w1 = math.exp2(s_od - m_new); }
+            lp = lp + w0 + w1;
+
+            var hi_w: u32 = 0;
+            var lo_w: u32 = 0;
+            split_two[Elem](w0, w1, ?hi_w, ?lo_w);
+            sh_sp[pw_off + j]           = hi_w;
+            sh_sp[plo_off + pw_off + j] = lo_w;
+            j                           = j + 1;
+        }
+        l_part = l_part * resc + lp;
+
+        stage_tile[Elem](0, L.SDPA_V, v_base, p.v2, kc, p.inner, p.d3, 64, 64);
+        C.sdpa_barrier();
+
+        var pv0:   Sum;
+        var pv1:   Sum;
+        var pv2:   Sum;
+        var pv3:   Sum;
+        val p_off: u32 = sg * 16 * st_64;
+        kk = 0;
+        for (kk < 4) {
+            val phi: Left  = load_sh[Left](?sh_sp[p_off + kk * 8], ROWS, st_64);
+            val plo: Left  = load_sh[Left](?sh_sp[plo_off + p_off + kk * 8], ROWS, st_64);
+            val v_r: u32   = kk * 16 * st_64;
+            val v0:  Right = load_sh[Right](?sh_kv[v_r], ROWS, st_64);
+            val v1:  Right = load_sh[Right](?sh_kv[v_r + 8], ROWS, st_64);
+            val v2:  Right = load_sh[Right](?sh_kv[v_r + 16], ROWS, st_64);
+            val v3:  Right = load_sh[Right](?sh_kv[v_r + 24], ROWS, st_64);
+            pv0 = multiply_add[Left, Right, Sum](phi, v0, pv0);
+            pv0 = multiply_add[Left, Right, Sum](plo, v0, pv0);
+            pv1 = multiply_add[Left, Right, Sum](phi, v1, pv1);
+            pv1 = multiply_add[Left, Right, Sum](plo, v1, pv1);
+            pv2 = multiply_add[Left, Right, Sum](phi, v2, pv2);
+            pv2 = multiply_add[Left, Right, Sum](plo, v2, pv2);
+            pv3 = multiply_add[Left, Right, Sum](phi, v3, pv3);
+            pv3 = multiply_add[Left, Right, Sum](plo, v3, pv3);
+            kk  = kk + 1;
+        }
+        C.sdpa_barrier();
+        store_sh[Sum](?sh_sp[s_base], pv0, ROWS, st_f32);
+        store_sh[Sum](?sh_sp[s_base + 16], pv1, ROWS, st_f32);
+        store_sh[Sum](?sh_sp[s_base + 32], pv2, ROWS, st_f32);
+        store_sh[Sum](?sh_sp[s_base + 48], pv3, ROWS, st_f32);
+        C.sdpa_barrier();
+
+        j = 0;
+        for (j < 32) {
+            o[j] = o[j] * resc + sh_sp[sr_off + j]:~f32;
+            j    = j + 1;
+        }
+
+        kc = kc + 64;
+        if (kc < max_vis) { C.sdpa_barrier(); }
+    }
+
+    C.sdpa_barrier();
+    sh_red[lane] = l_part;
+    C.sdpa_barrier();
+    val l_tot:   f32 = sh_red[r * 2] + sh_red[r * 2 + 1];
+    val inv_l:   f32 = 1.0 / l_tot;
+    val all_neg: u1  = m_row:~u32 == C.NEG_INF;
+    val pair_ok: u1  = ((y_base | p.y2) & 1) == 0;
+    store_o(y_base, r0 + r, col_off, 32, ?o, inv_l, all_neg, pair_ok);
+}
+
+# FlashAttention-2 with 16x16x16 cooperative matrices for D <= 128 (Bc = 32)
+#[relax("float-contract")]
+pub fun coop_128[Left, Right, Sum, Elem]() {
+    var rb: u32 = group[0];
+    if ((p.flags & L.SDPA_CAUSAL) != 0) { rb = groups[0] - 1 - group[0]; }
+    val r0: u32 = rb * BR;
+    val h:  u32 = group[1];
+    val b:  u32 = group[2];
+    if (r0 >= p.d2 || h >= p.d1 || b >= p.d0) { ret; }
+
+    val kh:     u32 = h / p.group;
+    val q_base: u32 = p.q + b * p.q0 + h * p.q1;
+    val k_base: u32 = p.k + b * p.k0 + kh * p.k1;
+    val v_base: u32 = p.v + b * p.v0 + kh * p.v1;
+    val y_base: u32 = p.y + b * p.y0 + h * p.y1;
+
+    val sg:      u32 = subgroup;
+    val st_128:  u32 = 68;  # 128/2 + 4
+    val st_32:   u32 = 20;  # 32/2 + 4
+    val st_s32:  u32 = 36;  # 32 + 4 (f32)
+    val st_f64:  u32 = 68;  # 64 + 4 (f32)
+    val plo_off: u32 = 1280;
+
+    # stage Q (64x128) in sh_sp and keep 8 Left fragments per subgroup in registers
+    stage_tile[Elem](1, L.SDPA_Q, q_base, p.q2, r0, p.d2, p.depth, BR, 128);
+    C.sdpa_barrier();
+
+    val q_sh_off: u32  = sg * 16 * st_128;
+    val q0:       Left = load_sh[Left](?sh_sp[q_sh_off], ROWS, st_128);
+    val q1:       Left = load_sh[Left](?sh_sp[q_sh_off + 8], ROWS, st_128);
+    val q2:       Left = load_sh[Left](?sh_sp[q_sh_off + 16], ROWS, st_128);
+    val q3:       Left = load_sh[Left](?sh_sp[q_sh_off + 24], ROWS, st_128);
+    val q4:       Left = load_sh[Left](?sh_sp[q_sh_off + 32], ROWS, st_128);
+    val q5:       Left = load_sh[Left](?sh_sp[q_sh_off + 40], ROWS, st_128);
+    val q6:       Left = load_sh[Left](?sh_sp[q_sh_off + 48], ROWS, st_128);
+    val q7:       Left = load_sh[Left](?sh_sp[q_sh_off + 56], ROWS, st_128);
+    C.sdpa_barrier();
+
+    val r:        u32 = lane >> 1;
+    val side:     u32 = lane & 1;
+    val key_off:  u32 = side * 16;
+    val col_off:  u32 = side * 64;
+    val vis:      u32 = C.row_visible(r0 + r);
+    var last_row: u32 = r0 + BR - 1;
+    if (last_row >= p.d2) { last_row = p.d2 - 1; }
+    val max_vis: u32 = C.row_visible(last_row);
+
+    var m_row:  f32 = C.NEG_INF:~f32;
+    var l_part: f32 = 0.0;
+    var o:      [64]f32;
+
+    val neg_inf: f32 = C.NEG_INF:~f32;
+    val s_base:  u32 = sg * 16 * st_s32;
+    val pv_base: u32 = sg * 16 * st_f64;
+
+    var kc: u32 = 0;
+    for (kc < max_vis) {
+        stage_tile[Elem](0, L.SDPA_K, k_base, p.k2, kc, p.inner, p.depth, 32, 128);
+        C.sdpa_barrier();
+
+        var s0: Sum;
+        var s1: Sum;
+        var kk: u32 = 0;
+        for (kk < 8) {
+            var qk: Left = q0;
+            if (kk == 1) { qk = q1; }
+            or (kk == 2) { qk = q2; }
+            or (kk == 3) { qk = q3; }
+            or (kk == 4) { qk = q4; }
+            or (kk == 5) { qk = q5; }
+            or (kk == 6) { qk = q6; }
+            or (kk == 7) { qk = q7; }
+            val koff: u32   = kk * 8;
+            val k0:   Right = load_sh[Right](?sh_kv[koff], COLS, st_128);
+            val k1:   Right = load_sh[Right](?sh_kv[16 * st_128 + koff], COLS, st_128);
+            s0 = multiply_add[Left, Right, Sum](qk, k0, s0);
+            s1 = multiply_add[Left, Right, Sum](qk, k1, s1);
+            kk = kk + 1;
+        }
+        store_sh[Sum](?sh_sp[s_base], s0, ROWS, st_s32);
+        store_sh[Sum](?sh_sp[s_base + 16], s1, ROWS, st_s32);
+        C.sdpa_barrier();
+
+        var scores: [16]f32;
+        var m_loc:  f32 = neg_inf;
+        val sr_off: u32 = r * st_s32 + key_off;
+        var j:      u32 = 0;
+        for (j < 16) {
+            var sv: f32 = neg_inf;
+            if (kc + key_off + j < vis) {
+                sv = sh_sp[sr_off + j]:~f32 * p.scale_log2;
+            }
+            scores[j] = sv;
+            m_loc     = math.max(m_loc, sv);
+            j         = j + 1;
+        }
+        sh_red[lane] = m_loc;
+        C.sdpa_barrier();
+
+        val mt:    f32 = math.max(sh_red[r * 2], sh_red[r * 2 + 1]);
+        val m_new: f32 = math.max(m_row, mt);
+        var resc:  f32 = 0.0;
+        if (m_row:~u32 != C.NEG_INF && m_new:~u32 != C.NEG_INF) { resc = math.exp2(m_row - m_new); }
+        m_row = m_new;
+
+        var lp:     f32 = 0.0;
+        val pw_off: u32 = r * st_32 + side * 8;
+        j = 0;
+        for (j < 8) {
+            val s_ev: f32 = scores[j * 2];
+            val s_od: f32 = scores[j * 2 + 1];
+            var w0:   f32 = 0.0;
+            var w1:   f32 = 0.0;
+            if (m_new:~u32 != C.NEG_INF && s_ev:~u32 != C.NEG_INF) { w0 = math.exp2(s_ev - m_new); }
+            if (m_new:~u32 != C.NEG_INF && s_od:~u32 != C.NEG_INF) { w1 = math.exp2(s_od - m_new); }
+            lp = lp + w0 + w1;
+
+            var hi_w: u32 = 0;
+            var lo_w: u32 = 0;
+            split_two[Elem](w0, w1, ?hi_w, ?lo_w);
+            sh_sp[pw_off + j]           = hi_w;
+            sh_sp[plo_off + pw_off + j] = lo_w;
+            j                           = j + 1;
+        }
+        l_part = l_part * resc + lp;
+
+        stage_tile[Elem](0, L.SDPA_V, v_base, p.v2, kc, p.inner, p.d3, 32, 128);
+        C.sdpa_barrier();
+
+        var pv0:   Sum;
+        var pv1:   Sum;
+        var pv2:   Sum;
+        var pv3:   Sum;
+        var pv4:   Sum;
+        var pv5:   Sum;
+        var pv6:   Sum;
+        var pv7:   Sum;
+        val p_off: u32 = sg * 16 * st_32;
+        kk = 0;
+        for (kk < 2) {
+            val phi: Left  = load_sh[Left](?sh_sp[p_off + kk * 8], ROWS, st_32);
+            val plo: Left  = load_sh[Left](?sh_sp[plo_off + p_off + kk * 8], ROWS, st_32);
+            val v_r: u32   = kk * 16 * st_128;
+            val v0:  Right = load_sh[Right](?sh_kv[v_r], ROWS, st_128);
+            val v1:  Right = load_sh[Right](?sh_kv[v_r + 8], ROWS, st_128);
+            val v2:  Right = load_sh[Right](?sh_kv[v_r + 16], ROWS, st_128);
+            val v3:  Right = load_sh[Right](?sh_kv[v_r + 24], ROWS, st_128);
+            val v4:  Right = load_sh[Right](?sh_kv[v_r + 32], ROWS, st_128);
+            val v5:  Right = load_sh[Right](?sh_kv[v_r + 40], ROWS, st_128);
+            val v6:  Right = load_sh[Right](?sh_kv[v_r + 48], ROWS, st_128);
+            val v7:  Right = load_sh[Right](?sh_kv[v_r + 56], ROWS, st_128);
+            pv0 = multiply_add[Left, Right, Sum](phi, v0, pv0);
+            pv0 = multiply_add[Left, Right, Sum](plo, v0, pv0);
+            pv1 = multiply_add[Left, Right, Sum](phi, v1, pv1);
+            pv1 = multiply_add[Left, Right, Sum](plo, v1, pv1);
+            pv2 = multiply_add[Left, Right, Sum](phi, v2, pv2);
+            pv2 = multiply_add[Left, Right, Sum](plo, v2, pv2);
+            pv3 = multiply_add[Left, Right, Sum](phi, v3, pv3);
+            pv3 = multiply_add[Left, Right, Sum](plo, v3, pv3);
+            pv4 = multiply_add[Left, Right, Sum](phi, v4, pv4);
+            pv4 = multiply_add[Left, Right, Sum](plo, v4, pv4);
+            pv5 = multiply_add[Left, Right, Sum](phi, v5, pv5);
+            pv5 = multiply_add[Left, Right, Sum](plo, v5, pv5);
+            pv6 = multiply_add[Left, Right, Sum](phi, v6, pv6);
+            pv6 = multiply_add[Left, Right, Sum](plo, v6, pv6);
+            pv7 = multiply_add[Left, Right, Sum](phi, v7, pv7);
+            pv7 = multiply_add[Left, Right, Sum](plo, v7, pv7);
+            kk  = kk + 1;
+        }
+        C.sdpa_barrier();
+
+        # store output columns 0..63 to sh_sp and merge into o[0..63] when side == 0
+        store_sh[Sum](?sh_sp[pv_base], pv0, ROWS, st_f64);
+        store_sh[Sum](?sh_sp[pv_base + 16], pv1, ROWS, st_f64);
+        store_sh[Sum](?sh_sp[pv_base + 32], pv2, ROWS, st_f64);
+        store_sh[Sum](?sh_sp[pv_base + 48], pv3, ROWS, st_f64);
+        C.sdpa_barrier();
+        val pv_r: u32 = r * st_f64;
+        if (side == 0) {
+            j = 0;
+            for (j < 64) {
+                o[j] = o[j] * resc + sh_sp[pv_r + j]:~f32;
+                j    = j + 1;
+            }
+        }
+        C.sdpa_barrier();
+
+        # store output columns 64..127 to sh_sp and merge into o[0..63] when side == 1
+        store_sh[Sum](?sh_sp[pv_base], pv4, ROWS, st_f64);
+        store_sh[Sum](?sh_sp[pv_base + 16], pv5, ROWS, st_f64);
+        store_sh[Sum](?sh_sp[pv_base + 32], pv6, ROWS, st_f64);
+        store_sh[Sum](?sh_sp[pv_base + 48], pv7, ROWS, st_f64);
+        C.sdpa_barrier();
+        if (side == 1) {
+            j = 0;
+            for (j < 64) {
+                o[j] = o[j] * resc + sh_sp[pv_r + j]:~f32;
+                j    = j + 1;
+            }
+        }
+
+        kc = kc + 32;
+        if (kc < max_vis) { C.sdpa_barrier(); }
+    }
+
+    C.sdpa_barrier();
+    sh_red[lane] = l_part;
+    C.sdpa_barrier();
+    val l_tot:   f32 = sh_red[r * 2] + sh_red[r * 2 + 1];
+    val inv_l:   f32 = 1.0 / l_tot;
+    val all_neg: u1  = m_row:~u32 == C.NEG_INF;
+    val pair_ok: u1  = ((y_base | p.y2) & 1) == 0;
+    store_o(y_base, r0 + r, col_off, 64, ?o, inv_l, all_neg, pair_ok);
+}

@@ -12,4 +12,7 @@
 | [`half_16x8x16`](half_16x8x16.md) | products in half by cooperative matrices of 16 rows, 16 contracted elements and 8 columns |
 | [`half_8x8x16`](half_8x8x16.md) | products in half by cooperative matrices of 8 rows, 16 contracted elements and 8 columns |
 | [`packed`](packed.md) | products of 16-bit activations with packed four-bit or eight-bit weights on cooperative matrices |
+| [`sdpa_bfloat_16x16x16`](sdpa_bfloat_16x16x16.md) | cooperative-matrix 16x16x16 FlashAttention-2 shaders in bfloat16 |
+| [`sdpa_block`](sdpa_block.md) | Vulkan 1.3 cooperative-matrix 16x16x16 FlashAttention-2 kernels for 16-bit Q, K, and V |
+| [`sdpa_half_16x16x16`](sdpa_half_16x16x16.md) | cooperative-matrix 16x16x16 FlashAttention-2 shaders in binary16 |
 
