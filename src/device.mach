@@ -2507,7 +2507,7 @@ fun product_tile(batches: usize, rows: usize, cols: usize, nn: u1) u32 {
         or (rows > 64 && cols > 64 && batches * ceil(rows, 128) * ceil(cols, 128) >= 48) { ret LARGE_NN; }
         ret SMALL_NN;
     }
-    if (rows > 64 && cols > 64 && batches * ceil(rows, 128) * ceil(cols, 128) >= LARGE_BLOCKS) { ret LARGE; }
+    if (rows > 64 && cols > 64 && batches * ceil(rows, L.LARGE.m) * ceil(cols, L.LARGE.n) >= LARGE_BLOCKS) { ret LARGE; }
     ret SMALL;
 }
 
@@ -5821,7 +5821,6 @@ test winograd__checks_eligibility {
     if (product_entry(?d, ?pc, ?ps) != LARGE) { ret 19; }
     d.limits.maxComputeSharedMemorySize = 32768;
     if (product_entry(?d, ?pc, ?ps) != LARGE_NN) { ret 20; }
-    if (L.LARGE.m != 128 || L.LARGE.n != 128)    { ret 21; }
 }
 
 test paired_dispatch__checks_eligibility {
