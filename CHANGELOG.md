@@ -9,9 +9,17 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-26
+
 ### Added
 
-- `dropout.mach` computes deterministic Philox4x32-10 masks for `Operation.dropout` / `Kind.dropout`, with packed 16-bit paired output writes when aligned and unshifted (`#100`, companion to `smll#255`). With SMLL `#255` on an RTX 2080 SUPER, a 4x128 training step of SmolLM2-135M with dropout takes 167 ms instead of 388 under `--keep` and 201 ms instead of 431 when checkpointed.
+- Dropout runs on the device as one command, for `single`, `half`, `bfloat` and mixed operands. On an RTX 2080 SUPER a training step of SmolLM2-135M over 4 sequences of 128 tokens with dropout of 0.1 takes 167 ms instead of 388, and with checkpointing 201 instead of 431 ([#100](https://github.com/briar-systems/smll-be-vulkan/issues/100)).
+
+### Changed
+
+- A GPU whose subgroups have more than 32 lanes runs cooperative matrices with 32 where its driver allows it. On a Radeon 8060S SmolLM2-1.7B reads a prompt of 512 tokens in 121 ms instead of 148 in `half`, 121 instead of 134 in `int4` and 124 instead of 135 in `int8`, measured against 0.14 ([#86](https://github.com/briar-systems/smll-be-vulkan/issues/86)).
+- Large products on a GPU with 32 lanes use the tiles they had before 0.14 again. On an RTX 2080 SUPER the same prompt takes 85.3 ms instead of 87.0 in `half` ([#86](https://github.com/briar-systems/smll-be-vulkan/issues/86)).
+- The backend moves to SMLL 0.17. The same seed drops different elements than in 0.16.
 
 ## [0.16.0] - 2026-12-26
 
