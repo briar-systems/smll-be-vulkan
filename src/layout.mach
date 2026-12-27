@@ -55,6 +55,10 @@ pub val WINOGRAD: Blocking = Blocking{};
 pub val ROTATE_SINGLE: Blocking = Blocking{m: 0};
 pub val ROTATE_PAIRED: Blocking = Blocking{m: 1};
 
+# specialization of dropout.mach selecting single-element (0) or paired-output (1) execution
+pub val DROPOUT_SINGLE: Blocking = Blocking{m: 0};
+pub val DROPOUT_PAIRED: Blocking = Blocking{m: 1};
+
 # specialization of compute.mach selecting single-element (0) or paired-output (1) execution
 pub val COMPUTE_SINGLE: Blocking = Blocking{m: 0};
 pub val COMPUTE_PAIRED: Blocking = Blocking{m: 1};
@@ -192,6 +196,8 @@ pub val Q4_MIN: u32 = 41;  # product with packed asymmetric four-bit weights (sc
 pub val ROTATE: u32 = 42;  # paired rotary turn of each element and its partner a step away
 
 pub val SDPA: u32 = 43;  # fused scaled dot-product attention
+
+pub val DROPOUT: u32 = 44;  # deterministic Philox4x32-10 dropout mask over logical row-major coordinates
 
 pub val SDPA_Q: u32 = 0;  # query binding in Sdpa.types
 pub val SDPA_K: u32 = 1;  # key binding in Sdpa.types
