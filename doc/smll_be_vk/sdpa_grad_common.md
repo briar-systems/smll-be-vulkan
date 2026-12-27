@@ -19,6 +19,8 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | [`biased`](#biased) | whether the compiled pipeline adds a broadcastable additive attention bias |
 | [`sdpa_barrier`](#sdpa_barrier) | workgroup execution and shared-memory barrier |
 | [`slot_code`](#slot_code) | storage code for one SdpaGrad slot |
+| [`is_nan`](#is_nan) | whether x is NaN by raw IEEE-754 bits (unaffected by float-contract) |
+| [`prob_from_lse4`](#prob_from_lse4) | softmax probability exp2(z - lse) with NaN lse taking precedence over -inf scores |
 | [`bias_read`](#bias_read) | load element i of the additive attention bias as f32 |
 | [`bias_not_neg_inf`](#bias_not_neg_inf) | whether bias element i has a raw bit pattern other than -inf |
 | [`bias_read4`](#bias_read4) | load four consecutive key bias values at [key0..key0+3], zeroing lanes >= vis |
@@ -42,6 +44,7 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
 | `NEG_INF` | `u32` | `0xff800000` |  |
+| `QNAN` | `u32` | `O.QNAN` |  |
 | `LOG2E` | `f32` | `1.442695f32` |  |
 
 ## Variables
@@ -137,9 +140,30 @@ pub fun slot_code(slot: u32) u32
 
 storage code for one SdpaGrad slot
 
+### is_nan
+
+```mach
+#[inline("always")]
+#[relax("float-contract")]
+pub fun is_nan(x: f32) u1
+```
+
+whether x is NaN by raw IEEE-754 bits (unaffected by float-contract)
+
+### prob_from_lse4
+
+```mach
+#[inline("always")]
+#[relax("float-contract")]
+pub fun prob_from_lse4(z: f32x4, lse: f32x4) f32x4
+```
+
+softmax probability exp2(z - lse) with NaN lse taking precedence over -inf scores
+
 ### bias_read
 
 ```mach
+#[inline("always")]
 #[relax("float-contract")]
 pub fun bias_read(i: u32) f32
 ```

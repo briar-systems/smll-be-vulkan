@@ -44,7 +44,7 @@ val SDPA_COOP_HALF_64:    u32   = 5;
 val SDPA_COOP_BFLOAT_64:  u32   = 6;
 val SDPA_DECODE_SHARED:   u32   = 6688;
 val SDPA_TILE64_SHARED:   u32   = 40976;
-val SDPA_COOP_SHARED:     u32   = 28176;
+val SDPA_COOP_SHARED:     u32   = 28160;
 val SDPA_DECODE_THREADS:  u32   = 128;
 val SDPA_TILE64_THREADS:  u32   = 256;
 val SDPA_COOP_GROUPS:     u32   = 4;
@@ -77,7 +77,7 @@ val SDPA_GRAD_WAY_BFLOAT:      u32   = 3;
 val SDPA_GRAD_PREP_SHARED:     u32   = 8192;
 val SDPA_GRAD_PREP_THREADS:    u32   = 256;
 val SDPA_GRAD_TILE_SHARED:     u32   = 49152;
-val SDPA_GRAD_COOP_SHARED:     u32   = 19984;
+val SDPA_GRAD_COOP_SHARED:     u32   = 19968;
 val SDPA_GRAD_TILE_THREADS:    u32   = 256;
 val SDPA_GRAD_COOP_GROUPS:     u32   = 4;
 val BESIDE:                    u32   = 2;  # bindings of the second set, a plan and scratch or a bias
@@ -6865,8 +6865,8 @@ test sdpa_bias_routing_and_limits {
     if (SDPA_GRAD_BINDINGS != 8)                           { ret 3; }
     if (SDPA_GRAD_BASE != SDPA_BASE + 2 * SDPA_PIPELINES)  { ret 4; }
     if (SDPA_TILE64_SHARED != 40976)                       { ret 5; }
-    if (SDPA_COOP_SHARED != 28176)                         { ret 6; }
-    if (SDPA_GRAD_COOP_SHARED != 19984)                    { ret 7; }
+    if (SDPA_COOP_SHARED != 28160)                         { ret 6; }
+    if (SDPA_GRAD_COOP_SHARED != 19968)                    { ret 7; }
     if (SDPA_GRAD_TILE_SHARED != 49152)                    { ret 8; }
     if (L.SDPA_BIAS != 4 || L.SDPA_BIASED != 8)            { ret 9; }
     if (L.SDPA_GRAD_BIAS != 9 || L.SDPA_GRAD_BIASED != 64) { ret 10; }
@@ -7120,18 +7120,18 @@ test sdpa_bias_routing_and_limits {
     fq.b                                = fh;
     fq.more[0]                          = fh;
     fq.sdpa.keys                        = 64;
-    d.limits.maxComputeSharedMemorySize = 28176;
+    d.limits.maxComputeSharedMemorySize = 28160;
     if (!supports(?d, ?fq) || choose_sdpa(?d, ?fq) != SDPA_COOP_HALF_64) { ret 71; }
-    d.limits.maxComputeSharedMemorySize = 28175;
+    d.limits.maxComputeSharedMemorySize = 28159;
     if (supports(?d, ?fq) || choose_sdpa(?d, ?fq) != SDPA_NONE) { ret 72; }
 
     fq.y                                = fb;
     fq.a                                = fb;
     fq.b                                = fb;
     fq.more[0]                          = fb;
-    d.limits.maxComputeSharedMemorySize = 28176;
+    d.limits.maxComputeSharedMemorySize = 28160;
     if (!supports(?d, ?fq) || choose_sdpa(?d, ?fq) != SDPA_COOP_BFLOAT_64) { ret 73; }
-    d.limits.maxComputeSharedMemorySize = 28175;
+    d.limits.maxComputeSharedMemorySize = 28159;
     if (supports(?d, ?fq) || choose_sdpa(?d, ?fq) != SDPA_NONE) { ret 74; }
 
     gq.y                                = fh;
@@ -7142,9 +7142,9 @@ test sdpa_bias_routing_and_limits {
     gq.more[2]                          = fh;
     gq.sdpa.dk                          = fh;
     gq.sdpa.dv                          = fh;
-    d.limits.maxComputeSharedMemorySize = 19984;
+    d.limits.maxComputeSharedMemorySize = 19968;
     if (!supports(?d, ?gq) || choose_sdpa_grad(?d, ?gq) != SDPA_GRAD_WAY_HALF) { ret 75; }
-    d.limits.maxComputeSharedMemorySize = 19983;
+    d.limits.maxComputeSharedMemorySize = 19967;
     if (supports(?d, ?gq) || choose_sdpa_grad(?d, ?gq) != SDPA_GRAD_NONE) { ret 76; }
 
     gq.y                                = fb;
@@ -7155,9 +7155,9 @@ test sdpa_bias_routing_and_limits {
     gq.more[2]                          = fb;
     gq.sdpa.dk                          = fb;
     gq.sdpa.dv                          = fb;
-    d.limits.maxComputeSharedMemorySize = 19984;
+    d.limits.maxComputeSharedMemorySize = 19968;
     if (!supports(?d, ?gq) || choose_sdpa_grad(?d, ?gq) != SDPA_GRAD_WAY_BFLOAT) { ret 77; }
-    d.limits.maxComputeSharedMemorySize = 19983;
+    d.limits.maxComputeSharedMemorySize = 19967;
     if (supports(?d, ?gq) || choose_sdpa_grad(?d, ?gq) != SDPA_GRAD_NONE) { ret 78; }
 
     gq.y                                = fs;

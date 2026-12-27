@@ -10,6 +10,7 @@ val WORKGROUP:              u32 = 2;
 val SHARED_ACQUIRE_RELEASE: u32 = 0x108;
 
 pub val NEG_INF: u32 = 0xff800000;
+pub val QNAN:    u32 = O.QNAN;
 pub val LN2:     f32 = 0.6931472f32;
 pub val LOG2E:   f32 = 1.442695f32;
 
@@ -89,13 +90,20 @@ pub fun biased() u1 {
     ret has_bias != 0;
 }
 
+# bit-exact NaN test safe under relaxed float-contract compilation
+#[inline("always")]
+#[relax("float-contract")]
+pub fun is_nan(x: f32) u1 {
+    ret O.is_nan(x);
+}
+
 # score maximum propagating NaN when biased, using GLSL NMax otherwise
 #[inline("always")]
 #[relax("float-contract")]
 pub fun max_score(a: f32, b: f32) f32 {
     if (biased()) {
-        if (a != a) { ret a; }
-        if (b != b) { ret b; }
+        if (is_nan(a)) { ret a; }
+        if (is_nan(b)) { ret b; }
     }
     ret math.max(a, b);
 }
@@ -104,34 +112,7 @@ pub fun max_score(a: f32, b: f32) f32 {
 #[inline("always")]
 #[relax("float-contract")]
 pub fun any_nan4(v: f32x4) u1 {
-    ret v[0] != v[0] || v[1] != v[1] || v[2] != v[2] || v[3] != v[3];
-}
-
-#[inline("always")]
-#[relax("float-contract")]
-fun widen_half(h: u32) f32 {
-    val hi:      u32 = h << O.HALF_BITS;
-    val rest:    u32 = (hi >> 3) & 0x0fffe000;
-    val exp:     u32 = rest & 0x0f800000;
-    val special: u32 = 0 - (exp == 0x0f800000)::u32;
-    val tiny:    u32 = 0 - (exp == 0)::u32;
-    val based:   u32 = rest + 0x38000000 + (special & 0x38000000) + (tiny & 0x00800000);
-    val value:   f32 = based:~f32 - (tiny & 0x38800000):~f32;
-    ret (value:~u32 | (hi & 0x80000000)):~f32;
-}
-
-#[inline("always")]
-#[relax("float-contract")]
-fun widen_half4(hi4: u32x4) f32x4 {
-    val rest:    u32x4 = (hi4 >> 3) & u32x4{0x0fffe000, 0x0fffe000, 0x0fffe000, 0x0fffe000};
-    val exp:     u32x4 = rest & u32x4{0x0f800000, 0x0f800000, 0x0f800000, 0x0f800000};
-    val special: u32x4 = exp == u32x4{0x0f800000, 0x0f800000, 0x0f800000, 0x0f800000};
-    val tiny:    u32x4 = exp == u32x4{0, 0, 0, 0};
-    val based:   u32x4 = rest + u32x4{0x38000000, 0x38000000, 0x38000000, 0x38000000} +
-        (special & u32x4{0x38000000, 0x38000000, 0x38000000, 0x38000000}) +
-        (tiny & u32x4{0x00800000, 0x00800000, 0x00800000, 0x00800000});
-    val value: f32x4 = based:~f32x4 - (tiny & u32x4{0x38800000, 0x38800000, 0x38800000, 0x38800000}):~f32x4;
-    ret (value:~u32x4 | (hi4 & u32x4{0x80000000, 0x80000000, 0x80000000, 0x80000000})):~f32x4;
+    ret is_nan(v[0]) || is_nan(v[1]) || is_nan(v[2]) || is_nan(v[3]);
 }
 
 #[intrinsic("spirv", "core", "OpControlBarrier")]
@@ -186,13 +167,14 @@ pub fun sdpa_read(slot: u32, i: u32) f32 {
 }
 
 # load element i of the additive attention bias as f32
+#[inline("always")]
 #[relax("float-contract")]
 pub fun bias_read(i: u32) f32 {
     val code: u32 = slot_code(L.SDPA_BIAS);
     if (code == L.SINGLE) { ret bias_buf.values[i]:~f32; }
 
     val half: u32 = (bias_buf.values[i >> 1] >> ((i & 1) * O.HALF_BITS)) & O.HALF_MASK;
-    if (code == L.HALF) { ret widen_half(half); }
+    if (code == L.HALF) { ret O.widen_half(half); }
     ret (half << O.HALF_BITS):~f32;
 }
 
@@ -240,7 +222,7 @@ pub fun bias_read4(row_base: u32, key0: u32, vis: u32) f32x4 {
                     (w1 & ~O.HALF_MASK):~f32
                 };
             }
-            ret widen_half4(u32x4{w0 << O.HALF_BITS, w0 & ~O.HALF_MASK, w1 << O.HALF_BITS, w1 & ~O.HALF_MASK});
+            ret O.widen_half4(u32x4{w0 << O.HALF_BITS, w0 & ~O.HALF_MASK, w1 << O.HALF_BITS, w1 & ~O.HALF_MASK});
         }
     }
     var x0: f32 = bias_read(row_base + key0 * p.bias3);
@@ -332,8 +314,8 @@ pub fun row_visible(row: u32) u32 {
 #[relax("float-contract")]
 pub fun sdpa_store_lse(b: u32, h: u32, row: u32, m_log2: f32, l_tot: f32, valid: u1) {
     if ((p.flags & L.SDPA_SAVE_LSE) == 0 || row >= p.d2) { ret; }
-    var lse: f32 = 0.0 / 0.0;
-    if (valid && l_tot > 0.0) { lse = m_log2 * LN2 + math.log(l_tot); }
+    var lse: f32 = QNAN:~f32;
+    if (valid && !is_nan(l_tot) && l_tot > 0.0) { lse = m_log2 * LN2 + math.log(l_tot); }
     val at: u32 = p.lse + b * p.lse0 + h * p.lse1 + row * p.lse2;
     scratch_buf.values[at] = lse:~u32;
 }

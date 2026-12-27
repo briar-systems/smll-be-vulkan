@@ -25,6 +25,8 @@ val BFLOAT_QUIET:   u32 = 0x40;
 val FLOAT_INFINITY: u32 = 0x7f800000;
 val FLOAT_MANTISSA: u32 = 0x7fffff;
 
+val ANY_OFF: u32 = 4604;
+
 #[gpu.builtin("subgroup_id")]
 var subgroup: u32;
 
@@ -37,8 +39,6 @@ var sh_kv:  [2304]u32;
 var sh_sp:  [4608]u32;
 #[gpu.shared]
 var sh_red: [128]f32;
-#[gpu.shared]
-var sh_any: [3]u32;
 
 #[intrinsic("spirv", "core", "OpCooperativeMatrixLoadKHR")]
 fun load_sh[M](from: *u32, layout: u32, stride: u32) M;
@@ -317,7 +317,7 @@ pub fun coop_64[Left, Right, Sum, Elem]() {
     val q1:       Left = load_sh[Left](?sh_kv[q_sh_off + 8], ROWS, st_64);
     val q2:       Left = load_sh[Left](?sh_kv[q_sh_off + 16], ROWS, st_64);
     val q3:       Left = load_sh[Left](?sh_kv[q_sh_off + 24], ROWS, st_64);
-    if (C.biased() && lane == 0) { sh_any[0] = 0; }
+    if (C.biased() && lane == 0) { sh_sp[ANY_OFF] = 0; }
     C.sdpa_barrier();
 
     val r:        u32 = lane >> 1;
@@ -378,12 +378,12 @@ pub fun coop_64[Left, Right, Sum, Elem]() {
                     C.bias_any4(b_row, b_key + 16, vis) || C.bias_any4(b_row, b_key + 20, vis) ||
                     C.bias_any4(b_row, b_key + 24, vis) || C.bias_any4(b_row, b_key + 28, vis);
             }
-            if (any_loc) { atomic.atomic_or_u32(?sh_any[slot], sync.SCOPE_WORKGROUP, sync.SEMANTICS_RELAXED, 1); }
+            if (any_loc) { atomic.atomic_or_u32(?sh_sp[ANY_OFF + slot], sync.SCOPE_WORKGROUP, sync.SEMANTICS_RELAXED, 1); }
             var next_slot: u32 = slot + 1;
             if (next_slot == 3) { next_slot = 0; }
-            if (lane == 0)      { sh_any[next_slot] = 0; }
+            if (lane == 0)      { sh_sp[ANY_OFF + next_slot] = 0; }
             C.sdpa_barrier();
-            val tile_active: u1 = sh_any[slot] != 0;
+            val tile_active: u1 = sh_sp[ANY_OFF + slot] != 0;
             slot = next_slot;
             if (!tile_active) {
                 kc = kc + 64;
@@ -481,7 +481,7 @@ pub fun coop_64[Left, Right, Sum, Elem]() {
             }
             if (C.any_nan4(sc0) || C.any_nan4(sc1) || C.any_nan4(sc2) || C.any_nan4(sc3) ||
                 C.any_nan4(sc4) || C.any_nan4(sc5) || C.any_nan4(sc6) || C.any_nan4(sc7)) {
-                l_part = 0.0 / 0.0;
+                l_part = C.QNAN:~f32;
             }
         }
         val m_loc: f32 = math.max(
@@ -633,7 +633,7 @@ pub fun coop_64[Left, Right, Sum, Elem]() {
         o7 = o7 * r4 + read_sp4(sr_off + 28);
 
         kc = kc + 64;
-        if (kc < max_vis) { C.sdpa_barrier(); }
+        if (!C.biased() && kc < max_vis) { C.sdpa_barrier(); }
     }
 
     C.sdpa_barrier();
@@ -645,7 +645,7 @@ pub fun coop_64[Left, Right, Sum, Elem]() {
     if (side == 0)      { C.sdpa_store_lse(b, h, r0 + r, m_row, l_tot, !all_neg); }
     if (r0 + r >= p.d2) { ret; }
 
-    val qnan: f32   = 0.0 / 0.0;
+    val qnan: f32   = C.QNAN:~f32;
     val qn4:  f32x4 = splat(qnan);
     val inv4: f32x4 = splat(inv_l);
     var v0:   f32x4 = o0 * inv4;

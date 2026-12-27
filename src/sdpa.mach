@@ -505,7 +505,7 @@ fun decode_run($chunks: u32) {
             if (p.splits == 1) {
                 if (t == 0) { C.sdpa_store_lse(b, h0 + hi, r, m_max, l_tot, any_g); }
                 val inv_l: f32 = 1.0 / l_tot;
-                val qnan:  f32 = 0.0 / 0.0;
+                val qnan:  f32 = C.QNAN:~f32;
                 var y0:    f32 = acc[0] * inv_l;
                 var y1:    f32 = acc[1] * inv_l;
                 var y2:    f32 = acc[2] * inv_l;
@@ -601,7 +601,7 @@ pub fun decode_combine() {
     }
 
     var res: f32 = acc / l_tot;
-    if (!any_s) { res = 0.0 / 0.0; }
+    if (!any_s) { res = C.QNAN:~f32; }
 
     val y_off: u32 = p.y + b * p.y0 + h * p.y1 + r * p.y2 + col;
     if (C.slot_code(L.SDPA_Y) == L.SINGLE && p.beta == 0.0) {

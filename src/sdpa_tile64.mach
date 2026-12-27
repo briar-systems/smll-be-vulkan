@@ -411,7 +411,7 @@ fun tile_run($all_f32: u1) {
             if (key0 + 3 >= vis3) { s3 = f32x4{s3[0], s3[1], s3[2], neg_inf}; }
         }
         if (C.biased()) {
-            val qnan_b: f32 = 0.0 / 0.0;
+            val qnan_b: f32 = C.QNAN:~f32;
             if (C.any_nan4(s0)) { l_part = f32x4{qnan_b, l_part[1], l_part[2], l_part[3]}; }
             if (C.any_nan4(s1)) { l_part = f32x4{l_part[0], qnan_b, l_part[2], l_part[3]}; }
             if (C.any_nan4(s2)) { l_part = f32x4{l_part[0], l_part[1], qnan_b, l_part[3]}; }
@@ -620,7 +620,7 @@ fun tile_run($all_f32: u1) {
         }
 
         kc = kc + BC;
-        if (kc < max_vis) { control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE); }
+        if (!C.biased() && kc < max_vis) { control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE); }
     }
 
     control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
@@ -633,7 +633,7 @@ fun tile_run($all_f32: u1) {
         ((sh_p[mb + 8] + sh_p[mb + 9]) + (sh_p[mb + 10] + sh_p[mb + 11])) +
         ((sh_p[mb + 12] + sh_p[mb + 13]) + (sh_p[mb + 14] + sh_p[mb + 15]));
 
-    val qnan: f32   = 0.0 / 0.0;
+    val qnan: f32   = C.QNAN:~f32;
     val qn4:  f32x4 = f32x4{qnan, qnan, qnan, qnan};
     var out0: f32x4 = o0 * f32x4{1.0 / l_tot[0], 1.0 / l_tot[0], 1.0 / l_tot[0], 1.0 / l_tot[0]};
     var out1: f32x4 = o1 * f32x4{1.0 / l_tot[1], 1.0 / l_tot[1], 1.0 / l_tot[1], 1.0 / l_tot[1]};

@@ -12,8 +12,8 @@ Source: [`src/matrix/sdpa_grad_block.mach`](../../../src/matrix/sdpa_grad_block.
 
 | Functions | |
 | :--- | :--- |
-| [`coop_dkv_64`](#coop_dkv_64) | cooperative-matrix 16x16x16 backward dK and dV kernel (BC = 64 keys, BR = 32 queries, 128 threads) |
-| [`coop_dq_64`](#coop_dq_64) | cooperative-matrix 16x16x16 backward dQ kernel (BR = 64 queries, BC = 32 keys, 128 threads) |
+| [`coop_dkv_64`](#coop_dkv_64) | cooperative-matrix 16x16x16 backward dK and dV kernel (BC = 64 keys, BR = 32 queries, 128 threads) preserve NoContraction to match main and avoid Tensor Core scheduling/register regressions on unbiased backward |
+| [`coop_dq_64`](#coop_dq_64) | cooperative-matrix 16x16x16 backward dQ kernel (BR = 64 queries, BC = 32 keys, 128 threads) preserve NoContraction to match main and avoid Tensor Core scheduling/register regressions on unbiased backward |
 
 ---
 
@@ -28,18 +28,18 @@ Source: [`src/matrix/sdpa_grad_block.mach`](../../../src/matrix/sdpa_grad_block.
 ### coop_dkv_64
 
 ```mach
-#[relax("float-contract")]
 pub fun coop_dkv_64[Left, Right, Sum, Elem]()
 ```
 
 cooperative-matrix 16x16x16 backward dK and dV kernel (BC = 64 keys, BR = 32 queries, 128 threads)
+preserve NoContraction to match main and avoid Tensor Core scheduling/register regressions on unbiased backward
 
 ### coop_dq_64
 
 ```mach
-#[relax("float-contract")]
 pub fun coop_dq_64[Left, Right, Sum, Elem]()
 ```
 
 cooperative-matrix 16x16x16 backward dQ kernel (BR = 64 queries, BC = 32 keys, 128 threads)
+preserve NoContraction to match main and avoid Tensor Core scheduling/register regressions on unbiased backward
 

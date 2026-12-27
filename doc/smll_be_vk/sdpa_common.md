@@ -17,6 +17,7 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | Functions | |
 | :--- | :--- |
 | [`biased`](#biased) | whether the compiled pipeline adds a broadcastable additive attention bias |
+| [`is_nan`](#is_nan) | bit-exact NaN test safe under relaxed float-contract compilation |
 | [`max_score`](#max_score) | score maximum propagating NaN when biased, using GLSL NMax otherwise |
 | [`any_nan4`](#any_nan4) | whether any lane of v is NaN |
 | [`sdpa_barrier`](#sdpa_barrier) | workgroup execution and shared-memory barrier |
@@ -39,6 +40,7 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
 | `NEG_INF` | `u32` | `0xff800000` |  |
+| `QNAN` | `u32` | `O.QNAN` |  |
 | `LN2` | `f32` | `0.6931472f32` |  |
 | `LOG2E` | `f32` | `1.442695f32` |  |
 
@@ -110,6 +112,16 @@ pub fun biased() u1
 
 whether the compiled pipeline adds a broadcastable additive attention bias
 
+### is_nan
+
+```mach
+#[inline("always")]
+#[relax("float-contract")]
+pub fun is_nan(x: f32) u1
+```
+
+bit-exact NaN test safe under relaxed float-contract compilation
+
 ### max_score
 
 ```mach
@@ -171,6 +183,7 @@ load element i of an SDPA operand as f32
 ### bias_read
 
 ```mach
+#[inline("always")]
 #[relax("float-contract")]
 pub fun bias_read(i: u32) f32
 ```
