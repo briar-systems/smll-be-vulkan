@@ -48,6 +48,8 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `WINOGRAD` | `Blocking` | `Blocking{...}` | specialization of winograd.mach output stage (bias selected via spec id 6) |
 | `ROTATE_SINGLE` | `Blocking` | `Blocking{...}` | specialization of rotate.mach selecting single-pair (0) or paired-output (1) execution |
 | `ROTATE_PAIRED` | `Blocking` | `Blocking{...}` |  |
+| `DROPOUT_SINGLE` | `Blocking` | `Blocking{...}` | specialization of dropout.mach selecting single-element (0) or paired-output (1) execution |
+| `DROPOUT_PAIRED` | `Blocking` | `Blocking{...}` |  |
 | `COMPUTE_SINGLE` | `Blocking` | `Blocking{...}` | specialization of compute.mach selecting single-element (0) or paired-output (1) execution |
 | `COMPUTE_PAIRED` | `Blocking` | `Blocking{...}` |  |
 | `BROAD` | `Blocking` | `Blocking{...}` | blockings of a sweep, by maps and places |
@@ -150,6 +152,7 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `Q4_MIN` | `u32` | `41` | product with packed asymmetric four-bit weights (scale and min) |
 | `ROTATE` | `u32` | `42` | paired rotary turn of each element and its partner a step away |
 | `SDPA` | `u32` | `43` | fused scaled dot-product attention |
+| `DROPOUT` | `u32` | `44` | deterministic Philox4x32-10 dropout mask over logical row-major coordinates |
 | `SDPA_Q` | `u32` | `0` | query binding in Sdpa.types |
 | `SDPA_K` | `u32` | `1` | key binding in Sdpa.types |
 | `SDPA_V` | `u32` | `2` | value binding in Sdpa.types |

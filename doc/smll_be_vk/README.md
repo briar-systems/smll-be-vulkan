@@ -18,6 +18,7 @@ Version 0.16.0.
 | `winograd` | `module` | [`smll_be_vk.winograd`](winograd.md) |
 | `paged_attention` | `module` | [`smll_be_vk.paged_attention`](paged_attention.md) |
 | `rotate` | `module` | [`smll_be_vk.rotate`](rotate.md) |
+| `dropout` | `module` | [`smll_be_vk.dropout`](dropout.md) |
 | `sdpa` | `module` | [`smll_be_vk.sdpa`](sdpa.md) |
 | `sdpa_tile64` | `module` | [`smll_be_vk.sdpa_tile64`](sdpa_tile64.md) |
 | `sdpa_grad` | `module` | [`smll_be_vk.sdpa_grad`](sdpa_grad.md) |
@@ -46,6 +47,7 @@ Version 0.16.0.
 | [`conv`](conv.md) | convolutions tiled like products, one workgroup per block of maps and places |
 | [`cooperative`](cooperative.md) | cooperative matrices of a device, which products of 16-bit operands run on where it has a size the shaders are built for |
 | [`device`](device.md) | independent Vulkan compute devices |
+| [`dropout`](dropout.md) | deterministic Philox4x32-10 dropout over logical row-major coordinates, single or packed 16-bit pairs |
 | [`layout`](layout.md) | shared host and SPIR-V command encoding |
 | [`norm`](norm.md) | row normalization (RMSNorm and LayerNorm) with one workgroup of 256 invocations per row |
 | [`operand`](operand.md) | operands of a device command as every kernel sees them: their bindings, storage formats and positions |

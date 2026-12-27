@@ -1,0 +1,111 @@
+# deterministic Philox4x32-10 dropout over logical row-major coordinates, single or packed 16-bit pairs
+#
+# reads surviving inputs before storing so in-place views are safe; paired mode requires even-aligned half
+# or bfloat outputs with y3 == 1 and unshifted inputs and writes whole words with store_pair
+
+use P: smll.backend.philox;
+use L: smll_be_vk.layout;
+use smll_be_vk.operand.Place;
+use smll_be_vk.operand.element;
+use smll_be_vk.operand.group;
+use smll_be_vk.operand.groups;
+use smll_be_vk.operand.lane;
+use smll_be_vk.operand.place;
+use smll_be_vk.operand.s;
+use smll_be_vk.operand.store_pair;
+use smll_be_vk.operand.store_real;
+
+# 0 for one element per invocation, 1 for two neighbouring elements packed into each 16-bit output word
+#[gpu.spec(0)]
+var paired: u32 = 0;
+
+fun pick(words: [4]u32, idx: u32) u32 {
+    if (idx == 0) { ret words[0]; }
+    if (idx == 1) { ret words[1]; }
+    if (idx == 2) { ret words[2]; }
+    ret words[3];
+}
+
+fun masked($code: u32, pa: u32, word: u32) f32 {
+    if (word < s.b3) { ret 0.0; }
+    ret element(code, L.A, pa);
+}
+
+fun run_single($code: u32) {
+    val index: u32 = (group[1] * groups[0] + group[0]) * L.GROUP + lane;
+    if (index >= s.d0 * s.d1 * s.d2 * s.d3) { ret; }
+
+    val lo:   u32   = s.b1 + index;
+    val hi:   u32   = s.b2 + (lo < s.b1)::u32;
+    val word: u32   = P.word(lo, hi, s.b, s.b0);
+    val p:    Place = place(index);
+    store_real(p.y, masked(code, p.a, word));
+}
+
+fun run_paired($code: u32) {
+    val half_d3: u32 = s.d3 >> 1;
+    val slot:    u32 = (group[1] * groups[0] + group[0]) * L.GROUP + lane;
+    if (slot >= s.d0 * s.d1 * s.d2 * half_d3) { ret; }
+
+    var r: u32 = slot;
+    val k: u32 = r % half_d3;
+    r = r / half_d3;
+    val i2: u32 = r % s.d2;
+    r = r / s.d2;
+    val i1: u32 = r % s.d1;
+    val i0: u32 = r / s.d1;
+    val i3: u32 = k << 1;
+
+    val pa0: u32 = s.a + i0 * s.a0 + i1 * s.a1 + i2 * s.a2 + i3 * s.a3;
+    val py0: u32 = s.y + i0 * s.y0 + i1 * s.y1 + i2 * s.y2 + i3;
+    val pa1: u32 = pa0 + s.a3;
+
+    val first: u32    = slot << 1;
+    val lo0:   u32    = s.b1 + first;
+    val hi0:   u32    = s.b2 + (lo0 < s.b1)::u32;
+    val words: [4]u32 = P.block((lo0 >> 2) | (hi0 << 30), hi0 >> 2, 0, 0, s.b, s.b0);
+    val lane0: u32    = lo0 & 3;
+    val w0:    u32    = pick(words, lane0);
+    var w1:    u32    = 0;
+    if (lane0 < 3) {
+        w1 = pick(words, lane0 + 1);
+    }
+    or {
+        val lo1: u32 = lo0 + 1;
+        val hi1: u32 = hi0 + (lo1 == 0)::u32;
+        w1 = P.word(lo1, hi1, s.b, s.b0);
+    }
+
+    val v0: f32 = masked(code, pa0, w0);
+    val v1: f32 = masked(code, pa1, w1);
+    store_pair(py0, v0, v1);
+}
+
+fun dropout($code: u32) {
+    if (paired != 0) { run_paired(code); }
+    or               { run_single(code); }
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun single() {
+    dropout(L.SINGLE);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun half() {
+    dropout(L.HALF);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun bfloat() {
+    dropout(L.BFLOAT);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun mixed() {
+    dropout(L.MIXED);
+}

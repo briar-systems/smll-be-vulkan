@@ -9,6 +9,10 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+### Added
+
+- `dropout.mach` computes deterministic Philox4x32-10 masks for `Operation.dropout` / `Kind.dropout`, with packed 16-bit paired output writes when aligned and unshifted (`#100`, companion to `smll#255`). With SMLL `#255` on an RTX 2080 SUPER, a 4x128 training step of SmolLM2-135M with dropout takes 167 ms instead of 388 under `--keep` and 201 ms instead of 431 when checkpointed.
+
 ## [0.16.0] - 2026-12-26
 
 ### Added

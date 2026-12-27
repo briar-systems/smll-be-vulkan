@@ -27,7 +27,7 @@ val NEWEST:               u32   = (1u32 << 22) | (3u32 << 12);  # version whose 
 val BINDINGS:             u32   = 3;
 val ADAM_BINDINGS:        u32   = 5;  # storage buffers of the fused Adam/AdamW kernel
 val ADAM_SLOTS:           u32   = 6;  # those five plus its dynamic uniform block
-val PIPELINES:            u32   = AFFINE_PAIRED + 1;
+val PIPELINES:            u32   = DROPOUT_PAIRED + 1;
 val ADAM_PIPELINE:        u32   = PIPELINES * VARIANTS;
 val NO_PIPELINE:          u32   = ADAM_PIPELINE + 1;
 val SDPA_PIPELINES:       u32   = 7;
@@ -158,6 +158,8 @@ val NORM_CODE:             [_]u8;
 val WINOGRAD_CODE:         [_]u8;
 #[embed("{artifact.rotate.out}")]
 val ROTATE_CODE:           [_]u8;
+#[embed("{artifact.dropout.out}")]
+val DROPOUT_CODE:          [_]u8;
 #[embed("{artifact.sdpa.out}")]
 val SDPA_CODE:             [_]u8;
 #[embed("{artifact.sdpa_tile64.out}")]
@@ -192,6 +194,7 @@ val MODULES: [SHADERS]Shader = [SHADERS]Shader{
     Shader{code: ?NORM_CODE, size: $length_of(NORM_CODE)}, Shader{code: ?WINOGRAD_CODE, size: $length_of(WINOGRAD_CODE)},
     Shader{code: ?ROTATE_CODE, size: $length_of(ROTATE_CODE)}, Shader{code: ?SDPA_CODE, size: $length_of(SDPA_CODE)},
     Shader{code: ?SDPA_TILE64_CODE, size: $length_of(SDPA_TILE64_CODE)}, Shader{code: ?SDPA_GRAD_CODE, size: $length_of(SDPA_GRAD_CODE)},
+    Shader{code: ?DROPOUT_CODE, size: $length_of(DROPOUT_CODE)},
     Shader{}, Shader{}
 };
 val COMPUTE_MODULE:     u32 = 0;
@@ -210,7 +213,8 @@ val ROTATE_MODULE:      u32 = 12;
 val SDPA_MODULE:        u32 = 13;
 val SDPA_TILE64_MODULE: u32 = 14;
 val SDPA_GRAD_MODULE:   u32 = 15;
-val MATRIX_MODULE:      u32 = 16;  # first of those the device multiplies matrices by, one for each format
+val DROPOUT_MODULE:     u32 = 16;
+val MATRIX_MODULE:      u32 = 17;  # first of those the device multiplies matrices by, one for each format
 
 val SDPA_COOP_CODES: [C.FORMATS]Shader = [C.FORMATS]Shader{
     Shader{code: ?SDPA_HALF_CODE, size: $length_of(SDPA_HALF_CODE)},
@@ -343,7 +347,9 @@ val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
     Entry{shader: ROTATE_MODULE, blocking: ?L.ROTATE_SINGLE, typed: 1},
     Entry{shader: ROTATE_MODULE, blocking: ?L.ROTATE_PAIRED, typed: 1},
     Entry{shader: COMPUTE_MODULE, name: "main", blocking: ?L.COMPUTE_PAIRED},
-    Entry{shader: COMPUTE_MODULE, name: "affine", blocking: ?L.COMPUTE_PAIRED}
+    Entry{shader: COMPUTE_MODULE, name: "affine", blocking: ?L.COMPUTE_PAIRED},
+    Entry{shader: DROPOUT_MODULE, blocking: ?L.DROPOUT_SINGLE, typed: 1},
+    Entry{shader: DROPOUT_MODULE, blocking: ?L.DROPOUT_PAIRED, typed: 1}
 };
 # entry points of the typed kernels by storage code, with none for integers alone
 val STORED:              [STORAGES]*u8 = [STORAGES]*u8{"single", "mixed", "half", "bfloat", "mixed"};
@@ -389,6 +395,8 @@ val ROTATE:              u32 = WINOGRAD_OUTPUT + 1;
 val ROTATE_PAIRED:       u32 = ROTATE + 1;
 val GENERAL_PAIRED:      u32 = ROTATE_PAIRED + 1;
 val AFFINE_PAIRED:       u32 = GENERAL_PAIRED + 1;
+val DROPOUT:             u32 = AFFINE_PAIRED + 1;
+val DROPOUT_PAIRED:      u32 = DROPOUT + 1;
 
 # one allocation of driver memory, shared out to buffers of its memory type as regions
 # ---
@@ -2153,11 +2161,15 @@ fun supports(context: ptr, q: *B.Query) u1 {
         val d: *Device = context;
         ret d != nil && sel q.y.some.single && d.limits.maxPerStageDescriptorStorageBuffers >= ADAM_BINDINGS;
     }
+    if (sel q.op.dropout) {
+        ret sdpa_dtype_ok(q.y) && sdpa_dtype_ok(q.a);
+    }
     ret opcode(q.op) != INVALID;
 }
 
 fun opcode(op: B.Operation) u32 {
     if (sel op.sdpa)         { ret L.SDPA; }
+    if (sel op.dropout)      { ret L.DROPOUT; }
     if (sel op.adaptive)     { ret L.ADAPTIVE; }
     if (sel op.rms)          { ret L.RMS; }
     if (sel op.layer)        { ret L.LAYER; }
@@ -3979,6 +3991,11 @@ fun rotate_paired(c: *B.Command, s: *L.Shape) u1 {
         s.ystep >= s.d3 && (s.ystep & 1) == 0;
 }
 
+# whether a dropout command can write two neighbouring 16-bit outputs per word without atomics
+fun dropout_paired(c: *B.Command, s: *L.Shape) u1 {
+    ret narrow_output(c) && paired_output(s) && unshifted(c, ?c.a);
+}
+
 fun dispatch(context: ptr, command: *B.Command) u1 {
     val d: *Device = context;
     if (!d.profile.active) { ret dispatch_inner(d, command); }
@@ -4056,6 +4073,17 @@ fun dispatch_inner(d: *Device, command: *B.Command) u1 {
         s.mode = (c.kind.rotate.inverse != 0)::u32;
         if (rotate_paired(c, ?s)) { ret spread(d, ROTATE_PAIRED, ?s, a, b, y, ceil(count / 2, L.GROUP::usize)); }
         ret spread(d, ROTATE, ?s, a, b, y, ceil(count, L.GROUP::usize));
+    }
+    or (sel c.kind.dropout) {
+        val dr: B.Dropout = c.kind.dropout;
+        s.b     = dr.key::u32;
+        s.b0    = (dr.key >> 32)::u32;
+        s.b1    = dr.offset::u32;
+        s.b2    = (dr.offset >> 32)::u32;
+        s.b3    = dr.threshold;
+        s.types = alone(s.types);
+        if (dropout_paired(c, ?s)) { ret spread(d, DROPOUT_PAIRED, ?s, a, b, y, ceil(count / 2, L.GROUP::usize)); }
+        ret spread(d, DROPOUT, ?s, a, b, y, ceil(count, L.GROUP::usize));
     }
     or (sel c.kind.contract) {
         val is_product: u1 = sel c.kind.contract.product;
@@ -6717,4 +6745,42 @@ test sdpa_lse_and_grad_routing {
     if ((genc.flags & L.SDPA_GRAD_DO_DQ) != 0)                                          { ret 13; }
     if ((genc.flags & L.SDPA_GRAD_DO_DK) == 0 || (genc.flags & L.SDPA_GRAD_DO_DV) == 0) { ret 14; }
     if (genc.dk != 3 || genc.dv != 5 || genc.lse != 7 || genc.alpha != 0.5f32)          { ret 15; }
+}
+
+test dropout_support_and_paired_routing {
+    var d:  Device;
+    val s:  opt[B.DType] = opt[B.DType].some{B.DType.single{}};
+    val h:  opt[B.DType] = opt[B.DType].some{B.DType.half{}};
+    val b:  opt[B.DType] = opt[B.DType].some{B.DType.bfloat{}};
+    val i:  opt[B.DType] = opt[B.DType].some{B.DType.int32{}};
+    val i8: opt[B.DType] = opt[B.DType].some{B.DType.int8{}};
+
+    var q: B.Query = B.Query{op: B.Operation.dropout{}, y: s, a: s};
+    if (!supports(?d, ?q) || opcode(B.Operation.dropout{}) != L.DROPOUT) { ret 1; }
+    q.y = h;
+    q.a = h;
+    if (!supports(?d, ?q)) { ret 2; }
+    q.y = b;
+    q.a = s;
+    if (!supports(?d, ?q)) { ret 3; }
+    q.y = i;
+    if (supports(?d, ?q)) { ret 4; }
+    q.y = s;
+    q.a = i;
+    if (supports(?d, ?q)) { ret 5; }
+    q.a = i8;
+    if (supports(?d, ?q)) { ret 6; }
+
+    var bh: B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    var c:  B.Command = B.Command{
+        kind: B.Kind.dropout{B.Dropout{key: 7, offset: 3, threshold: 0x80000000}},
+        dims: [B.RANK]usize{1, 1, 2, 4},
+        a:    B.View{buffer: ?bh, strides: [B.RANK]usize{8, 8, 4, 1}},
+        y:    B.View{buffer: ?bh, strides: [B.RANK]usize{8, 8, 4, 1}}
+    };
+    var ls: L.Shape = shape(?c, B.Operation.dropout{}, ?c.a, ?c.y);
+    if (!dropout_paired(?c, ?ls)) { ret 7; }
+    c.y.offset = 1;
+    ls         = shape(?c, B.Operation.dropout{}, ?c.a, ?c.y);
+    if (dropout_paired(?c, ?ls)) { ret 8; }
 }
