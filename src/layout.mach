@@ -198,7 +198,24 @@ pub val SDPA_K: u32 = 1;  # key binding in Sdpa.types
 pub val SDPA_V: u32 = 2;  # value binding in Sdpa.types
 pub val SDPA_Y: u32 = 3;  # output binding in Sdpa.types
 
-pub val SDPA_CAUSAL: u32 = 2;  # rows grow monotonically visible within keys
+pub val SDPA_CAUSAL:   u32 = 2;  # rows grow monotonically visible within keys
+pub val SDPA_SAVE_LSE: u32 = 4;  # write per-row natural log-sum-exp to lse
+
+pub val SDPA_GRAD_Q:   u32 = 0;  # query binding in SdpaGrad.types0
+pub val SDPA_GRAD_K:   u32 = 1;  # key binding in SdpaGrad.types0
+pub val SDPA_GRAD_V:   u32 = 2;  # value binding in SdpaGrad.types0
+pub val SDPA_GRAD_DY:  u32 = 3;  # output gradient binding in SdpaGrad.types0
+pub val SDPA_GRAD_Y:   u32 = 4;  # forward output binding in SdpaGrad.types0
+pub val SDPA_GRAD_LSE: u32 = 5;  # forward lse binding in SdpaGrad.types0
+pub val SDPA_GRAD_DQ:  u32 = 6;  # dQ destination binding in SdpaGrad.types0
+pub val SDPA_GRAD_DK:  u32 = 7;  # dK destination binding in SdpaGrad.types0
+pub val SDPA_GRAD_DV:  u32 = 8;  # dV destination binding in SdpaGrad.types1
+
+pub val SDPA_GRAD_CAUSAL:    u32 = 2;   # rows grow monotonically visible within keys
+pub val SDPA_GRAD_DO_DQ:     u32 = 4;   # write dQ
+pub val SDPA_GRAD_DO_DK:     u32 = 8;   # write dK
+pub val SDPA_GRAD_DO_DV:     u32 = 16;  # write dV
+pub val SDPA_GRAD_SPLIT_GQA: u32 = 32;  # write per-query-head f32 partials for GQA reduce_dkv
 
 pub val ELEMENT: u32 = 0;  # one invocation per output element
 pub val GROUPED: u32 = 1;  # one workgroup per output and inner chunk
@@ -569,6 +586,10 @@ pub rec Combine {
 # y1:         output head stride
 # y2:         output row stride
 # y3:         output depth stride
+# lse:        optional log-sum-exp offset
+# lse0:       lse batch stride
+# lse1:       lse head stride
+# lse2:       lse row stride
 # splits:     split-K partitions for short-query decode (1 when direct)
 # g_tile:     query heads grouped per decode workgroup
 pub rec Sdpa {
@@ -606,6 +627,85 @@ pub rec Sdpa {
     y1:         u32;
     y2:         u32;
     y3:         u32;
+    lse:        u32;
+    lse0:       u32;
+    lse1:       u32;
+    lse2:       u32;
     splits:     u32;
     g_tile:     u32;
+}
+
+# uniform block of fused backward scaled dot-product attention over 4-D strided tensors
+# ---
+# d0:      batch count
+# d1:      query head count
+# d2:      query row count
+# d3:      value depth
+# inner:   key count
+# depth:   query and key depth
+# visible: visible keys for query row zero
+# group:   query heads per key/value head
+# types0:  storage code of slots 0..7 at slot * TYPE_WIDTH
+# types1:  storage code of slot 8 (dV) at shift 0
+# flags:   option bitmask (SDPA_GRAD_CAUSAL, SDPA_GRAD_DO_DQ/DK/DV, SDPA_GRAD_SPLIT_GQA)
+# pad0:    explicit 4-byte padding
+# scale:   softmax score scale factor
+# alpha:   output multiplier
+# beta:    prior output multiplier
+# pad1:    explicit 4-byte padding
+# q:       query offset (followed by batch/head/row strides for q, k, v, dy, y, lse, dq, dk, dv)
+pub rec SdpaGrad {
+    d0:      u32;
+    d1:      u32;
+    d2:      u32;
+    d3:      u32;
+    inner:   u32;
+    depth:   u32;
+    visible: u32;
+    group:   u32;
+    types0:  u32;
+    types1:  u32;
+    flags:   u32;
+    pad0:    u32;
+    scale:   f32;
+    alpha:   f32;
+    beta:    f32;
+    pad1:    f32;
+    q:       u32;
+    q0:      u32;
+    q1:      u32;
+    q2:      u32;
+    k:       u32;
+    k0:      u32;
+    k1:      u32;
+    k2:      u32;
+    k3:      u32;
+    v:       u32;
+    v0:      u32;
+    v1:      u32;
+    v2:      u32;
+    dy:      u32;
+    dy0:     u32;
+    dy1:     u32;
+    dy2:     u32;
+    y:       u32;
+    y0:      u32;
+    y1:      u32;
+    y2:      u32;
+    lse:     u32;
+    lse0:    u32;
+    lse1:    u32;
+    lse2:    u32;
+    dq:      u32;
+    dq0:     u32;
+    dq1:     u32;
+    dq2:     u32;
+    dk:      u32;
+    dk0:     u32;
+    dk1:     u32;
+    dk2:     u32;
+    dv:      u32;
+    dv0:     u32;
+    dv1:     u32;
+    dv2:     u32;
 }

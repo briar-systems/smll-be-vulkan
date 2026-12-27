@@ -71,6 +71,7 @@ pub var lane:   u32;
 fun control_barrier(execution: u32, memory: u32, semantics: u32);
 
 # order the workgroup's accesses to its shared memory before every later one
+#[inline("always")]
 pub fun barrier() {
     control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
 }

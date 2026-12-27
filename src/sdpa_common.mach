@@ -1,6 +1,7 @@
 # shared bindings and operand helpers for fused forward SDPA compute shaders
 
 use shader.atomic;
+use shader.math;
 use shader.sync;
 use L: smll_be_vk.layout;
 use O: smll_be_vk.operand;
@@ -9,6 +10,7 @@ val WORKGROUP:              u32 = 2;
 val SHARED_ACQUIRE_RELEASE: u32 = 0x108;
 
 pub val NEG_INF: u32 = 0xff800000;
+pub val LN2:     f32 = 0.6931472f32;
 
 # 32-bit word view of a storage buffer
 pub rec Words {
@@ -69,6 +71,7 @@ pub var lane:   u32;
 fun control_barrier(execution: u32, memory: u32, semantics: u32);
 
 # workgroup execution and shared-memory barrier
+#[inline("always")]
 pub fun sdpa_barrier() {
     control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
 }
@@ -80,6 +83,7 @@ pub fun slot_bits(slot: u32) u32 {
 }
 
 # storage code for one SDPA slot
+#[inline("always")]
 #[relax("float-contract")]
 pub fun slot_code(slot: u32) u32 {
     ret slot_bits(slot) & L.TYPE_MASK;
@@ -153,10 +157,21 @@ pub fun sdpa_store_pair(i: u32, first: f32, second: f32) {
 }
 
 # visible key prefix count for query row r
+#[inline("always")]
 #[relax("float-contract")]
 pub fun row_visible(row: u32) u32 {
     if (row >= p.d2) { ret 0; }
     val v: u32 = p.visible + row;
     if (v > p.inner) { ret p.inner; }
     ret v;
+}
+
+# store natural-log log-sum-exp for one query row when SDPA_SAVE_LSE is requested
+#[relax("float-contract")]
+pub fun sdpa_store_lse(b: u32, h: u32, row: u32, m_log2: f32, l_tot: f32, valid: u1) {
+    if ((p.flags & L.SDPA_SAVE_LSE) == 0 || row >= p.d2) { ret; }
+    var lse: f32 = 0.0 / 0.0;
+    if (valid && l_tot > 0.0) { lse = m_log2 * LN2 + math.log(l_tot); }
+    val at: u32 = p.lse + b * p.lse0 + h * p.lse1 + row * p.lse2;
+    scratch_buf.values[at] = lse:~u32;
 }

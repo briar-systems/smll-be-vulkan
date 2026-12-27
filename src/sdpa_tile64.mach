@@ -598,6 +598,13 @@ fun tile_run($all_f32: u1) {
     if (m[2]:~u32 == C.NEG_INF) { out2 = qn4; }
     if (m[3]:~u32 == C.NEG_INF) { out3 = qn4; }
 
+    if (tx == 0) {
+        C.sdpa_store_lse(b, h, row0, m[0], l_tot[0], m[0]:~u32 != C.NEG_INF);
+        C.sdpa_store_lse(b, h, row0 + 1, m[1], l_tot[1], m[1]:~u32 != C.NEG_INF);
+        C.sdpa_store_lse(b, h, row0 + 2, m[2], l_tot[2], m[2]:~u32 != C.NEG_INF);
+        C.sdpa_store_lse(b, h, row0 + 3, m[3], l_tot[3], m[3]:~u32 != C.NEG_INF);
+    }
+
     $if (all_f32) {
         if (y_quad && p.d3 == 64) {
             val alpha4: f32x4 = f32x4{p.alpha, p.alpha, p.alpha, p.alpha};
