@@ -11,6 +11,12 @@ val SHARED_ACQUIRE_RELEASE: u32 = 0x108;
 
 pub val NEG_INF: u32 = 0xff800000;
 pub val LN2:     f32 = 0.6931472f32;
+pub val LOG2E:   f32 = 1.442695f32;
+
+val HALF_NEG_INF:    u32 = 0xfc00;
+val BFLOAT_NEG_INF:  u32 = 0xff80;
+val HALF_NEG_INF2:   u32 = 0xfc00fc00;
+val BFLOAT_NEG_INF2: u32 = 0xff80ff80;
 
 # 32-bit word view of a storage buffer
 pub rec Words {
@@ -57,8 +63,17 @@ pub var y_quads: Quads;
 #[gpu.storage(0, 4)]
 pub var scratch_buf: Words;
 
-#[gpu.uniform(0, 5)]
+# optional broadcastable additive attention bias
+#[gpu.storage(0, 5, "readonly")]
+pub var bias_buf:   Words;
+#[gpu.storage(0, 5, "readonly")]
+pub var bias_quads: Quads;
+
+#[gpu.uniform(0, 6)]
 pub var p: L.Sdpa;
+
+#[gpu.spec(1)]
+pub var has_bias: u32 = 0;
 
 #[gpu.builtin("workgroup_id")]
 pub var group:  u32x3;
@@ -67,11 +82,64 @@ pub var groups: u32x3;
 #[gpu.builtin("local_invocation_index")]
 pub var lane:   u32;
 
+# whether the compiled pipeline adds a broadcastable additive attention bias
+#[inline("always")]
+#[relax("float-contract")]
+pub fun biased() u1 {
+    ret has_bias != 0;
+}
+
+# score maximum propagating NaN when biased, using GLSL NMax otherwise
+#[inline("always")]
+#[relax("float-contract")]
+pub fun max_score(a: f32, b: f32) f32 {
+    if (biased()) {
+        if (a != a) { ret a; }
+        if (b != b) { ret b; }
+    }
+    ret math.max(a, b);
+}
+
+# whether any lane of v is NaN
+#[inline("always")]
+#[relax("float-contract")]
+pub fun any_nan4(v: f32x4) u1 {
+    ret v[0] != v[0] || v[1] != v[1] || v[2] != v[2] || v[3] != v[3];
+}
+
+#[inline("always")]
+#[relax("float-contract")]
+fun widen_half(h: u32) f32 {
+    val hi:      u32 = h << O.HALF_BITS;
+    val rest:    u32 = (hi >> 3) & 0x0fffe000;
+    val exp:     u32 = rest & 0x0f800000;
+    val special: u32 = 0 - (exp == 0x0f800000)::u32;
+    val tiny:    u32 = 0 - (exp == 0)::u32;
+    val based:   u32 = rest + 0x38000000 + (special & 0x38000000) + (tiny & 0x00800000);
+    val value:   f32 = based:~f32 - (tiny & 0x38800000):~f32;
+    ret (value:~u32 | (hi & 0x80000000)):~f32;
+}
+
+#[inline("always")]
+#[relax("float-contract")]
+fun widen_half4(hi4: u32x4) f32x4 {
+    val rest:    u32x4 = (hi4 >> 3) & u32x4{0x0fffe000, 0x0fffe000, 0x0fffe000, 0x0fffe000};
+    val exp:     u32x4 = rest & u32x4{0x0f800000, 0x0f800000, 0x0f800000, 0x0f800000};
+    val special: u32x4 = exp == u32x4{0x0f800000, 0x0f800000, 0x0f800000, 0x0f800000};
+    val tiny:    u32x4 = exp == u32x4{0, 0, 0, 0};
+    val based:   u32x4 = rest + u32x4{0x38000000, 0x38000000, 0x38000000, 0x38000000} +
+        (special & u32x4{0x38000000, 0x38000000, 0x38000000, 0x38000000}) +
+        (tiny & u32x4{0x00800000, 0x00800000, 0x00800000, 0x00800000});
+    val value: f32x4 = based:~f32x4 - (tiny & u32x4{0x38800000, 0x38800000, 0x38800000, 0x38800000}):~f32x4;
+    ret (value:~u32x4 | (hi4 & u32x4{0x80000000, 0x80000000, 0x80000000, 0x80000000})):~f32x4;
+}
+
 #[intrinsic("spirv", "core", "OpControlBarrier")]
 fun control_barrier(execution: u32, memory: u32, semantics: u32);
 
 # workgroup execution and shared-memory barrier
 #[inline("always")]
+#[relax("float-contract")]
 pub fun sdpa_barrier() {
     control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
 }
@@ -115,6 +183,100 @@ pub fun sdpa_read(slot: u32, i: u32) f32 {
     val half: u32 = (shared_word(slot, i >> 1) >> ((i & 1) * O.HALF_BITS)) & O.HALF_MASK;
     if (code == L.HALF) { ret O.widen(half); }
     ret (half << O.HALF_BITS):~f32;
+}
+
+# load element i of the additive attention bias as f32
+#[relax("float-contract")]
+pub fun bias_read(i: u32) f32 {
+    val code: u32 = slot_code(L.SDPA_BIAS);
+    if (code == L.SINGLE) { ret bias_buf.values[i]:~f32; }
+
+    val half: u32 = (bias_buf.values[i >> 1] >> ((i & 1) * O.HALF_BITS)) & O.HALF_MASK;
+    if (code == L.HALF) { ret widen_half(half); }
+    ret (half << O.HALF_BITS):~f32;
+}
+
+# whether bias element i has a raw bit pattern other than -inf
+#[inline("always")]
+#[relax("float-contract")]
+pub fun bias_not_neg_inf(i: u32) u1 {
+    val code: u32 = slot_code(L.SDPA_BIAS);
+    if (code == L.SINGLE) { ret bias_buf.values[i] != NEG_INF; }
+
+    val half: u32 = (bias_buf.values[i >> 1] >> ((i & 1) * O.HALF_BITS)) & O.HALF_MASK;
+    if (code == L.HALF) { ret half != HALF_NEG_INF; }
+    ret half != BFLOAT_NEG_INF;
+}
+
+# load four consecutive key bias values at [key0..key0+3], zeroing lanes >= vis
+#[inline("always")]
+#[relax("float-contract")]
+pub fun bias_read4(row_base: u32, key0: u32, vis: u32) f32x4 {
+    if (key0 >= vis) { ret f32x4{0.0, 0.0, 0.0, 0.0}; }
+    if (p.bias3 == 0) {
+        val b:  f32 = bias_read(row_base);
+        var x1: f32 = 0.0;
+        var x2: f32 = 0.0;
+        var x3: f32 = 0.0;
+        if (key0 + 1 < vis) { x1 = b; }
+        if (key0 + 2 < vis) { x2 = b; }
+        if (key0 + 3 < vis) { x3 = b; }
+        ret f32x4{b, x1, x2, x3};
+    }
+    if (p.bias3 == 1 && key0 + 4 <= vis) {
+        val off:  u32 = row_base + key0;
+        val code: u32 = slot_code(L.SDPA_BIAS);
+        if (code == L.SINGLE && (off & 3) == 0) {
+            ret bias_quads.values[off >> 2]:~f32x4;
+        }
+        if (code != L.SINGLE && (off & 1) == 0) {
+            val w0: u32 = bias_buf.values[off >> 1];
+            val w1: u32 = bias_buf.values[(off >> 1) + 1];
+            if (code == L.BFLOAT) {
+                ret f32x4{
+                    (w0 << O.HALF_BITS):~f32,
+                    (w0 & ~O.HALF_MASK):~f32,
+                    (w1 << O.HALF_BITS):~f32,
+                    (w1 & ~O.HALF_MASK):~f32
+                };
+            }
+            ret widen_half4(u32x4{w0 << O.HALF_BITS, w0 & ~O.HALF_MASK, w1 << O.HALF_BITS, w1 & ~O.HALF_MASK});
+        }
+    }
+    var x0: f32 = bias_read(row_base + key0 * p.bias3);
+    var x1: f32 = 0.0;
+    var x2: f32 = 0.0;
+    var x3: f32 = 0.0;
+    if (key0 + 1 < vis) { x1 = bias_read(row_base + (key0 + 1) * p.bias3); }
+    if (key0 + 2 < vis) { x2 = bias_read(row_base + (key0 + 2) * p.bias3); }
+    if (key0 + 3 < vis) { x3 = bias_read(row_base + (key0 + 3) * p.bias3); }
+    ret f32x4{x0, x1, x2, x3};
+}
+
+# whether any visible key in [key0..key0+3] has a bias bit pattern other than -inf
+#[inline("always")]
+#[relax("float-contract")]
+pub fun bias_any4(row_base: u32, key0: u32, vis: u32) u1 {
+    if (key0 >= vis)  { ret 0; }
+    if (p.bias3 == 0) { ret bias_not_neg_inf(row_base); }
+    if (p.bias3 == 1 && key0 + 4 <= vis) {
+        val off:  u32 = row_base + key0;
+        val code: u32 = slot_code(L.SDPA_BIAS);
+        if (code == L.SINGLE && (off & 3) == 0) {
+            val v: u32x4 = bias_quads.values[off >> 2];
+            ret v[0] != NEG_INF || v[1] != NEG_INF || v[2] != NEG_INF || v[3] != NEG_INF;
+        }
+        if (code != L.SINGLE && (off & 1) == 0) {
+            var pat: u32 = HALF_NEG_INF2;
+            if (code == L.BFLOAT) { pat = BFLOAT_NEG_INF2; }
+            ret bias_buf.values[off >> 1] != pat || bias_buf.values[(off >> 1) + 1] != pat;
+        }
+    }
+    if (bias_not_neg_inf(row_base + key0 * p.bias3))                         { ret 1; }
+    if (key0 + 1 < vis && bias_not_neg_inf(row_base + (key0 + 1) * p.bias3)) { ret 1; }
+    if (key0 + 2 < vis && bias_not_neg_inf(row_base + (key0 + 2) * p.bias3)) { ret 1; }
+    if (key0 + 3 < vis && bias_not_neg_inf(row_base + (key0 + 3) * p.bias3)) { ret 1; }
+    ret 0;
 }
 
 #[relax("float-contract")]

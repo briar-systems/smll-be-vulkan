@@ -16,8 +16,17 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 
 | Functions | |
 | :--- | :--- |
+| [`biased`](#biased) | whether the compiled pipeline adds a broadcastable additive attention bias |
 | [`sdpa_barrier`](#sdpa_barrier) | workgroup execution and shared-memory barrier |
 | [`slot_code`](#slot_code) | storage code for one SdpaGrad slot |
+| [`bias_read`](#bias_read) | load element i of the additive attention bias as f32 |
+| [`bias_not_neg_inf`](#bias_not_neg_inf) | whether bias element i has a raw bit pattern other than -inf |
+| [`bias_read4`](#bias_read4) | load four consecutive key bias values at [key0..key0+3], zeroing lanes >= vis |
+| [`bias_any4`](#bias_any4) | whether any visible key in [key0..key0+3] has a bias bit pattern other than -inf |
+| [`bias_read4_rows`](#bias_read4_rows) | load bias values for four consecutive query rows [row0..row0+3] at one key, zeroing invisible or OOB rows |
+| [`bias_any4_rows`](#bias_any4_rows) | whether any visible row in [row0..row0+3] at key has a bias bit pattern other than -inf |
+| [`add_bias4`](#add_bias4) | add bias * log2(e) to score lanes, forcing lanes with bit-exact -inf bias to -inf |
+| [`mask_neg_inf4`](#mask_neg_inf4) | zero lanes where the pre-exp2 score z is bit-exact -inf |
 | [`read_f32`](#read_f32) | read one element from input binding slot as f32 |
 | [`read_u16_slot`](#read_u16_slot) | read one 16-bit raw element word from input binding slot (Q, K, V, or dY) |
 | [`write_out_u32`](#write_out_u32) | |
@@ -56,7 +65,10 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | `out0_quads` | `Quads` |  |  |
 | `out1_buf` | `Words` |  | binding 6 holds dV in dkv and a live placeholder buffer in prep/dq |
 | `out1_quads` | `Quads` |  |  |
+| `bias_buf` | `Words` |  | optional broadcastable additive attention bias |
+| `bias_quads` | `Quads` |  |  |
 | `p` | `smll_be_vk.layout.SdpaGrad` |  |  |
+| `has_bias` | `u32` | `0` |  |
 | `group` | `u32x3` |  |  |
 | `groups` | `u32x3` |  |  |
 | `lane` | `u32` |  |  |
@@ -95,10 +107,21 @@ pub rec Elements {
 
 ## Functions
 
+### biased
+
+```mach
+#[inline("always")]
+#[relax("float-contract")]
+pub fun biased() u1
+```
+
+whether the compiled pipeline adds a broadcastable additive attention bias
+
 ### sdpa_barrier
 
 ```mach
 #[inline("always")]
+#[relax("float-contract")]
 pub fun sdpa_barrier()
 ```
 
@@ -113,6 +136,85 @@ pub fun slot_code(slot: u32) u32
 ```
 
 storage code for one SdpaGrad slot
+
+### bias_read
+
+```mach
+#[relax("float-contract")]
+pub fun bias_read(i: u32) f32
+```
+
+load element i of the additive attention bias as f32
+
+### bias_not_neg_inf
+
+```mach
+#[inline("always")]
+#[relax("float-contract")]
+pub fun bias_not_neg_inf(i: u32) u1
+```
+
+whether bias element i has a raw bit pattern other than -inf
+
+### bias_read4
+
+```mach
+#[inline("always")]
+#[relax("float-contract")]
+pub fun bias_read4(row_base: u32, key0: u32, vis: u32) f32x4
+```
+
+load four consecutive key bias values at [key0..key0+3], zeroing lanes >= vis
+
+### bias_any4
+
+```mach
+#[inline("always")]
+#[relax("float-contract")]
+pub fun bias_any4(row_base: u32, key0: u32, vis: u32) u1
+```
+
+whether any visible key in [key0..key0+3] has a bias bit pattern other than -inf
+
+### bias_read4_rows
+
+```mach
+#[inline("always")]
+#[relax("float-contract")]
+pub fun bias_read4_rows(bh_base: u32, row0: u32, key: u32) f32x4
+```
+
+load bias values for four consecutive query rows [row0..row0+3] at one key, zeroing invisible or OOB rows
+
+### bias_any4_rows
+
+```mach
+#[inline("always")]
+#[relax("float-contract")]
+pub fun bias_any4_rows(bh_base: u32, row0: u32, key: u32) u1
+```
+
+whether any visible row in [row0..row0+3] at key has a bias bit pattern other than -inf
+
+### add_bias4
+
+```mach
+#[inline("always")]
+#[relax("float-contract")]
+pub fun add_bias4(z: f32x4, b: f32x4, log2e4: f32x4) f32x4
+```
+
+add bias * log2(e) to score lanes, forcing lanes with bit-exact -inf bias to -inf
+
+### mask_neg_inf4
+
+```mach
+#[inline("always")]
+#[relax("float-contract")]
+pub fun mask_neg_inf4(p_val: f32x4, z_val: f32x4) f32x4
+```
+
+zero lanes where the pre-exp2 score z is bit-exact -inf
 
 ### read_f32
 

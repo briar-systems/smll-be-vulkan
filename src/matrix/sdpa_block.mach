@@ -4,7 +4,9 @@
 # attention probabilities P are split into two 16-bit terms P_hi + P_lo so Tensor Core P @ V retains near-binary32
 # precision across both binary16 and bfloat16
 
+use shader.atomic;
 use shader.math;
+use shader.sync;
 use L: smll_be_vk.layout;
 use O: smll_be_vk.operand;
 use C: smll_be_vk.sdpa_common;
@@ -35,6 +37,8 @@ var sh_kv:  [2304]u32;
 var sh_sp:  [4608]u32;
 #[gpu.shared]
 var sh_red: [128]f32;
+#[gpu.shared]
+var sh_any: [3]u32;
 
 #[intrinsic("spirv", "core", "OpCooperativeMatrixLoadKHR")]
 fun load_sh[M](from: *u32, layout: u32, stride: u32) M;
@@ -51,6 +55,36 @@ fun native_code[Elem]() u32 {
     var probe: Elem;
     $if ($type_of(probe) == bf16) { ret L.BFLOAT; }
     ret L.HALF;
+}
+
+#[inline("always")]
+#[relax("float-contract")]
+fun native_neg_inf2[Elem]() u32 {
+    var probe: Elem;
+    $if ($type_of(probe) == bf16) { ret 0xff80ff80; }
+    ret 0xfc00fc00;
+}
+
+#[inline("always")]
+#[relax("float-contract")]
+fun unpack_native4[Elem](w0: u32, w1: u32) f32x4 {
+    var probe: Elem;
+    $if ($type_of(probe) == bf16) {
+        ret f32x4{
+            (w0 << O.HALF_BITS):~f32,
+            (w0 & ~O.HALF_MASK):~f32,
+            (w1 << O.HALF_BITS):~f32,
+            (w1 & ~O.HALF_MASK):~f32
+        };
+    }
+    $or {
+        ret f32x4{
+            ((w0 & O.HALF_MASK)::u16:~f16)::f32,
+            ((w0 >> O.HALF_BITS)::u16:~f16)::f32,
+            ((w1 & O.HALF_MASK)::u16:~f16)::f32,
+            ((w1 >> O.HALF_BITS)::u16:~f16)::f32
+        };
+    }
 }
 
 #[inline("always")]
@@ -283,6 +317,7 @@ pub fun coop_64[Left, Right, Sum, Elem]() {
     val q1:       Left = load_sh[Left](?sh_kv[q_sh_off + 8], ROWS, st_64);
     val q2:       Left = load_sh[Left](?sh_kv[q_sh_off + 16], ROWS, st_64);
     val q3:       Left = load_sh[Left](?sh_kv[q_sh_off + 24], ROWS, st_64);
+    if (C.biased() && lane == 0) { sh_any[0] = 0; }
     C.sdpa_barrier();
 
     val r:        u32 = lane >> 1;
@@ -310,8 +345,51 @@ pub fun coop_64[Left, Right, Sum, Elem]() {
     val sr_off:  u32   = r * st_f32 + col_off;
     val pw_off:  u32   = r * st_64 + side * 16;
 
+    var slot: u32 = 0;
+
     var kc: u32 = 0;
     for (kc < max_vis) {
+        if (C.biased()) {
+            # skipping all-(-inf) tiles assumes finite Q/K (matching causal masking)
+            val b_row:   u32 = p.bias + b * p.bias0 + h * p.bias1 + (r0 + r) * p.bias2;
+            val b_key:   u32 = kc + col_off;
+            var any_loc: u1  = 0;
+            if (kc + col_off + 32 <= vis && p.bias3 == 1 && ((b_row + b_key) & 7) == 0 && C.slot_code(L.SDPA_BIAS) == native_code[Elem]()) {
+                val qi:  u32   = (b_row + b_key) >> 3;
+                val pat: u32   = native_neg_inf2[Elem]();
+                val q0:  u32x4 = C.bias_quads.values[qi];
+                any_loc = q0[0] != pat || q0[1] != pat || q0[2] != pat || q0[3] != pat;
+                if (!any_loc) {
+                    val q1: u32x4 = C.bias_quads.values[qi + 1];
+                    any_loc = q1[0] != pat || q1[1] != pat || q1[2] != pat || q1[3] != pat;
+                }
+                if (!any_loc) {
+                    val q2: u32x4 = C.bias_quads.values[qi + 2];
+                    any_loc = q2[0] != pat || q2[1] != pat || q2[2] != pat || q2[3] != pat;
+                }
+                if (!any_loc) {
+                    val q3: u32x4 = C.bias_quads.values[qi + 3];
+                    any_loc = q3[0] != pat || q3[1] != pat || q3[2] != pat || q3[3] != pat;
+                }
+            }
+            or {
+                any_loc = C.bias_any4(b_row, b_key + 0, vis) || C.bias_any4(b_row, b_key + 4, vis) ||
+                    C.bias_any4(b_row, b_key + 8, vis) || C.bias_any4(b_row, b_key + 12, vis) ||
+                    C.bias_any4(b_row, b_key + 16, vis) || C.bias_any4(b_row, b_key + 20, vis) ||
+                    C.bias_any4(b_row, b_key + 24, vis) || C.bias_any4(b_row, b_key + 28, vis);
+            }
+            if (any_loc) { atomic.atomic_or_u32(?sh_any[slot], sync.SCOPE_WORKGROUP, sync.SEMANTICS_RELAXED, 1); }
+            var next_slot: u32 = slot + 1;
+            if (next_slot == 3) { next_slot = 0; }
+            if (lane == 0)      { sh_any[next_slot] = 0; }
+            C.sdpa_barrier();
+            val tile_active: u1 = sh_any[slot] != 0;
+            slot = next_slot;
+            if (!tile_active) {
+                kc = kc + 64;
+                cnt;
+            }
+        }
         stage_tile[Elem](0, L.SDPA_K, k_base, p.k2, kc, p.inner, p.depth, 64, 64);
         C.sdpa_barrier();
 
@@ -371,6 +449,40 @@ pub fun coop_64[Left, Right, Sum, Elem]() {
             sc5 = masked_scores4(sr_off + 20, kc + col_off + 20, vis, p.scale_log2, neg_inf);
             sc6 = masked_scores4(sr_off + 24, kc + col_off + 24, vis, p.scale_log2, neg_inf);
             sc7 = masked_scores4(sr_off + 28, kc + col_off + 28, vis, p.scale_log2, neg_inf);
+        }
+        if (C.biased()) {
+            val b_row:  u32   = p.bias + b * p.bias0 + h * p.bias1 + (r0 + r) * p.bias2;
+            val b_key:  u32   = kc + col_off;
+            val log2e4: f32x4 = splat(C.LOG2E);
+            if (all_vis && p.bias3 == 1 && ((b_row + b_key) & 7) == 0 && C.slot_code(L.SDPA_BIAS) == native_code[Elem]()) {
+                val qi: u32   = (b_row + b_key) >> 3;
+                val q0: u32x4 = C.bias_quads.values[qi + 0];
+                val q1: u32x4 = C.bias_quads.values[qi + 1];
+                val q2: u32x4 = C.bias_quads.values[qi + 2];
+                val q3: u32x4 = C.bias_quads.values[qi + 3];
+                sc0 = sc0 + unpack_native4[Elem](q0[0], q0[1]) * log2e4;
+                sc1 = sc1 + unpack_native4[Elem](q0[2], q0[3]) * log2e4;
+                sc2 = sc2 + unpack_native4[Elem](q1[0], q1[1]) * log2e4;
+                sc3 = sc3 + unpack_native4[Elem](q1[2], q1[3]) * log2e4;
+                sc4 = sc4 + unpack_native4[Elem](q2[0], q2[1]) * log2e4;
+                sc5 = sc5 + unpack_native4[Elem](q2[2], q2[3]) * log2e4;
+                sc6 = sc6 + unpack_native4[Elem](q3[0], q3[1]) * log2e4;
+                sc7 = sc7 + unpack_native4[Elem](q3[2], q3[3]) * log2e4;
+            }
+            or {
+                sc0 = sc0 + C.bias_read4(b_row, b_key + 0, vis) * log2e4;
+                sc1 = sc1 + C.bias_read4(b_row, b_key + 4, vis) * log2e4;
+                sc2 = sc2 + C.bias_read4(b_row, b_key + 8, vis) * log2e4;
+                sc3 = sc3 + C.bias_read4(b_row, b_key + 12, vis) * log2e4;
+                sc4 = sc4 + C.bias_read4(b_row, b_key + 16, vis) * log2e4;
+                sc5 = sc5 + C.bias_read4(b_row, b_key + 20, vis) * log2e4;
+                sc6 = sc6 + C.bias_read4(b_row, b_key + 24, vis) * log2e4;
+                sc7 = sc7 + C.bias_read4(b_row, b_key + 28, vis) * log2e4;
+            }
+            if (C.any_nan4(sc0) || C.any_nan4(sc1) || C.any_nan4(sc2) || C.any_nan4(sc3) ||
+                C.any_nan4(sc4) || C.any_nan4(sc5) || C.any_nan4(sc6) || C.any_nan4(sc7)) {
+                l_part = 0.0 / 0.0;
+            }
         }
         val m_loc: f32 = math.max(
             math.max(math.max(max4(sc0), max4(sc1)), math.max(max4(sc2), max4(sc3))),

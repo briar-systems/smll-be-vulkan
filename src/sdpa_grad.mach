@@ -213,6 +213,29 @@ fun mask_key4(v: f32x4, key: u32, row0: u32, vis0: u32, vis1: u32, vis2: u32, vi
 
 #[inline("always")]
 #[relax("float-contract")]
+fun tile_any_barrier(any_loc: u1, ty: u32, tx: u32) u1 {
+    var any_f: f32 = 0.0;
+    if (any_loc) { any_f = 1.0; }
+    sh_c[lane] = f32x4{any_f, 0.0, 0.0, 0.0};
+    C.sdpa_barrier();
+    if (tx == 0) {
+        val sb: u32 = ty * 16;
+        val rs: f32 = (sh_c[sb + 0][0] + sh_c[sb + 1][0] + sh_c[sb + 2][0] + sh_c[sb + 3][0]) +
+            (sh_c[sb + 4][0] + sh_c[sb + 5][0] + sh_c[sb + 6][0] + sh_c[sb + 7][0]) +
+            (sh_c[sb + 8][0] + sh_c[sb + 9][0] + sh_c[sb + 10][0] + sh_c[sb + 11][0]) +
+            (sh_c[sb + 12][0] + sh_c[sb + 13][0] + sh_c[sb + 14][0] + sh_c[sb + 15][0]);
+        sh_p[ty] = f32x4{rs, 0.0, 0.0, 0.0};
+    }
+    C.sdpa_barrier();
+    val tot: f32 = (sh_p[0][0] + sh_p[1][0] + sh_p[2][0] + sh_p[3][0]) +
+        (sh_p[4][0] + sh_p[5][0] + sh_p[6][0] + sh_p[7][0]) +
+        (sh_p[8][0] + sh_p[9][0] + sh_p[10][0] + sh_p[11][0]) +
+        (sh_p[12][0] + sh_p[13][0] + sh_p[14][0] + sh_p[15][0]);
+    ret tot != 0.0;
+}
+
+#[inline("always")]
+#[relax("float-contract")]
 fun propagate_qnan4(v: f32x4, lse: f32x4, qnan: f32) f32x4 {
     var x0: f32 = v[0];
     var x1: f32 = v[1];
@@ -412,20 +435,41 @@ fun dkv_run($all_f32: u1) {
     val c0:       u32   = tx * 2;
     val c1:       u32   = c0 + 1;
 
-    var gh: u32 = 0;
+    val log2e4: f32x4 = splat(C.LOG2E);
+    var gh:     u32   = 0;
     for (gh < gh_n) {
         val h:       u32 = h0 + gh;
         val q_base:  u32 = p.q + b * p.q0 + h * p.q1;
         val dy_base: u32 = p.dy + b * p.dy0 + h * p.dy1;
         val dl_base: u32 = (b * p.d1 + h) * p.d2;
+        val bh_base: u32 = p.bias + b * p.bias0 + h * p.bias1;
 
         var r0: u32 = r_start;
         for (r0 < p.d2) {
+            val r_c0:   u32 = r0 + c0;
+            val r_c1:   u32 = r0 + c1;
+            val vis_c0: u32 = C.row_visible(r_c0);
+            val vis_c1: u32 = C.row_visible(r_c1);
+            if (C.biased()) {
+                # keep tile active if any visible (row, key) has non-(-inf) bias or NaN lse;
+                # skipping all-(-inf) finite-lse tiles assumes finite Q/K
+                var any_loc: u1 = 0;
+                if (r_c0 < p.d2 && key0 < vis_c0) {
+                    val l0_raw: f32 = C.dlse_buf.values[(dl_base + r_c0) * 2 + 1]:~f32;
+                    if (l0_raw != l0_raw || C.bias_any4(bh_base + r_c0 * p.bias2, key0, vis_c0)) { any_loc = 1; }
+                }
+                if (!any_loc && r_c1 < p.d2 && key0 < vis_c1) {
+                    val l1_raw: f32 = C.dlse_buf.values[(dl_base + r_c1) * 2 + 1]:~f32;
+                    if (l1_raw != l1_raw || C.bias_any4(bh_base + r_c1 * p.bias2, key0, vis_c1)) { any_loc = 1; }
+                }
+                if (!tile_any_barrier(any_loc, ty, tx)) {
+                    r0 = r0 + BR;
+                    cnt;
+                }
+            }
             stage_32x64_R(all_f32, L.SDPA_GRAD_Q, q_base, p.q2, r0, p.d2, p.depth, q_quad);
             C.sdpa_barrier();
 
-            val r_c0: u32 = r0 + c0;
-            val r_c1: u32 = r0 + c1;
             var d_c0: f32 = 0.0;
             var d_c1: f32 = 0.0;
             var l_c0: f32 = 0.0;
@@ -456,14 +500,18 @@ fun dkv_run($all_f32: u1) {
                 dq   = dq + 1;
             }
 
-            var p_c0: f32x4 = math.exp2_4(s_c0 * sc4 - splat(l_c0));
-            var p_c1: f32x4 = math.exp2_4(s_c1 * sc4 - splat(l_c1));
+            var z_c0: f32x4 = s_c0 * sc4;
+            var z_c1: f32x4 = s_c1 * sc4;
+            if (C.biased()) {
+                if (r_c0 < p.d2) { z_c0 = C.add_bias4(z_c0, C.bias_read4(bh_base + r_c0 * p.bias2, key0, vis_c0), log2e4); }
+                if (r_c1 < p.d2) { z_c1 = C.add_bias4(z_c1, C.bias_read4(bh_base + r_c1 * p.bias2, key0, vis_c1), log2e4); }
+            }
+            var p_c0: f32x4 = C.mask_neg_inf4(math.exp2_4(z_c0 - splat(l_c0)), z_c0);
+            var p_c1: f32x4 = C.mask_neg_inf4(math.exp2_4(z_c1 - splat(l_c1)), z_c1);
             if (l_c0 != l_c0) { p_c0 = qn4; }
             if (l_c1 != l_c1) { p_c1 = qn4; }
-            val vis_c0: u32 = C.row_visible(r_c0);
-            val vis_c1: u32 = C.row_visible(r_c1);
-            val bound0: u1  = r_c0 >= p.d2 || key0 + 4 > vis_c0;
-            val bound1: u1  = r_c1 >= p.d2 || key0 + 4 > vis_c1;
+            val bound0: u1 = r_c0 >= p.d2 || key0 + 4 > vis_c0;
+            val bound1: u1 = r_c1 >= p.d2 || key0 + 4 > vis_c1;
             if (bound0) { p_c0 = mask_4(p_c0, r_c0 < p.d2, vis_c0, key0); }
             if (bound1) { p_c1 = mask_4(p_c1, r_c1 < p.d2, vis_c1, key0); }
 
@@ -634,8 +682,35 @@ fun dq_run($all_f32: u1) {
     val c0:       u32   = tx * 2;
     val c1:       u32   = c0 + 1;
 
-    var kc: u32 = 0;
+    val bh_base: u32   = p.bias + b * p.bias0 + h * p.bias1;
+    val log2e4:  f32x4 = splat(C.LOG2E);
+    var kc:      u32   = 0;
     for (kc < max_vis) {
+        val kc0: u32 = kc + c0;
+        val kc1: u32 = kc + c1;
+        val bh0: u32 = bh_base + kc0 * p.bias3;
+        val bh1: u32 = bh_base + kc1 * p.bias3;
+        if (C.biased()) {
+            # keep tile active if any visible (row, key) has non-(-inf) bias or NaN lse;
+            # skipping all-(-inf) finite-lse tiles assumes finite Q/K
+            val ok0_0:   u1 = row0 + 0 < p.d2 && kc0 < vis0;
+            val ok0_1:   u1 = row0 + 1 < p.d2 && kc0 < vis1;
+            val ok0_2:   u1 = row0 + 2 < p.d2 && kc0 < vis2;
+            val ok0_3:   u1 = row0 + 3 < p.d2 && kc0 < vis3;
+            val ok1_0:   u1 = row0 + 0 < p.d2 && kc1 < vis0;
+            val ok1_1:   u1 = row0 + 1 < p.d2 && kc1 < vis1;
+            val ok1_2:   u1 = row0 + 2 < p.d2 && kc1 < vis2;
+            val ok1_3:   u1 = row0 + 3 < p.d2 && kc1 < vis3;
+            val row_nan: u1 = ((ok0_0 || ok1_0) && lse_vec[0] != lse_vec[0]) ||
+                ((ok0_1 || ok1_1) && lse_vec[1] != lse_vec[1]) ||
+                ((ok0_2 || ok1_2) && lse_vec[2] != lse_vec[2]) ||
+                ((ok0_3 || ok1_3) && lse_vec[3] != lse_vec[3]);
+            val any_loc: u1 = row_nan || C.bias_any4_rows(bh0, row0, kc0) || C.bias_any4_rows(bh1, row0, kc1);
+            if (!tile_any_barrier(any_loc, ty, tx)) {
+                kc = kc + BR;
+                cnt;
+            }
+        }
         stage_32x64_R(all_f32, L.SDPA_GRAD_V, v_base, p.v2, kc, p.inner, p.d3, v_quad);
         C.sdpa_barrier();
 
@@ -677,12 +752,16 @@ fun dq_run($all_f32: u1) {
             dq   = dq + 1;
         }
 
-        val p_c0:  f32x4 = propagate_qnan4(math.exp2_4(s_c0 * sc4 - lse_vec), lse_vec, qnan);
-        val p_c1:  f32x4 = propagate_qnan4(math.exp2_4(s_c1 * sc4 - lse_vec), lse_vec, qnan);
+        var z_c0: f32x4 = s_c0 * sc4;
+        var z_c1: f32x4 = s_c1 * sc4;
+        if (C.biased()) {
+            z_c0 = C.add_bias4(z_c0, C.bias_read4_rows(bh0, row0, kc0), log2e4);
+            z_c1 = C.add_bias4(z_c1, C.bias_read4_rows(bh1, row0, kc1), log2e4);
+        }
+        val p_c0:  f32x4 = propagate_qnan4(C.mask_neg_inf4(math.exp2_4(z_c0 - lse_vec), z_c0), lse_vec, qnan);
+        val p_c1:  f32x4 = propagate_qnan4(C.mask_neg_inf4(math.exp2_4(z_c1 - lse_vec), z_c1), lse_vec, qnan);
         var ds_c0: f32x4 = p_c0 * (dp_c0 - d_vec);
         var ds_c1: f32x4 = p_c1 * (dp_c1 - d_vec);
-        val kc0:   u32   = kc + c0;
-        val kc1:   u32   = kc + c1;
         val full:  u1    = row0 + 3 < p.d2 && kc1 < vis0;
         if (!full) {
             ds_c0 = mask_key4(ds_c0, kc0, row0, vis0, vis1, vis2, vis3);
