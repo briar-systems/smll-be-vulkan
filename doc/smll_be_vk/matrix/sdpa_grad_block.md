@@ -10,10 +10,15 @@ P and dS are split into hi + lo 16-bit terms so Tensor Core backward products re
 
 Source: [`src/matrix/sdpa_grad_block.mach`](../../../src/matrix/sdpa_grad_block.mach)
 
+| Type | | |
+| :--- | :--- | :--- |
+| [`Plain`](#plain) | `rec` |  |
+| [`Biased`](#biased) | `rec` |  |
+
 | Functions | |
 | :--- | :--- |
-| [`coop_dkv_64`](#coop_dkv_64) | cooperative-matrix 16x16x16 backward dK and dV kernel (BC = 64 keys, BR = 32 queries, 128 threads) preserve NoContraction to match main and avoid Tensor Core scheduling/register regressions on unbiased backward |
-| [`coop_dq_64`](#coop_dq_64) | cooperative-matrix 16x16x16 backward dQ kernel (BR = 64 queries, BC = 32 keys, 128 threads) preserve NoContraction to match main and avoid Tensor Core scheduling/register regressions on unbiased backward |
+| [`coop_dkv_64`](#coop_dkv_64) | cooperative-matrix 16x16x16 backward dK and dV kernel (BC = 64 keys, BR = 32 queries, 128 threads) |
+| [`coop_dq_64`](#coop_dq_64) | cooperative-matrix 16x16x16 backward dQ kernel (BR = 64 queries, BC = 32 keys, 128 threads) |
 
 ---
 
@@ -23,23 +28,41 @@ Source: [`src/matrix/sdpa_grad_block.mach`](../../../src/matrix/sdpa_grad_block.
 | :--- | :--- | :--- | :--- |
 | `lanes` | `u32` | `32` |  |
 
+## Types
+
+### Plain
+
+```mach
+pub rec Plain {
+    pad: u8;
+}
+```
+
+### Biased
+
+```mach
+pub rec Biased {
+    pad: u8;
+}
+```
+
 ## Functions
 
 ### coop_dkv_64
 
 ```mach
-pub fun coop_dkv_64[Left, Right, Sum, Elem]()
+#[relax("float-contract")]
+pub fun coop_dkv_64[Left, Right, Sum, Elem, Mode]()
 ```
 
 cooperative-matrix 16x16x16 backward dK and dV kernel (BC = 64 keys, BR = 32 queries, 128 threads)
-preserve NoContraction to match main and avoid Tensor Core scheduling/register regressions on unbiased backward
 
 ### coop_dq_64
 
 ```mach
-pub fun coop_dq_64[Left, Right, Sum, Elem]()
+#[relax("float-contract")]
+pub fun coop_dq_64[Left, Right, Sum, Elem, Mode]()
 ```
 
 cooperative-matrix 16x16x16 backward dQ kernel (BR = 64 queries, BC = 32 keys, 128 threads)
-preserve NoContraction to match main and avoid Tensor Core scheduling/register regressions on unbiased backward
 

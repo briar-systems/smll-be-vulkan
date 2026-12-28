@@ -1,0 +1,32 @@
+# cooperative-matrix 16x16x16 biased backward FlashAttention-2 shader in bfloat16
+
+use smll_be_vk.matrix.sdpa_grad_block.Biased;
+use smll_be_vk.matrix.sdpa_grad_block.coop_dkv_64;
+use smll_be_vk.matrix.sdpa_grad_block.coop_dq_64;
+use smll_be_vk.matrix.sdpa_grad_block.lanes;
+
+val HIGH:     u32 = 16;
+val DEEP:     u32 = 16;
+val WIDE:     u32 = 16;
+val SUBGROUP: u32 = 3;
+
+#[handle("spirv", "cooperative_matrix", bf16, SUBGROUP, HIGH, DEEP, 0)]
+def Left;
+#[handle("spirv", "cooperative_matrix", bf16, SUBGROUP, DEEP, WIDE, 1)]
+def Right;
+#[handle("spirv", "cooperative_matrix", f32, SUBGROUP, HIGH, WIDE, 2)]
+def Sum;
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(lanes, 4, 1)]
+pub fun coop_dkv_64_entry() {
+    coop_dkv_64[Left, Right, Sum, bf16, Biased]();
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(lanes, 4, 1)]
+pub fun coop_dq_64_entry() {
+    coop_dq_64[Left, Right, Sum, bf16, Biased]();
+}

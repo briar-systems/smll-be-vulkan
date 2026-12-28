@@ -26,6 +26,14 @@ val FLOAT_MANTISSA: u32 = 0x7fffff;
 
 val ANY_OFF: u32 = 2556;
 
+pub rec Plain {
+    pad: u8;
+}
+
+pub rec Biased {
+    pad: u8;
+}
+
 #[gpu.builtin("subgroup_id")]
 var subgroup: u32;
 
@@ -379,8 +387,9 @@ fun store_strip16[Elem](
 }
 
 # cooperative-matrix 16x16x16 backward dK and dV kernel (BC = 64 keys, BR = 32 queries, 128 threads)
-# preserve NoContraction to match main and avoid Tensor Core scheduling/register regressions on unbiased backward
-pub fun coop_dkv_64[Left, Right, Sum, Elem]() {
+#[relax("float-contract")]
+pub fun coop_dkv_64[Left, Right, Sum, Elem, Mode]() {
+    var mode:  Mode;
     val split: u1  = (p.flags & L.SDPA_GRAD_SPLIT_GQA) != 0;
     val k0:    u32 = group[0] * BC;
     val b:     u32 = group[2];
@@ -424,7 +433,9 @@ pub fun coop_dkv_64[Left, Right, Sum, Elem]() {
     val k_m1: Left = load_sh[Left](?sh_ab[kv_off + 8], ROWS, st_64);
     val k_m2: Left = load_sh[Left](?sh_ab[kv_off + 16], ROWS, st_64);
     val k_m3: Left = load_sh[Left](?sh_ab[kv_off + 24], ROWS, st_64);
-    if (C.biased() && lane == 0) { sh_sp[ANY_OFF] = 0; }
+    $if ($type_of(mode) == Biased) {
+        if (lane == 0) { sh_sp[ANY_OFF] = 0; }
+    }
     C.sdpa_barrier();
 
     var v_m0: Left;
@@ -460,8 +471,10 @@ pub fun coop_dkv_64[Left, Right, Sum, Elem]() {
     val pw_off:  u32 = k_loc * st_32 + side * 8;
     val qnan:    f32 = C.QNAN:~f32;
 
-    var slot: u32 = 0;
-    var gh:   u32 = 0;
+    $if ($type_of(mode) == Biased) {
+        var slot: u32 = 0;
+    }
+    var gh: u32 = 0;
     for (gh < gh_n) {
         val h:       u32 = h0 + gh;
         val q_base:  u32 = p.q + b * p.q0 + h * p.q1;
@@ -470,7 +483,7 @@ pub fun coop_dkv_64[Left, Right, Sum, Elem]() {
 
         var r0: u32 = r_start;
         for (r0 < p.d2) {
-            if (C.biased()) {
+            $if ($type_of(mode) == Biased) {
                 # keep tile active if any visible (row, key) has non-(-inf) bias or NaN lse;
                 # skipping all-(-inf) finite-lse tiles assumes finite Q/K
                 val bh_base: u32 = p.bias + b * p.bias0 + h * p.bias1 + key * p.bias3;
@@ -553,13 +566,12 @@ pub fun coop_dkv_64[Left, Right, Sum, Elem]() {
             var p1:   f32x4;
             var p2:   f32x4;
             var p3:   f32x4;
-            if (C.biased()) {
-                val bh_base: u32   = p.bias + b * p.bias0 + h * p.bias1 + key * p.bias3;
-                val log2e4:  f32x4 = splat(C.LOG2E);
-                var s0:      f32x4 = read_sp4(sr_off + 0) * sc4;
-                var s1:      f32x4 = read_sp4(sr_off + 4) * sc4;
-                var s2:      f32x4 = read_sp4(sr_off + 8) * sc4;
-                var s3:      f32x4 = read_sp4(sr_off + 12) * sc4;
+            $if ($type_of(mode) == Biased) {
+                val log2e4: f32x4 = splat(C.LOG2E);
+                var s0:     f32x4 = read_sp4(sr_off + 0) * sc4;
+                var s1:     f32x4 = read_sp4(sr_off + 4) * sc4;
+                var s2:     f32x4 = read_sp4(sr_off + 8) * sc4;
+                var s3:     f32x4 = read_sp4(sr_off + 12) * sc4;
                 if (full && C.slot_code(L.SDPA_GRAD_BIAS) == native_code[Elem]()) {
                     if (p.bias2 == 0) {
                         val bv: f32x4 = splat(read_bias_native[Elem](bh_base));
@@ -615,7 +627,7 @@ pub fun coop_dkv_64[Left, Right, Sum, Elem]() {
                 p2 = C.prob_from_lse4(s2, l2);
                 p3 = C.prob_from_lse4(s3, l3);
             }
-            or {
+            $or {
                 val l0: f32x4 = read_dl4(32 + r_off + 0);
                 val l1: f32x4 = read_dl4(32 + r_off + 4);
                 val l2: f32x4 = read_dl4(32 + r_off + 8);
@@ -796,7 +808,9 @@ pub fun coop_dkv_64[Left, Right, Sum, Elem]() {
             }
 
             r0 = r0 + 32;
-            if (!C.biased() && (r0 < p.d2 || gh + 1 < gh_n)) { C.sdpa_barrier(); }
+            $if ($type_of(mode) != Biased) {
+                if (r0 < p.d2 || gh + 1 < gh_n) { C.sdpa_barrier(); }
+            }
         }
         gh = gh + 1;
     }
@@ -836,9 +850,10 @@ pub fun coop_dkv_64[Left, Right, Sum, Elem]() {
 }
 
 # cooperative-matrix 16x16x16 backward dQ kernel (BR = 64 queries, BC = 32 keys, 128 threads)
-# preserve NoContraction to match main and avoid Tensor Core scheduling/register regressions on unbiased backward
-pub fun coop_dq_64[Left, Right, Sum, Elem]() {
-    var rb: u32 = group[0];
+#[relax("float-contract")]
+pub fun coop_dq_64[Left, Right, Sum, Elem, Mode]() {
+    var mode: Mode;
+    var rb:   u32 = group[0];
     if ((p.flags & L.SDPA_GRAD_CAUSAL) != 0) { rb = C.groups[0] - 1 - group[0]; }
     val r0: u32 = rb * BR;
     val h:  u32 = group[1];
@@ -887,7 +902,9 @@ pub fun coop_dq_64[Left, Right, Sum, Elem]() {
     val dy1: Left = load_sh[Left](?sh_ab[q_off + 8], ROWS, st_64);
     val dy2: Left = load_sh[Left](?sh_ab[q_off + 16], ROWS, st_64);
     val dy3: Left = load_sh[Left](?sh_ab[q_off + 24], ROWS, st_64);
-    if (C.biased() && lane == 0) { sh_sp[ANY_OFF] = 0; }
+    $if ($type_of(mode) == Biased) {
+        if (lane == 0) { sh_sp[ANY_OFF] = 0; }
+    }
     C.sdpa_barrier();
 
     var dq0: Sum;
@@ -914,11 +931,13 @@ pub fun coop_dq_64[Left, Right, Sum, Elem]() {
     val qnan:    f32   = C.QNAN:~f32;
     val qn4:     f32x4 = splat(qnan);
 
-    var slot: u32 = 0;
+    $if ($type_of(mode) == Biased) {
+        var slot: u32 = 0;
+    }
 
     var kc: u32 = 0;
     for (kc < max_vis) {
-        if (C.biased()) {
+        $if ($type_of(mode) == Biased) {
             # keep tile active if any visible (row, key) has non-(-inf) bias or NaN lse;
             # skipping all-(-inf) finite-lse tiles assumes finite Q/K
             val b_row:   u32 = p.bias + b * p.bias0 + h * p.bias1 + row * p.bias2;
@@ -981,7 +1000,7 @@ pub fun coop_dq_64[Left, Right, Sum, Elem]() {
         var p1:   f32x4;
         var p2:   f32x4;
         var p3:   f32x4;
-        if (C.biased()) {
+        $if ($type_of(mode) == Biased) {
             if (lse_nan) {
                 p0 = qn4;
                 p1 = qn4;
@@ -1017,7 +1036,7 @@ pub fun coop_dq_64[Left, Right, Sum, Elem]() {
                 p3 = C.mask_neg_inf4(math.exp2_4(z3 - lse4), z3);
             }
         }
-        or {
+        $or {
             p0 = math.exp2_4(read_sp4(sr_off + 0) * sc4 - lse4);
             p1 = math.exp2_4(read_sp4(sr_off + 4) * sc4 - lse4);
             p2 = math.exp2_4(read_sp4(sr_off + 8) * sc4 - lse4);
@@ -1132,7 +1151,9 @@ pub fun coop_dq_64[Left, Right, Sum, Elem]() {
         }
 
         kc = kc + 32;
-        if (!C.biased() && kc < max_vis) { C.sdpa_barrier(); }
+        $if ($type_of(mode) != Biased) {
+            if (kc < max_vis) { C.sdpa_barrier(); }
+        }
     }
 
     val dq_pair: u1 = ((dq_base | p.dq2) & 1) == 0;

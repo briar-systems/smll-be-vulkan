@@ -16,7 +16,6 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 
 | Functions | |
 | :--- | :--- |
-| [`biased`](#biased) | whether the compiled pipeline adds a broadcastable additive attention bias |
 | [`sdpa_barrier`](#sdpa_barrier) | workgroup execution and shared-memory barrier |
 | [`slot_code`](#slot_code) | storage code for one SdpaGrad slot |
 | [`is_nan`](#is_nan) | whether x is NaN by raw IEEE-754 bits (unaffected by float-contract) |
@@ -71,7 +70,6 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | `bias_buf` | `Words` |  | optional broadcastable additive attention bias |
 | `bias_quads` | `Quads` |  |  |
 | `p` | `smll_be_vk.layout.SdpaGrad` |  |  |
-| `has_bias` | `u32` | `0` |  |
 | `group` | `u32x3` |  |  |
 | `groups` | `u32x3` |  |  |
 | `lane` | `u32` |  |  |
@@ -109,16 +107,6 @@ pub rec Elements {
 16-bit element view of a storage buffer
 
 ## Functions
-
-### biased
-
-```mach
-#[inline("always")]
-#[relax("float-contract")]
-pub fun biased() u1
-```
-
-whether the compiled pipeline adds a broadcastable additive attention bias
 
 ### sdpa_barrier
 

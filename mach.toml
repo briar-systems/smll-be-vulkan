@@ -168,6 +168,12 @@ entry = "sdpa_grad.mach"
 out = "{project.work}/shader/sdpa_grad{artifact.suffix}"
 targets = ["gpu"]
 
+[artifact.sdpa_grad_bias]
+kind = "module"
+entry = "sdpa_grad_bias.mach"
+out = "{project.work}/shader/sdpa_grad_bias{artifact.suffix}"
+targets = ["gpu"]
+
 [artifact.sdpa_half_16x16x16]
 kind = "module"
 entry = "matrix/sdpa_half_16x16x16.mach"
@@ -190,6 +196,18 @@ targets = ["matrix_half"]
 kind = "module"
 entry = "matrix/sdpa_grad_bfloat_16x16x16.mach"
 out = "{project.work}/shader/sdpa_grad_bfloat_16x16x16{artifact.suffix}"
+targets = ["matrix_bfloat"]
+
+[artifact.sdpa_grad_half_bias_16x16x16]
+kind = "module"
+entry = "matrix/sdpa_grad_half_bias_16x16x16.mach"
+out = "{project.work}/shader/sdpa_grad_half_bias_16x16x16{artifact.suffix}"
+targets = ["matrix_half"]
+
+[artifact.sdpa_grad_bfloat_bias_16x16x16]
+kind = "module"
+entry = "matrix/sdpa_grad_bfloat_bias_16x16x16.mach"
+out = "{project.work}/shader/sdpa_grad_bfloat_bias_16x16x16{artifact.suffix}"
 targets = ["matrix_bfloat"]
 
 [artifact.matrix_half_16x16x16]
@@ -230,7 +248,7 @@ targets = ["matrix_bfloat"]
 
 [artifact.smll_be_vk]
 default = true
-need = ["artifact.compute", "artifact.tile", "artifact.vector", "artifact.conv", "artifact.thin", "artifact.pool", "artifact.softmax", "artifact.settle", "artifact.adam", "artifact.quant", "artifact.norm", "artifact.winograd", "artifact.paged_attention", "artifact.rotate", "artifact.dropout", "artifact.sdpa", "artifact.sdpa_tile64", "artifact.sdpa_grad", "artifact.sdpa_half_16x16x16", "artifact.sdpa_bfloat_16x16x16", "artifact.sdpa_grad_half_16x16x16", "artifact.sdpa_grad_bfloat_16x16x16", "artifact.matrix_half_16x16x16", "artifact.matrix_half_16x8x16", "artifact.matrix_half_8x8x16", "artifact.matrix_bfloat_16x16x16", "artifact.matrix_bfloat_16x8x16", "artifact.matrix_bfloat_8x8x16"]
+need = ["artifact.compute", "artifact.tile", "artifact.vector", "artifact.conv", "artifact.thin", "artifact.pool", "artifact.softmax", "artifact.settle", "artifact.adam", "artifact.quant", "artifact.norm", "artifact.winograd", "artifact.paged_attention", "artifact.rotate", "artifact.dropout", "artifact.sdpa", "artifact.sdpa_tile64", "artifact.sdpa_grad", "artifact.sdpa_grad_bias", "artifact.sdpa_half_16x16x16", "artifact.sdpa_bfloat_16x16x16", "artifact.sdpa_grad_half_16x16x16", "artifact.sdpa_grad_bfloat_16x16x16", "artifact.sdpa_grad_half_bias_16x16x16", "artifact.sdpa_grad_bfloat_bias_16x16x16", "artifact.matrix_half_16x16x16", "artifact.matrix_half_16x8x16", "artifact.matrix_half_8x8x16", "artifact.matrix_bfloat_16x16x16", "artifact.matrix_bfloat_16x8x16", "artifact.matrix_bfloat_8x8x16"]
 kind = "static"
 export = true
 entry = "lib/smll_be_vk.mach"

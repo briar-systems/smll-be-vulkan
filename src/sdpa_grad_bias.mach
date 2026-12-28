@@ -1,0 +1,33 @@
+# Vulkan 1.1 biased backward SDPA compute shaders for head depths up to 64
+#
+# dkv_single / dkv_mixed and dq_single / dq_mixed run 64x32 register-tiled passes with 256 threads in 48 KiB SMEM.
+
+use T: smll_be_vk.sdpa_grad_tile;
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(256, 1, 1)]
+pub fun dkv_single() {
+    T.dkv_run(1, 1);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(256, 1, 1)]
+pub fun dkv_mixed() {
+    T.dkv_run(0, 1);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(256, 1, 1)]
+pub fun dq_single() {
+    T.dq_run(1, 1);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(256, 1, 1)]
+pub fun dq_mixed() {
+    T.dq_run(0, 1);
+}
