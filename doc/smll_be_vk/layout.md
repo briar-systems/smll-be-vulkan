@@ -157,8 +157,10 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `SDPA_K` | `u32` | `1` | key binding in Sdpa.types |
 | `SDPA_V` | `u32` | `2` | value binding in Sdpa.types |
 | `SDPA_Y` | `u32` | `3` | output binding in Sdpa.types |
+| `SDPA_BIAS` | `u32` | `4` | bias binding in Sdpa.types |
 | `SDPA_CAUSAL` | `u32` | `2` | rows grow monotonically visible within keys |
 | `SDPA_SAVE_LSE` | `u32` | `4` | write per-row natural log-sum-exp to lse |
+| `SDPA_BIASED` | `u32` | `8` | add broadcastable attention bias to scores |
 | `SDPA_GRAD_Q` | `u32` | `0` | query binding in SdpaGrad.types0 |
 | `SDPA_GRAD_K` | `u32` | `1` | key binding in SdpaGrad.types0 |
 | `SDPA_GRAD_V` | `u32` | `2` | value binding in SdpaGrad.types0 |
@@ -168,11 +170,13 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `SDPA_GRAD_DQ` | `u32` | `6` | dQ destination binding in SdpaGrad.types0 |
 | `SDPA_GRAD_DK` | `u32` | `7` | dK destination binding in SdpaGrad.types0 |
 | `SDPA_GRAD_DV` | `u32` | `8` | dV destination binding in SdpaGrad.types1 |
+| `SDPA_GRAD_BIAS` | `u32` | `9` | bias binding in SdpaGrad.types1 |
 | `SDPA_GRAD_CAUSAL` | `u32` | `2` | rows grow monotonically visible within keys |
 | `SDPA_GRAD_DO_DQ` | `u32` | `4` | write dQ |
 | `SDPA_GRAD_DO_DK` | `u32` | `8` | write dK |
 | `SDPA_GRAD_DO_DV` | `u32` | `16` | write dV |
 | `SDPA_GRAD_SPLIT_GQA` | `u32` | `32` | write per-query-head f32 partials for GQA reduce_dkv |
+| `SDPA_GRAD_BIASED` | `u32` | `64` | add broadcastable attention bias to scores |
 | `ELEMENT` | `u32` | `0` | one invocation per output element |
 | `GROUPED` | `u32` | `1` | one workgroup per output and inner chunk |
 | `ROW` | `u32` | `2` | one workgroup per dense row |
@@ -616,6 +620,11 @@ pub rec Sdpa {
     lse2:       u32;
     splits:     u32;
     g_tile:     u32;
+    bias:       u32;
+    bias0:      u32;
+    bias1:      u32;
+    bias2:      u32;
+    bias3:      u32;
 }
 ```
 
@@ -632,7 +641,7 @@ uniform block of fused forward scaled dot-product attention over 4-D strided ten
 | `visible` | `u32` | visible keys for query row zero |
 | `group` | `u32` | query heads per key/value head |
 | `types` | `u32` | storage code (plus ALIASED bit) of each operand at its slot shift |
-| `flags` | `u32` | option bitmask (SDPA_CAUSAL) |
+| `flags` | `u32` | option bitmask (SDPA_CAUSAL, SDPA_SAVE_LSE, SDPA_BIASED) |
 | `scale` | `f32` | softmax score scale factor |
 | `scale_log2` | `f32` | scale divided by ln(2) for exp2 evaluation |
 | `alpha` | `f32` | output multiplier |
@@ -663,6 +672,11 @@ uniform block of fused forward scaled dot-product attention over 4-D strided ten
 | `lse2` | `u32` | lse row stride |
 | `splits` | `u32` | split-K partitions for short-query decode (1 when direct) |
 | `g_tile` | `u32` | query heads grouped per decode workgroup |
+| `bias` | `u32` | optional additive bias offset |
+| `bias0` | `u32` | bias batch stride |
+| `bias1` | `u32` | bias head stride |
+| `bias2` | `u32` | bias row stride |
+| `bias3` | `u32` | bias key stride |
 
 ### SdpaGrad
 
@@ -721,6 +735,11 @@ pub rec SdpaGrad {
     dv0:     u32;
     dv1:     u32;
     dv2:     u32;
+    bias:    u32;
+    bias0:   u32;
+    bias1:   u32;
+    bias2:   u32;
+    bias3:   u32;
 }
 ```
 
@@ -737,12 +756,12 @@ uniform block of fused backward scaled dot-product attention over 4-D strided te
 | `visible` | `u32` | visible keys for query row zero |
 | `group` | `u32` | query heads per key/value head |
 | `types0` | `u32` | storage code of slots 0..7 at slot * TYPE_WIDTH |
-| `types1` | `u32` | storage code of slot 8 (dV) at shift 0 |
-| `flags` | `u32` | option bitmask (SDPA_GRAD_CAUSAL, SDPA_GRAD_DO_DQ/DK/DV, SDPA_GRAD_SPLIT_GQA) |
+| `types1` | `u32` | storage code of slot 8 (dV) at shift 0 and slot 9 (bias) at shift TYPE_WIDTH |
+| `flags` | `u32` | option bitmask (SDPA_GRAD_CAUSAL, SDPA_GRAD_DO_DQ/DK/DV, SDPA_GRAD_SPLIT_GQA, SDPA_GRAD_BIASED) |
 | `pad0` | `u32` | explicit 4-byte padding |
 | `scale` | `f32` | softmax score scale factor |
 | `alpha` | `f32` | output multiplier |
 | `beta` | `f32` | prior output multiplier |
 | `pad1` | `f32` | explicit 4-byte padding |
-| `q` | `u32` | query offset (followed by batch/head/row strides for q, k, v, dy, y, lse, dq, dk, dv) |
+| `q` | `u32` | query offset (followed by batch/head/row strides for q, k, v, dy, y, lse, dq, dk, dv, and bias) |
 

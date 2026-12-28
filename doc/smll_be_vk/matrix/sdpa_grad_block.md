@@ -10,6 +10,11 @@ P and dS are split into hi + lo 16-bit terms so Tensor Core backward products re
 
 Source: [`src/matrix/sdpa_grad_block.mach`](../../../src/matrix/sdpa_grad_block.mach)
 
+| Type | | |
+| :--- | :--- | :--- |
+| [`Plain`](#plain) | `rec` |  |
+| [`Biased`](#biased) | `rec` |  |
+
 | Functions | |
 | :--- | :--- |
 | [`coop_dkv_64`](#coop_dkv_64) | cooperative-matrix 16x16x16 backward dK and dV kernel (BC = 64 keys, BR = 32 queries, 128 threads) |
@@ -23,13 +28,31 @@ Source: [`src/matrix/sdpa_grad_block.mach`](../../../src/matrix/sdpa_grad_block.
 | :--- | :--- | :--- | :--- |
 | `lanes` | `u32` | `32` |  |
 
+## Types
+
+### Plain
+
+```mach
+pub rec Plain {
+    pad: u8;
+}
+```
+
+### Biased
+
+```mach
+pub rec Biased {
+    pad: u8;
+}
+```
+
 ## Functions
 
 ### coop_dkv_64
 
 ```mach
 #[relax("float-contract")]
-pub fun coop_dkv_64[Left, Right, Sum, Elem]()
+pub fun coop_dkv_64[Left, Right, Sum, Elem, Mode]()
 ```
 
 cooperative-matrix 16x16x16 backward dK and dV kernel (BC = 64 keys, BR = 32 queries, 128 threads)
@@ -38,7 +61,7 @@ cooperative-matrix 16x16x16 backward dK and dV kernel (BC = 64 keys, BR = 32 que
 
 ```mach
 #[relax("float-contract")]
-pub fun coop_dq_64[Left, Right, Sum, Elem]()
+pub fun coop_dq_64[Left, Right, Sum, Elem, Mode]()
 ```
 
 cooperative-matrix 16x16x16 backward dQ kernel (BR = 64 queries, BC = 32 keys, 128 threads)

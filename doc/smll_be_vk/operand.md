@@ -28,6 +28,9 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | [`widen`](#widen) | exact widening of binary16 bits |
 | [`four`](#four) | |
 | [`raise`](#raise) | exact widening of the binary16 values in the upper halves of four words, without a branch |
+| [`is_nan`](#is_nan) | bit-exact NaN test safe under relaxed float-contract compilation |
+| [`widen_half`](#widen_half) | branchless exact widening of binary16 bits, safe to inline into float-contract shaders |
+| [`widen_half4`](#widen_half4) | branchless exact widening of four binary16 values in the upper halves of words, safe for float-contract shaders |
 | [`half`](#half) | binary16 bits nearest to x, ties to even, with quiet NaN |
 | [`bfloat`](#bfloat) | upper half of x rounded to nearest with ties to even, with quiet NaN, as the host stores bfloat |
 | [`real`](#real) | |
@@ -45,6 +48,7 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | :--- | :--- | :--- | :--- |
 | `HALF_BITS` | `u32` | `16` |  |
 | `HALF_MASK` | `u32` | `0xffff` |  |
+| `QNAN` | `u32` | `0x7fc00000` |  |
 
 ## Variables
 
@@ -126,6 +130,36 @@ pub fun raise(h: u32x4) f32x4
 ```
 
 exact widening of the binary16 values in the upper halves of four words, without a branch
+
+### is_nan
+
+```mach
+#[inline("always")]
+#[relax("float-contract")]
+pub fun is_nan(x: f32) u1
+```
+
+bit-exact NaN test safe under relaxed float-contract compilation
+
+### widen_half
+
+```mach
+#[inline("always")]
+#[relax("float-contract")]
+pub fun widen_half(h: u32) f32
+```
+
+branchless exact widening of binary16 bits, safe to inline into float-contract shaders
+
+### widen_half4
+
+```mach
+#[inline("always")]
+#[relax("float-contract")]
+pub fun widen_half4(hi4: u32x4) f32x4
+```
+
+branchless exact widening of four binary16 values in the upper halves of words, safe for float-contract shaders
 
 ### half
 

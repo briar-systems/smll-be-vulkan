@@ -4,7 +4,9 @@
 # tx = 0..15 owns 4 consecutive keys in QK^T and 4 consecutive output columns in PV). all hot-loop staging, reductions,
 # and barriers are inlined with 100% f32x4 shared transfers so SPIR-V emits zero function calls and zero spills
 
+use shader.atomic;
 use shader.math;
+use shader.sync;
 use L: smll_be_vk.layout;
 use C: smll_be_vk.sdpa_common;
 use smll_be_vk.sdpa_common.group;
@@ -23,11 +25,13 @@ val SHARED_ACQUIRE_RELEASE: u32 = 0x108;
 fun control_barrier(execution: u32, memory: u32, semantics: u32);
 
 #[gpu.shared]
-var sh_q:  [1024]f32x4;
+var sh_q:   [1024]f32x4;
 #[gpu.shared]
-var sh_kv: [512]f32x4;
+var sh_kv:  [512]f32x4;
 #[gpu.shared]
-var sh_p:  [1024]f32x4;
+var sh_p:   [1024]f32x4;
+#[gpu.shared]
+var sh_any: [3]u32;
 
 #[relax("float-contract")]
 fun load_row4($all_f32: u1, slot: u32, off: u32, limit: u32, col: u32, quad_ok: u1) f32x4 {
@@ -162,8 +166,35 @@ fun tile_run($all_f32: u1) {
     val k_qst: u32 = p.k2 >> 2;
     val v_qst: u32 = p.v2 >> 2;
 
+    var slot: u32 = 0;
+    if (C.biased()) {
+        if (lane == 0) { sh_any[0] = 0; }
+        control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+    }
+
     var kc: u32 = 0;
     for (kc < max_vis) {
+        if (C.biased()) {
+            # skipping all-(-inf) tiles assumes finite Q/K (matching causal masking)
+            val b_base:  u32 = p.bias + b * p.bias0 + h * p.bias1;
+            val key0:    u32 = kc + k_col;
+            var any_loc: u1  = 0;
+            if (row0 < p.d2 && C.bias_any4(b_base + row0 * p.bias2, key0, vis0))                       { any_loc = 1; }
+            if (!any_loc && row0 + 1 < p.d2 && C.bias_any4(b_base + (row0 + 1) * p.bias2, key0, vis1)) { any_loc = 1; }
+            if (!any_loc && row0 + 2 < p.d2 && C.bias_any4(b_base + (row0 + 2) * p.bias2, key0, vis2)) { any_loc = 1; }
+            if (!any_loc && row0 + 3 < p.d2 && C.bias_any4(b_base + (row0 + 3) * p.bias2, key0, vis3)) { any_loc = 1; }
+            if (any_loc)                                                                               { atomic.atomic_or_u32(?sh_any[slot], sync.SCOPE_WORKGROUP, sync.SEMANTICS_RELAXED, 1); }
+            var next_slot: u32 = slot + 1;
+            if (next_slot == 3) { next_slot = 0; }
+            if (lane == 0)      { sh_any[next_slot] = 0; }
+            control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+            val tile_active: u1 = sh_any[slot] != 0;
+            slot = next_slot;
+            if (!tile_active) {
+                kc = kc + BC;
+                cnt;
+            }
+        }
         val full_tile: u1 = fast_d && kc + BC <= p.inner;
 
         # stage 64 x 32 K half 0 into sh_kv
@@ -348,8 +379,16 @@ fun tile_run($all_f32: u1) {
         s2 = s2 * sl2;
         s3 = s3 * sl2;
 
-        val key0:     u32 = kc + k_col;
-        val boundary: u1  = kc + BC > min_vis;
+        val key0: u32 = kc + k_col;
+        if (C.biased()) {
+            val b_base: u32   = p.bias + b * p.bias0 + h * p.bias1;
+            val log2e4: f32x4 = f32x4{C.LOG2E, C.LOG2E, C.LOG2E, C.LOG2E};
+            if (row0 < p.d2)     { s0 = s0 + C.bias_read4(b_base + row0 * p.bias2, key0, vis0) * log2e4; }
+            if (row0 + 1 < p.d2) { s1 = s1 + C.bias_read4(b_base + (row0 + 1) * p.bias2, key0, vis1) * log2e4; }
+            if (row0 + 2 < p.d2) { s2 = s2 + C.bias_read4(b_base + (row0 + 2) * p.bias2, key0, vis2) * log2e4; }
+            if (row0 + 3 < p.d2) { s3 = s3 + C.bias_read4(b_base + (row0 + 3) * p.bias2, key0, vis3) * log2e4; }
+        }
+        val boundary: u1 = kc + BC > min_vis;
         if (boundary) {
             if (key0 >= vis0)     { s0 = f32x4{neg_inf, s0[1], s0[2], s0[3]}; }
             if (key0 + 1 >= vis0) { s0 = f32x4{s0[0], neg_inf, s0[2], s0[3]}; }
@@ -370,6 +409,13 @@ fun tile_run($all_f32: u1) {
             if (key0 + 1 >= vis3) { s3 = f32x4{s3[0], neg_inf, s3[2], s3[3]}; }
             if (key0 + 2 >= vis3) { s3 = f32x4{s3[0], s3[1], neg_inf, s3[3]}; }
             if (key0 + 3 >= vis3) { s3 = f32x4{s3[0], s3[1], s3[2], neg_inf}; }
+        }
+        if (C.biased()) {
+            val qnan_b: f32 = C.QNAN:~f32;
+            if (C.any_nan4(s0)) { l_part = f32x4{qnan_b, l_part[1], l_part[2], l_part[3]}; }
+            if (C.any_nan4(s1)) { l_part = f32x4{l_part[0], qnan_b, l_part[2], l_part[3]}; }
+            if (C.any_nan4(s2)) { l_part = f32x4{l_part[0], l_part[1], qnan_b, l_part[3]}; }
+            if (C.any_nan4(s3)) { l_part = f32x4{l_part[0], l_part[1], l_part[2], qnan_b}; }
         }
 
         sh_p[ty * R_Q + tx] = f32x4{
@@ -574,7 +620,7 @@ fun tile_run($all_f32: u1) {
         }
 
         kc = kc + BC;
-        if (kc < max_vis) { control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE); }
+        if (!C.biased() && kc < max_vis) { control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE); }
     }
 
     control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
@@ -587,7 +633,7 @@ fun tile_run($all_f32: u1) {
         ((sh_p[mb + 8] + sh_p[mb + 9]) + (sh_p[mb + 10] + sh_p[mb + 11])) +
         ((sh_p[mb + 12] + sh_p[mb + 13]) + (sh_p[mb + 14] + sh_p[mb + 15]));
 
-    val qnan: f32   = 0.0 / 0.0;
+    val qnan: f32   = C.QNAN:~f32;
     val qn4:  f32x4 = f32x4{qnan, qnan, qnan, qnan};
     var out0: f32x4 = o0 * f32x4{1.0 / l_tot[0], 1.0 / l_tot[0], 1.0 / l_tot[0], 1.0 / l_tot[0]};
     var out1: f32x4 = o1 * f32x4{1.0 / l_tot[1], 1.0 / l_tot[1], 1.0 / l_tot[1], 1.0 / l_tot[1]};

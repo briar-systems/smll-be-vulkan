@@ -1,5 +1,6 @@
 # cooperative-matrix 16x16x16 backward FlashAttention-2 shader in bfloat16
 
+use smll_be_vk.matrix.sdpa_grad_block.Plain;
 use smll_be_vk.matrix.sdpa_grad_block.coop_dkv_64;
 use smll_be_vk.matrix.sdpa_grad_block.coop_dq_64;
 use smll_be_vk.matrix.sdpa_grad_block.lanes;
@@ -20,12 +21,12 @@ def Sum;
 #[gpu.stage("compute")]
 #[gpu.workgroup(lanes, 4, 1)]
 pub fun coop_dkv_64_entry() {
-    coop_dkv_64[Left, Right, Sum, bf16]();
+    coop_dkv_64[Left, Right, Sum, bf16, Plain]();
 }
 
 #[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(lanes, 4, 1)]
 pub fun coop_dq_64_entry() {
-    coop_dq_64[Left, Right, Sum, bf16]();
+    coop_dq_64[Left, Right, Sum, bf16, Plain]();
 }

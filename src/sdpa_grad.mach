@@ -4,226 +4,12 @@
 # dkv_single / dkv_mixed and dq_single / dq_mixed run 64x32 register-tiled passes with 256 threads in 48 KiB SMEM.
 # reduce_dkv sums per-query-head GQA dK/dV partials from scratch across 8 keys x 16 quads in 128 threads
 
-use shader.math;
 use L: smll_be_vk.layout;
 use C: smll_be_vk.sdpa_grad_common;
 use smll_be_vk.sdpa_grad_common.group;
 use smll_be_vk.sdpa_grad_common.lane;
 use smll_be_vk.sdpa_grad_common.p;
-
-val BR: u32 = 32;
-val BC: u32 = 64;
-
-#[gpu.shared]
-var sh_a: [1024]f32x4;
-#[gpu.shared]
-var sh_b: [1024]f32x4;
-#[gpu.shared]
-var sh_c: [512]f32x4;
-#[gpu.shared]
-var sh_p: [512]f32x4;
-
-#[inline("always")]
-#[relax("float-contract")]
-fun dot4(a: f32x4, b: f32x4) f32 {
-    val p: f32x4 = a * b;
-    ret p[0] + p[1] + p[2] + p[3];
-}
-
-#[inline("always")]
-#[relax("float-contract")]
-fun splat(x: f32) f32x4 {
-    ret f32x4{x, x, x, x};
-}
-
-#[inline("always")]
-#[relax("float-contract")]
-fun load_row4($all_f32: u1, slot: u32, off: u32, limit: u32, col: u32, quad_ok: u1) f32x4 {
-    $if (all_f32) {
-        if (quad_ok && col + 4 <= limit) {
-            if (slot == L.SDPA_GRAD_Q)  { ret C.q_quads.values[(off + col) >> 2]:~f32x4; }
-            if (slot == L.SDPA_GRAD_K)  { ret C.k_quads.values[(off + col) >> 2]:~f32x4; }
-            if (slot == L.SDPA_GRAD_V)  { ret C.v_quads.values[(off + col) >> 2]:~f32x4; }
-            if (slot == L.SDPA_GRAD_DY) { ret C.dy_quads.values[(off + col) >> 2]:~f32x4; }
-        }
-    }
-    var x0: f32 = 0.0;
-    var x1: f32 = 0.0;
-    var x2: f32 = 0.0;
-    var x3: f32 = 0.0;
-    if (col < limit)     { x0 = C.read_f32(slot, off + col); }
-    if (col + 1 < limit) { x1 = C.read_f32(slot, off + col + 1); }
-    if (col + 2 < limit) { x2 = C.read_f32(slot, off + col + 2); }
-    if (col + 3 < limit) { x3 = C.read_f32(slot, off + col + 3); }
-    ret f32x4{x0, x1, x2, x3};
-}
-
-# stage a 64 x 64 tile transposed into XOR-swizzled sh_a ($dst_b == 0) or sh_b ($dst_b == 1)
-#[inline("always")]
-#[relax("float-contract")]
-fun stage_64x64_T(
-    $all_f32: u1,
-    $dst_b: u1,
-    slot: u32,
-    base: u32,
-    row_stride: u32,
-    row_off: u32,
-    row_limit: u32,
-    col_limit: u32,
-    quad_ok: u1) {
-    val row_q:  u32   = lane >> 4;
-    val cq:     u32   = lane & 15;
-    val d_base: u32   = cq * 4;
-    val r0:     u32   = row_off + row_q * 4;
-    var v0:     f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-    var v1:     f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-    var v2:     f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-    var v3:     f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-    if (d_base < col_limit) {
-        if (r0 + 0 < row_limit) { v0 = load_row4(all_f32, slot, base + (r0 + 0) * row_stride, col_limit, d_base, quad_ok); }
-        if (r0 + 1 < row_limit) { v1 = load_row4(all_f32, slot, base + (r0 + 1) * row_stride, col_limit, d_base, quad_ok); }
-        if (r0 + 2 < row_limit) { v2 = load_row4(all_f32, slot, base + (r0 + 2) * row_stride, col_limit, d_base, quad_ok); }
-        if (r0 + 3 < row_limit) { v3 = load_row4(all_f32, slot, base + (r0 + 3) * row_stride, col_limit, d_base, quad_ok); }
-    }
-    val t0:   f32x4 = f32x4{v0[0], v1[0], v2[0], v3[0]};
-    val t1:   f32x4 = f32x4{v0[1], v1[1], v2[1], v3[1]};
-    val t2:   f32x4 = f32x4{v0[2], v1[2], v2[2], v3[2]};
-    val t3:   f32x4 = f32x4{v0[3], v1[3], v2[3], v3[3]};
-    val slot: u32   = row_q ^ cq;
-    $if (dst_b) {
-        sh_b[(d_base + 0) * 16 + slot] = t0;
-        sh_b[(d_base + 1) * 16 + slot] = t1;
-        sh_b[(d_base + 2) * 16 + slot] = t2;
-        sh_b[(d_base + 3) * 16 + slot] = t3;
-    }
-    $or {
-        sh_a[(d_base + 0) * 16 + slot] = t0;
-        sh_a[(d_base + 1) * 16 + slot] = t1;
-        sh_a[(d_base + 2) * 16 + slot] = t2;
-        sh_a[(d_base + 3) * 16 + slot] = t3;
-    }
-}
-
-# stage a 32 x 64 tile row-major into XOR-swizzled sh_c using all 256 threads
-#[inline("always")]
-#[relax("float-contract")]
-fun stage_32x64_R(
-    $all_f32: u1,
-    slot: u32,
-    base: u32,
-    row_stride: u32,
-    row_off: u32,
-    row_limit: u32,
-    col_limit: u32,
-    quad_ok: u1) {
-    val r_lo:  u32   = lane >> 4;
-    val r_hi:  u32   = r_lo + 16;
-    val col_q: u32   = lane & 15;
-    val col:   u32   = col_q * 4;
-    var vlo:   f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-    var vhi:   f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-    if (col < col_limit) {
-        if (row_off + r_lo < row_limit) { vlo = load_row4(all_f32, slot, base + (row_off + r_lo) * row_stride, col_limit, col, quad_ok); }
-        if (row_off + r_hi < row_limit) { vhi = load_row4(all_f32, slot, base + (row_off + r_hi) * row_stride, col_limit, col, quad_ok); }
-    }
-    sh_c[r_lo * 16 + (col_q ^ (r_lo >> 1))] = vlo;
-    sh_c[r_hi * 16 + (col_q ^ (r_hi >> 1))] = vhi;
-}
-
-#[inline("always")]
-#[relax("float-contract")]
-fun store_grad_quad(
-    $all_f32: u1,
-    which: u32,
-    slot: u32,
-    base: u32,
-    row_stride: u32,
-    row: u32,
-    row_limit: u32,
-    col: u32,
-    col_limit: u32,
-    v: f32x4,
-    quad_ok: u1,
-    pair_ok: u1,
-    raw_f32: u1) {
-    if (row >= row_limit) { ret; }
-    val off: u32 = base + row * row_stride + col;
-    if (raw_f32) {
-        if (quad_ok && col + 4 <= col_limit) {
-            val bits: u32x4 = v:~u32x4;
-            if (which == 0) { C.out0_quads.values[off >> 2] = bits; }
-            or              { C.out1_quads.values[off >> 2] = bits; }
-            ret;
-        }
-        if (col < col_limit)     { C.write_out_u32(which, off, v[0]:~u32); }
-        if (col + 1 < col_limit) { C.write_out_u32(which, off + 1, v[1]:~u32); }
-        if (col + 2 < col_limit) { C.write_out_u32(which, off + 2, v[2]:~u32); }
-        if (col + 3 < col_limit) { C.write_out_u32(which, off + 3, v[3]:~u32); }
-        ret;
-    }
-    $if (all_f32) {
-        if (quad_ok && col + 4 <= col_limit && p.beta == 0.0) {
-            val scaled: u32x4 = (v * splat(p.alpha)):~u32x4;
-            if (which == 0) { C.out0_quads.values[off >> 2] = scaled; }
-            or              { C.out1_quads.values[off >> 2] = scaled; }
-            ret;
-        }
-    }
-    if (pair_ok) {
-        if (col + 1 < col_limit) { C.store_out_pair(which, slot, off, v[0], v[1]); }
-        or (col < col_limit)     { C.store_out(which, slot, off, v[0]); }
-        if (col + 3 < col_limit) { C.store_out_pair(which, slot, off + 2, v[2], v[3]); }
-        or (col + 2 < col_limit) { C.store_out(which, slot, off + 2, v[2]); }
-        ret;
-    }
-    if (col < col_limit)     { C.store_out(which, slot, off, v[0]); }
-    if (col + 1 < col_limit) { C.store_out(which, slot, off + 1, v[1]); }
-    if (col + 2 < col_limit) { C.store_out(which, slot, off + 2, v[2]); }
-    if (col + 3 < col_limit) { C.store_out(which, slot, off + 3, v[3]); }
-}
-
-#[inline("always")]
-#[relax("float-contract")]
-fun mask_4(v: f32x4, r_ok: u1, vis: u32, key0: u32) f32x4 {
-    if (!r_ok) { ret f32x4{0.0, 0.0, 0.0, 0.0}; }
-    var x0: f32 = v[0];
-    var x1: f32 = v[1];
-    var x2: f32 = v[2];
-    var x3: f32 = v[3];
-    if (key0 >= vis)     { x0 = 0.0; }
-    if (key0 + 1 >= vis) { x1 = 0.0; }
-    if (key0 + 2 >= vis) { x2 = 0.0; }
-    if (key0 + 3 >= vis) { x3 = 0.0; }
-    ret f32x4{x0, x1, x2, x3};
-}
-
-#[inline("always")]
-#[relax("float-contract")]
-fun mask_key4(v: f32x4, key: u32, row0: u32, vis0: u32, vis1: u32, vis2: u32, vis3: u32) f32x4 {
-    var x0: f32 = 0.0;
-    var x1: f32 = 0.0;
-    var x2: f32 = 0.0;
-    var x3: f32 = 0.0;
-    if (row0 + 0 < p.d2 && key < vis0) { x0 = v[0]; }
-    if (row0 + 1 < p.d2 && key < vis1) { x1 = v[1]; }
-    if (row0 + 2 < p.d2 && key < vis2) { x2 = v[2]; }
-    if (row0 + 3 < p.d2 && key < vis3) { x3 = v[3]; }
-    ret f32x4{x0, x1, x2, x3};
-}
-
-#[inline("always")]
-#[relax("float-contract")]
-fun propagate_qnan4(v: f32x4, lse: f32x4, qnan: f32) f32x4 {
-    var x0: f32 = v[0];
-    var x1: f32 = v[1];
-    var x2: f32 = v[2];
-    var x3: f32 = v[3];
-    if (lse[0] != lse[0]) { x0 = qnan; }
-    if (lse[1] != lse[1]) { x1 = qnan; }
-    if (lse[2] != lse[2]) { x2 = qnan; }
-    if (lse[3] != lse[3]) { x3 = qnan; }
-    ret f32x4{x0, x1, x2, x3};
-}
+use T: smll_be_vk.sdpa_grad_tile;
 
 # compute per-row D = dot(dY, Y) and read saved lse (grid ceil(rows, 16), heads, batch, 256 threads)
 #[relax("float-contract")]
@@ -250,20 +36,20 @@ pub fun prep() {
         var dy_v:   f32x4;
         var y_v:    f32x4;
         if (dy_quad && col + 4 <= p.d3) { dy_v = C.dy_quads.values[(dy_off + col) >> 2]:~f32x4; }
-        or                              { dy_v = load_row4(0, L.SDPA_GRAD_DY, dy_off, p.d3, col, 0); }
+        or                              { dy_v = T.load_row4(0, L.SDPA_GRAD_DY, dy_off, p.d3, col, 0); }
         if (y_quad && col + 4 <= p.d3)  { y_v = C.v_quads.values[(y_off + col) >> 2]:~f32x4; }
-        or                              { y_v = load_row4(0, L.SDPA_GRAD_Y, y_off, p.d3, col, 0); }
-        acc = dot4(dy_v, y_v);
+        or                              { y_v = T.load_row4(0, L.SDPA_GRAD_Y, y_off, p.d3, col, 0); }
+        acc = T.dot4(dy_v, y_v);
     }
-    sh_c[r_loc * 16 + tid] = f32x4{acc, 0.0, 0.0, 0.0};
+    T.sh_c[r_loc * 16 + tid] = f32x4{acc, 0.0, 0.0, 0.0};
     C.sdpa_barrier();
 
     if (tid == 0 && r < p.d2) {
         val base:  u32 = r_loc * 16;
-        val d_val: f32 = (sh_c[base + 0][0] + sh_c[base + 1][0] + sh_c[base + 2][0] + sh_c[base + 3][0]) +
-            (sh_c[base + 4][0] + sh_c[base + 5][0] + sh_c[base + 6][0] + sh_c[base + 7][0]) +
-            (sh_c[base + 8][0] + sh_c[base + 9][0] + sh_c[base + 10][0] + sh_c[base + 11][0]) +
-            (sh_c[base + 12][0] + sh_c[base + 13][0] + sh_c[base + 14][0] + sh_c[base + 15][0]);
+        val d_val: f32 = (T.sh_c[base + 0][0] + T.sh_c[base + 1][0] + T.sh_c[base + 2][0] + T.sh_c[base + 3][0]) +
+            (T.sh_c[base + 4][0] + T.sh_c[base + 5][0] + T.sh_c[base + 6][0] + T.sh_c[base + 7][0]) +
+            (T.sh_c[base + 8][0] + T.sh_c[base + 9][0] + T.sh_c[base + 10][0] + T.sh_c[base + 11][0]) +
+            (T.sh_c[base + 12][0] + T.sh_c[base + 13][0] + T.sh_c[base + 14][0] + T.sh_c[base + 15][0]);
         val lse_off: u32 = p.lse + b * p.lse0 + h * p.lse1 + r * p.lse2;
         val lse_val: f32 = C.read_f32(L.SDPA_GRAD_LSE, lse_off);
         val idx:     u32 = (b * p.d1 + h) * p.d2 + r;
@@ -301,7 +87,7 @@ pub fun reduce_dkv() {
         val dst:     u32 = p.dk + b * p.dk0 + kh * p.dk1 + k * p.dk2 + c0;
         val dk_code: u32 = C.slot_code(L.SDPA_GRAD_DK);
         if (dk_code == L.SINGLE && (dst & 3) == 0 && c0 + 4 <= p.depth && p.beta == 0.0) {
-            C.out0_quads.values[dst >> 2] = (sk * splat(p.alpha)):~u32x4;
+            C.out0_quads.values[dst >> 2] = (sk * T.splat(p.alpha)):~u32x4;
         }
         or ((dst & 1) == 0) {
             if (c0 + 1 < p.depth) { C.store_out_pair(0, L.SDPA_GRAD_DK, dst, sk[0], sk[1]); }
@@ -330,7 +116,7 @@ pub fun reduce_dkv() {
         val dst:     u32 = p.dv + b * p.dv0 + kh * p.dv1 + k * p.dv2 + c0;
         val dv_code: u32 = C.slot_code(L.SDPA_GRAD_DV);
         if (dv_code == L.SINGLE && (dst & 3) == 0 && c0 + 4 <= p.d3 && p.beta == 0.0) {
-            C.out1_quads.values[dst >> 2] = (sv * splat(p.alpha)):~u32x4;
+            C.out1_quads.values[dst >> 2] = (sv * T.splat(p.alpha)):~u32x4;
         }
         or ((dst & 1) == 0) {
             if (c0 + 1 < p.d3) { C.store_out_pair(1, L.SDPA_GRAD_DV, dst, sv[0], sv[1]); }
@@ -348,403 +134,29 @@ pub fun reduce_dkv() {
 }
 
 #[relax("float-contract")]
-fun dkv_run($all_f32: u1) {
-    val split: u1  = (p.flags & L.SDPA_GRAD_SPLIT_GQA) != 0;
-    val k0:    u32 = group[0] * BC;
-    val b:     u32 = group[2];
-    val kv:    u32 = p.d1 / p.group;
-    var kh:    u32 = group[1];
-    var h0:    u32 = kh * p.group;
-    var gh_n:  u32 = p.group;
-    if (split) {
-        if (group[1] >= p.d1) { ret; }
-        h0   = group[1];
-        kh   = h0 / p.group;
-        gh_n = 1;
-    }
-    or (kh >= kv) {
-        ret;
-    }
-    if (k0 >= p.inner || b >= p.d0) { ret; }
-
-    val ty:      u32 = lane >> 4;
-    val tx:      u32 = lane & 15;
-    val k_base:  u32 = p.k + b * p.k0 + kh * p.k1;
-    val v_base:  u32 = p.v + b * p.v0 + kh * p.v1;
-    var dk_base: u32 = p.dk + b * p.dk0 + kh * p.dk1;
-    var dv_base: u32 = p.dv + b * p.dv0 + kh * p.dv1;
-    if (split) {
-        dk_base = p.dk + b * p.dk0 + h0 * p.dk1;
-        dv_base = p.dv + b * p.dv0 + h0 * p.dv1;
-    }
-
-    val do_dk:   u1 = (p.flags & L.SDPA_GRAD_DO_DK) != 0;
-    val do_dv:   u1 = (p.flags & L.SDPA_GRAD_DO_DV) != 0;
-    val q_quad:  u1 = ((p.q | p.q0 | p.q1 | p.q2) & 3) == 0;
-    val k_quad:  u1 = ((p.k | p.k0 | p.k1 | p.k2) & 3) == 0;
-    val v_quad:  u1 = ((p.v | p.v0 | p.v1 | p.v2) & 3) == 0;
-    val dy_quad: u1 = ((p.dy | p.dy0 | p.dy1 | p.dy2) & 3) == 0;
-    val dk_quad: u1 = ((dk_base | p.dk2) & 3) == 0;
-    val dv_quad: u1 = ((dv_base | p.dv2) & 3) == 0;
-
-    stage_64x64_T(all_f32, 0, L.SDPA_GRAD_K, k_base, p.k2, k0, p.inner, p.depth, k_quad);
-    if (do_dk) {
-        stage_64x64_T(all_f32, 1, L.SDPA_GRAD_V, v_base, p.v2, k0, p.inner, p.d3, v_quad);
-    }
-    C.sdpa_barrier();
-
-    var dk0: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-    var dk1: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-    var dk2: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-    var dk3: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-    var dv0: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-    var dv1: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-    var dv2: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-    var dv3: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-
-    val r_start:  u32   = C.first_visible_row(k0);
-    val d_quads:  u32   = (p.depth + 3) >> 2;
-    val vd_quads: u32   = (p.d3 + 3) >> 2;
-    val sc4:      f32x4 = splat(p.scale * C.LOG2E);
-    val qnan:     f32   = 0.0 / 0.0;
-    val qn4:      f32x4 = splat(qnan);
-    val key0:     u32   = k0 + ty * 4;
-    val c0:       u32   = tx * 2;
-    val c1:       u32   = c0 + 1;
-
-    var gh: u32 = 0;
-    for (gh < gh_n) {
-        val h:       u32 = h0 + gh;
-        val q_base:  u32 = p.q + b * p.q0 + h * p.q1;
-        val dy_base: u32 = p.dy + b * p.dy0 + h * p.dy1;
-        val dl_base: u32 = (b * p.d1 + h) * p.d2;
-
-        var r0: u32 = r_start;
-        for (r0 < p.d2) {
-            stage_32x64_R(all_f32, L.SDPA_GRAD_Q, q_base, p.q2, r0, p.d2, p.depth, q_quad);
-            C.sdpa_barrier();
-
-            val r_c0: u32 = r0 + c0;
-            val r_c1: u32 = r0 + c1;
-            var d_c0: f32 = 0.0;
-            var d_c1: f32 = 0.0;
-            var l_c0: f32 = 0.0;
-            var l_c1: f32 = 0.0;
-            if (r_c0 < p.d2) {
-                d_c0 = C.dlse_buf.values[(dl_base + r_c0) * 2]:~f32;
-                l_c0 = C.dlse_buf.values[(dl_base + r_c0) * 2 + 1]:~f32 * C.LOG2E;
-            }
-            if (r_c1 < p.d2) {
-                d_c1 = C.dlse_buf.values[(dl_base + r_c1) * 2]:~f32;
-                l_c1 = C.dlse_buf.values[(dl_base + r_c1) * 2 + 1]:~f32 * C.LOG2E;
-            }
-
-            var s_c0: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-            var s_c1: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-            var dq:   u32   = 0;
-            for (dq < d_quads) {
-                val qv0: f32x4 = sh_c[c0 * 16 + (dq ^ tx)];
-                val qv1: f32x4 = sh_c[c1 * 16 + (dq ^ tx)];
-                val db:  u32   = dq * 4;
-                val ks:  u32   = ty ^ dq;
-                val kv0: f32x4 = sh_a[(db + 0) * 16 + ks];
-                val kv1: f32x4 = sh_a[(db + 1) * 16 + ks];
-                val kv2: f32x4 = sh_a[(db + 2) * 16 + ks];
-                val kv3: f32x4 = sh_a[(db + 3) * 16 + ks];
-                s_c0 = s_c0 + kv0 * splat(qv0[0]) + kv1 * splat(qv0[1]) + kv2 * splat(qv0[2]) + kv3 * splat(qv0[3]);
-                s_c1 = s_c1 + kv0 * splat(qv1[0]) + kv1 * splat(qv1[1]) + kv2 * splat(qv1[2]) + kv3 * splat(qv1[3]);
-                dq   = dq + 1;
-            }
-
-            var p_c0: f32x4 = math.exp2_4(s_c0 * sc4 - splat(l_c0));
-            var p_c1: f32x4 = math.exp2_4(s_c1 * sc4 - splat(l_c1));
-            if (l_c0 != l_c0) { p_c0 = qn4; }
-            if (l_c1 != l_c1) { p_c1 = qn4; }
-            val vis_c0: u32 = C.row_visible(r_c0);
-            val vis_c1: u32 = C.row_visible(r_c1);
-            val bound0: u1  = r_c0 >= p.d2 || key0 + 4 > vis_c0;
-            val bound1: u1  = r_c1 >= p.d2 || key0 + 4 > vis_c1;
-            if (bound0) { p_c0 = mask_4(p_c0, r_c0 < p.d2, vis_c0, key0); }
-            if (bound1) { p_c1 = mask_4(p_c1, r_c1 < p.d2, vis_c1, key0); }
-
-            if (do_dv) {
-                sh_p[c0 * 16 + (ty ^ (c0 & 15))] = p_c0;
-                sh_p[c1 * 16 + (ty ^ (c1 & 15))] = p_c1;
-            }
-            C.sdpa_barrier();
-
-            stage_32x64_R(all_f32, L.SDPA_GRAD_DY, dy_base, p.dy2, r0, p.d2, p.d3, dy_quad);
-            C.sdpa_barrier();
-
-            val r_lim: u32 = p.d2 - r0;
-            var r_cnt: u32 = BR;
-            if (r_lim < BR) { r_cnt = r_lim; }
-
-            if (do_dv) {
-                var rr: u32 = 0;
-                for (rr < r_cnt) {
-                    val pv: f32x4 = sh_p[rr * 16 + (ty ^ (rr & 15))];
-                    val yv: f32x4 = sh_c[rr * 16 + (tx ^ (rr >> 1))];
-                    dv0 = dv0 + splat(pv[0]) * yv;
-                    dv1 = dv1 + splat(pv[1]) * yv;
-                    dv2 = dv2 + splat(pv[2]) * yv;
-                    dv3 = dv3 + splat(pv[3]) * yv;
-                    rr  = rr + 1;
-                }
-            }
-
-            if (do_dk) {
-                var dp_c0: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-                var dp_c1: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-                dq = 0;
-                for (dq < vd_quads) {
-                    val yv0: f32x4 = sh_c[c0 * 16 + (dq ^ tx)];
-                    val yv1: f32x4 = sh_c[c1 * 16 + (dq ^ tx)];
-                    val db:  u32   = dq * 4;
-                    val vs:  u32   = ty ^ dq;
-                    val vv0: f32x4 = sh_b[(db + 0) * 16 + vs];
-                    val vv1: f32x4 = sh_b[(db + 1) * 16 + vs];
-                    val vv2: f32x4 = sh_b[(db + 2) * 16 + vs];
-                    val vv3: f32x4 = sh_b[(db + 3) * 16 + vs];
-                    dp_c0 = dp_c0 + vv0 * splat(yv0[0]) + vv1 * splat(yv0[1]) + vv2 * splat(yv0[2]) + vv3 * splat(yv0[3]);
-                    dp_c1 = dp_c1 + vv0 * splat(yv1[0]) + vv1 * splat(yv1[1]) + vv2 * splat(yv1[2]) + vv3 * splat(yv1[3]);
-                    dq    = dq + 1;
-                }
-
-                var ds_c0: f32x4 = p_c0 * (dp_c0 - splat(d_c0));
-                var ds_c1: f32x4 = p_c1 * (dp_c1 - splat(d_c1));
-                if (bound0) { ds_c0 = mask_4(ds_c0, r_c0 < p.d2, vis_c0, key0); }
-                if (bound1) { ds_c1 = mask_4(ds_c1, r_c1 < p.d2, vis_c1, key0); }
-
-                C.sdpa_barrier();
-                sh_p[c0 * 16 + (ty ^ (c0 & 15))] = ds_c0;
-                sh_p[c1 * 16 + (ty ^ (c1 & 15))] = ds_c1;
-                stage_32x64_R(all_f32, L.SDPA_GRAD_Q, q_base, p.q2, r0, p.d2, p.depth, q_quad);
-                C.sdpa_barrier();
-
-                var rr: u32 = 0;
-                for (rr < r_cnt) {
-                    val dsv: f32x4 = sh_p[rr * 16 + (ty ^ (rr & 15))];
-                    val qv:  f32x4 = sh_c[rr * 16 + (tx ^ (rr >> 1))];
-                    dk0 = dk0 + splat(dsv[0]) * qv;
-                    dk1 = dk1 + splat(dsv[1]) * qv;
-                    dk2 = dk2 + splat(dsv[2]) * qv;
-                    dk3 = dk3 + splat(dsv[3]) * qv;
-                    rr  = rr + 1;
-                }
-            }
-
-            r0 = r0 + BR;
-            if (r0 < p.d2 || gh + 1 < gh_n) { C.sdpa_barrier(); }
-        }
-        gh = gh + 1;
-    }
-
-    val col: u32 = tx * 4;
-    if (do_dv && col < p.d3) {
-        val dv_pair: u1 = ((dv_base | p.dv2) & 1) == 0;
-        store_grad_quad(all_f32, 1, L.SDPA_GRAD_DV, dv_base, p.dv2, key0 + 0, p.inner, col, p.d3, dv0, dv_quad, dv_pair, split);
-        store_grad_quad(all_f32, 1, L.SDPA_GRAD_DV, dv_base, p.dv2, key0 + 1, p.inner, col, p.d3, dv1, dv_quad, dv_pair, split);
-        store_grad_quad(all_f32, 1, L.SDPA_GRAD_DV, dv_base, p.dv2, key0 + 2, p.inner, col, p.d3, dv2, dv_quad, dv_pair, split);
-        store_grad_quad(all_f32, 1, L.SDPA_GRAD_DV, dv_base, p.dv2, key0 + 3, p.inner, col, p.d3, dv3, dv_quad, dv_pair, split);
-    }
-    if (do_dk && col < p.depth) {
-        val ksc4:    f32x4 = splat(p.scale);
-        val dk_pair: u1    = ((dk_base | p.dk2) & 1) == 0;
-        store_grad_quad(all_f32, 0, L.SDPA_GRAD_DK, dk_base, p.dk2, key0 + 0, p.inner, col, p.depth, dk0 * ksc4, dk_quad, dk_pair, split);
-        store_grad_quad(all_f32, 0, L.SDPA_GRAD_DK, dk_base, p.dk2, key0 + 1, p.inner, col, p.depth, dk1 * ksc4, dk_quad, dk_pair, split);
-        store_grad_quad(all_f32, 0, L.SDPA_GRAD_DK, dk_base, p.dk2, key0 + 2, p.inner, col, p.depth, dk2 * ksc4, dk_quad, dk_pair, split);
-        store_grad_quad(all_f32, 0, L.SDPA_GRAD_DK, dk_base, p.dk2, key0 + 3, p.inner, col, p.depth, dk3 * ksc4, dk_quad, dk_pair, split);
-    }
-}
-
-#[relax("float-contract")]
-fun dq_run($all_f32: u1) {
-    var rb: u32 = group[0];
-    if ((p.flags & L.SDPA_GRAD_CAUSAL) != 0) { rb = C.groups[0] - 1 - group[0]; }
-    val r0: u32 = rb * BC;
-    val h:  u32 = group[1];
-    val b:  u32 = group[2];
-    if (r0 >= p.d2 || h >= p.d1 || b >= p.d0) { ret; }
-
-    val ty:      u32 = lane >> 4;
-    val tx:      u32 = lane & 15;
-    val kh:      u32 = h / p.group;
-    val q_base:  u32 = p.q + b * p.q0 + h * p.q1;
-    val k_base:  u32 = p.k + b * p.k0 + kh * p.k1;
-    val v_base:  u32 = p.v + b * p.v0 + kh * p.v1;
-    val dy_base: u32 = p.dy + b * p.dy0 + h * p.dy1;
-    val dq_base: u32 = p.dq + b * p.dq0 + h * p.dq1;
-    val dl_base: u32 = (b * p.d1 + h) * p.d2;
-
-    val q_quad:  u1 = ((p.q | p.q0 | p.q1 | p.q2) & 3) == 0;
-    val k_quad:  u1 = ((p.k | p.k0 | p.k1 | p.k2) & 3) == 0;
-    val v_quad:  u1 = ((p.v | p.v0 | p.v1 | p.v2) & 3) == 0;
-    val dy_quad: u1 = ((p.dy | p.dy0 | p.dy1 | p.dy2) & 3) == 0;
-    val dq_quad: u1 = ((dq_base | p.dq2) & 3) == 0;
-
-    stage_64x64_T(all_f32, 0, L.SDPA_GRAD_Q, q_base, p.q2, r0, p.d2, p.depth, q_quad);
-    stage_64x64_T(all_f32, 1, L.SDPA_GRAD_DY, dy_base, p.dy2, r0, p.d2, p.d3, dy_quad);
-
-    val row0: u32 = r0 + ty * 4;
-    var d_r0: f32 = 0.0;
-    var d_r1: f32 = 0.0;
-    var d_r2: f32 = 0.0;
-    var d_r3: f32 = 0.0;
-    var lse0: f32 = 0.0;
-    var lse1: f32 = 0.0;
-    var lse2: f32 = 0.0;
-    var lse3: f32 = 0.0;
-    if (row0 + 0 < p.d2) {
-        d_r0 = C.dlse_buf.values[(dl_base + row0 + 0) * 2]:~f32;
-        lse0 = C.dlse_buf.values[(dl_base + row0 + 0) * 2 + 1]:~f32 * C.LOG2E;
-    }
-    if (row0 + 1 < p.d2) {
-        d_r1 = C.dlse_buf.values[(dl_base + row0 + 1) * 2]:~f32;
-        lse1 = C.dlse_buf.values[(dl_base + row0 + 1) * 2 + 1]:~f32 * C.LOG2E;
-    }
-    if (row0 + 2 < p.d2) {
-        d_r2 = C.dlse_buf.values[(dl_base + row0 + 2) * 2]:~f32;
-        lse2 = C.dlse_buf.values[(dl_base + row0 + 2) * 2 + 1]:~f32 * C.LOG2E;
-    }
-    if (row0 + 3 < p.d2) {
-        d_r3 = C.dlse_buf.values[(dl_base + row0 + 3) * 2]:~f32;
-        lse3 = C.dlse_buf.values[(dl_base + row0 + 3) * 2 + 1]:~f32 * C.LOG2E;
-    }
-    val d_vec:   f32x4 = f32x4{d_r0, d_r1, d_r2, d_r3};
-    val lse_vec: f32x4 = f32x4{lse0, lse1, lse2, lse3};
-    C.sdpa_barrier();
-
-    var dq0: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-    var dq1: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-    var dq2: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-    var dq3: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-
-    var last_row: u32 = r0 + BC - 1;
-    if (last_row >= p.d2) { last_row = p.d2 - 1; }
-    val max_vis:  u32   = C.row_visible(last_row);
-    val vis0:     u32   = C.row_visible(row0 + 0);
-    val vis1:     u32   = C.row_visible(row0 + 1);
-    val vis2:     u32   = C.row_visible(row0 + 2);
-    val vis3:     u32   = C.row_visible(row0 + 3);
-    val d_quads:  u32   = (p.depth + 3) >> 2;
-    val vd_quads: u32   = (p.d3 + 3) >> 2;
-    val sc4:      f32x4 = splat(p.scale * C.LOG2E);
-    val qnan:     f32   = 0.0 / 0.0;
-    val c0:       u32   = tx * 2;
-    val c1:       u32   = c0 + 1;
-
-    var kc: u32 = 0;
-    for (kc < max_vis) {
-        stage_32x64_R(all_f32, L.SDPA_GRAD_V, v_base, p.v2, kc, p.inner, p.d3, v_quad);
-        C.sdpa_barrier();
-
-        var dp_c0: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-        var dp_c1: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-        var dq:    u32   = 0;
-        for (dq < vd_quads) {
-            val yv0: f32x4 = sh_c[c0 * 16 + (dq ^ tx)];
-            val yv1: f32x4 = sh_c[c1 * 16 + (dq ^ tx)];
-            val db:  u32   = dq * 4;
-            val dy:  u32   = ty ^ dq;
-            val vv0: f32x4 = sh_b[(db + 0) * 16 + dy];
-            val vv1: f32x4 = sh_b[(db + 1) * 16 + dy];
-            val vv2: f32x4 = sh_b[(db + 2) * 16 + dy];
-            val vv3: f32x4 = sh_b[(db + 3) * 16 + dy];
-            dp_c0 = dp_c0 + vv0 * splat(yv0[0]) + vv1 * splat(yv0[1]) + vv2 * splat(yv0[2]) + vv3 * splat(yv0[3]);
-            dp_c1 = dp_c1 + vv0 * splat(yv1[0]) + vv1 * splat(yv1[1]) + vv2 * splat(yv1[2]) + vv3 * splat(yv1[3]);
-            dq    = dq + 1;
-        }
-        C.sdpa_barrier();
-
-        stage_32x64_R(all_f32, L.SDPA_GRAD_K, k_base, p.k2, kc, p.inner, p.depth, k_quad);
-        C.sdpa_barrier();
-
-        var s_c0: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-        var s_c1: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
-        dq = 0;
-        for (dq < d_quads) {
-            val kv0: f32x4 = sh_c[c0 * 16 + (dq ^ tx)];
-            val kv1: f32x4 = sh_c[c1 * 16 + (dq ^ tx)];
-            val db:  u32   = dq * 4;
-            val qy:  u32   = ty ^ dq;
-            val qv0: f32x4 = sh_a[(db + 0) * 16 + qy];
-            val qv1: f32x4 = sh_a[(db + 1) * 16 + qy];
-            val qv2: f32x4 = sh_a[(db + 2) * 16 + qy];
-            val qv3: f32x4 = sh_a[(db + 3) * 16 + qy];
-            s_c0 = s_c0 + qv0 * splat(kv0[0]) + qv1 * splat(kv0[1]) + qv2 * splat(kv0[2]) + qv3 * splat(kv0[3]);
-            s_c1 = s_c1 + qv0 * splat(kv1[0]) + qv1 * splat(kv1[1]) + qv2 * splat(kv1[2]) + qv3 * splat(kv1[3]);
-            dq   = dq + 1;
-        }
-
-        val p_c0:  f32x4 = propagate_qnan4(math.exp2_4(s_c0 * sc4 - lse_vec), lse_vec, qnan);
-        val p_c1:  f32x4 = propagate_qnan4(math.exp2_4(s_c1 * sc4 - lse_vec), lse_vec, qnan);
-        var ds_c0: f32x4 = p_c0 * (dp_c0 - d_vec);
-        var ds_c1: f32x4 = p_c1 * (dp_c1 - d_vec);
-        val kc0:   u32   = kc + c0;
-        val kc1:   u32   = kc + c1;
-        val full:  u1    = row0 + 3 < p.d2 && kc1 < vis0;
-        if (!full) {
-            ds_c0 = mask_key4(ds_c0, kc0, row0, vis0, vis1, vis2, vis3);
-            ds_c1 = mask_key4(ds_c1, kc1, row0, vis0, vis1, vis2, vis3);
-        }
-        sh_p[c0 * 16 + (ty ^ (c0 & 15))] = ds_c0;
-        sh_p[c1 * 16 + (ty ^ (c1 & 15))] = ds_c1;
-        C.sdpa_barrier();
-
-        val k_lim: u32 = max_vis - kc;
-        var k_cnt: u32 = BR;
-        if (k_lim < BR) { k_cnt = k_lim; }
-        var kk: u32 = 0;
-        for (kk < k_cnt) {
-            val dsv: f32x4 = sh_p[kk * 16 + (ty ^ (kk & 15))];
-            val kv:  f32x4 = sh_c[kk * 16 + (tx ^ (kk >> 1))];
-            dq0 = dq0 + splat(dsv[0]) * kv;
-            dq1 = dq1 + splat(dsv[1]) * kv;
-            dq2 = dq2 + splat(dsv[2]) * kv;
-            dq3 = dq3 + splat(dsv[3]) * kv;
-            kk  = kk + 1;
-        }
-
-        kc = kc + BR;
-        if (kc < max_vis) { C.sdpa_barrier(); }
-    }
-
-    val col:     u32   = tx * 4;
-    val ksc4:    f32x4 = splat(p.scale);
-    val dq_pair: u1    = ((dq_base | p.dq2) & 1) == 0;
-    if (col < p.depth) {
-        store_grad_quad(all_f32, 0, L.SDPA_GRAD_DQ, dq_base, p.dq2, row0 + 0, p.d2, col, p.depth, dq0 * ksc4, dq_quad, dq_pair, 0);
-        store_grad_quad(all_f32, 0, L.SDPA_GRAD_DQ, dq_base, p.dq2, row0 + 1, p.d2, col, p.depth, dq1 * ksc4, dq_quad, dq_pair, 0);
-        store_grad_quad(all_f32, 0, L.SDPA_GRAD_DQ, dq_base, p.dq2, row0 + 2, p.d2, col, p.depth, dq2 * ksc4, dq_quad, dq_pair, 0);
-        store_grad_quad(all_f32, 0, L.SDPA_GRAD_DQ, dq_base, p.dq2, row0 + 3, p.d2, col, p.depth, dq3 * ksc4, dq_quad, dq_pair, 0);
-    }
-}
-
-#[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(256, 1, 1)]
 pub fun dkv_single() {
-    dkv_run(1);
+    T.dkv_run(1, 0);
 }
 
 #[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(256, 1, 1)]
 pub fun dkv_mixed() {
-    dkv_run(0);
+    T.dkv_run(0, 0);
 }
 
 #[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(256, 1, 1)]
 pub fun dq_single() {
-    dq_run(1);
+    T.dq_run(1, 0);
 }
 
 #[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(256, 1, 1)]
 pub fun dq_mixed() {
-    dq_run(0);
+    T.dq_run(0, 0);
 }
