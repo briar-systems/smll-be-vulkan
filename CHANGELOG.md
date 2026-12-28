@@ -9,6 +9,16 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-28
+
+### Added
+
+- Fused attention forward and backward take an additive bias in `single`, `half` or `bfloat`, broadcast over batch and heads, so ALiBi and packed document masks run as one command each way. On an RTX 2080 SUPER with 12 query heads over 4 KV heads, depth 64 and 2048 tokens in `half` with a causal ALiBi bias, the forward pass takes 1.66 ms instead of 3.23 and the backward 5.05 instead of 4.05, 8% less in all. At 1024 tokens the pair is 24% slower, which [#108](https://github.com/briar-systems/smll-be-vulkan/issues/108) tracks ([#105](https://github.com/briar-systems/smll-be-vulkan/issues/105)).
+
+### Changed
+
+- Fused attention kernels contract multiplies and adds again. The `single` backward pass over 2048 tokens takes 5.75 ms instead of 7.07 on the same GPU, and `half` and `bfloat` are level ([#105](https://github.com/briar-systems/smll-be-vulkan/issues/105)).
+
 ## [0.17.0] - 2026-12-26
 
 ### Added
