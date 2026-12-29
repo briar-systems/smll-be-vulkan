@@ -45,6 +45,14 @@ sys = "vulkan"
 abi = "shader"
 env = "vulkan1.1"
 
+# only devices with storageBuffer8BitAccess load this module
+[target.bytes]
+arch = "spirv"
+sys = "vulkan"
+abi = "shader"
+env = "vulkan1.1"
+ext = ["StorageBuffer8BitAccess", "SPV_KHR_8bit_storage"]
+
 # only a device that multiplies cooperative matrices of a format is given its modules
 [target.matrix_half]
 arch = "spirv"
@@ -65,6 +73,12 @@ kind = "module"
 entry = "compute.mach"
 out = "{project.work}/shader/compute{artifact.suffix}"
 targets = ["gpu"]
+
+[artifact.bytes]
+kind = "module"
+entry = "bytes.mach"
+out = "{project.work}/shader/bytes{artifact.suffix}"
+targets = ["bytes"]
 
 [artifact.tile]
 kind = "module"
@@ -248,7 +262,7 @@ targets = ["matrix_bfloat"]
 
 [artifact.smll_be_vk]
 default = true
-need = ["artifact.compute", "artifact.tile", "artifact.vector", "artifact.conv", "artifact.thin", "artifact.pool", "artifact.softmax", "artifact.settle", "artifact.adam", "artifact.quant", "artifact.norm", "artifact.winograd", "artifact.paged_attention", "artifact.rotate", "artifact.dropout", "artifact.sdpa", "artifact.sdpa_tile64", "artifact.sdpa_grad", "artifact.sdpa_grad_bias", "artifact.sdpa_half_16x16x16", "artifact.sdpa_bfloat_16x16x16", "artifact.sdpa_grad_half_16x16x16", "artifact.sdpa_grad_bfloat_16x16x16", "artifact.sdpa_grad_half_bias_16x16x16", "artifact.sdpa_grad_bfloat_bias_16x16x16", "artifact.matrix_half_16x16x16", "artifact.matrix_half_16x8x16", "artifact.matrix_half_8x8x16", "artifact.matrix_bfloat_16x16x16", "artifact.matrix_bfloat_16x8x16", "artifact.matrix_bfloat_8x8x16"]
+need = ["artifact.compute", "artifact.bytes", "artifact.tile", "artifact.vector", "artifact.conv", "artifact.thin", "artifact.pool", "artifact.softmax", "artifact.settle", "artifact.adam", "artifact.quant", "artifact.norm", "artifact.winograd", "artifact.paged_attention", "artifact.rotate", "artifact.dropout", "artifact.sdpa", "artifact.sdpa_tile64", "artifact.sdpa_grad", "artifact.sdpa_grad_bias", "artifact.sdpa_half_16x16x16", "artifact.sdpa_bfloat_16x16x16", "artifact.sdpa_grad_half_16x16x16", "artifact.sdpa_grad_bfloat_16x16x16", "artifact.sdpa_grad_half_bias_16x16x16", "artifact.sdpa_grad_bfloat_bias_16x16x16", "artifact.matrix_half_16x16x16", "artifact.matrix_half_16x8x16", "artifact.matrix_half_8x8x16", "artifact.matrix_bfloat_16x16x16", "artifact.matrix_bfloat_16x8x16", "artifact.matrix_bfloat_8x8x16"]
 kind = "static"
 export = true
 entry = "lib/smll_be_vk.mach"
