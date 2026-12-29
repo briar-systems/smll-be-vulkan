@@ -1,9 +1,8 @@
-# cooperative matrices of a device, which products of 16-bit operands run on where it has a size the shaders are built for
+# optional compute features and built-in cooperative matrix selection
 #
-# the matrix sizes a device multiplies differ between vendors and between formats, and a shader states both in its types.
-# so each size in use in a format is one module in matrix/ and one row of SIZES. a device lists its sizes with the fastest
-# first, and gets the first one that has a module in each format. everything about a size is in its row, and the shader
-# body, the pass after it and the choice of a product read it from there
+# custom shaders can use individual features even without a matching built-in module.
+# each built-in size and format has one module in matrix/ and one row in SIZES.
+# the shader body, the pass after it and the choice of a product read that row
 
 use B: smll.backend;
 use T: smll.tensor;
@@ -12,7 +11,12 @@ use std.types.size.usize;
 use std.types.string.str_equals;
 use vk.lib.vk;
 
-val API_VERSION: u32 = (1u32 << 22) | (3u32 << 12);
+val CORE_12:          u32 = (1u32 << 22) | (2u32 << 12);
+val CORE_13:          u32 = (1u32 << 22) | (3u32 << 12);
+val BYTE_STORAGE:     *u8 = "VK_KHR_8bit_storage";
+val ARITHMETIC:       *u8 = "VK_KHR_shader_float16_int8";
+val MEMORY_MODEL:     *u8 = "VK_KHR_vulkan_memory_model";
+val SUBGROUP_CONTROL: *u8 = "VK_EXT_subgroup_size_control";
 
 #[embed("{artifact.matrix_half_16x16x16.out}")]
 val HALF_16X16X16:   [_]u8;
@@ -59,59 +63,129 @@ val SIZES: [_]Size = [_]Size{
     Size{format: BFLOAT, high: 8, deep: 16, wide: 8, code: ?BFLOAT_8X8X16, bytes: $length_of(BFLOAT_8X8X16)}
 };
 
-# what a device offers
+# optional compute features to enable, with built-in shader choices kept separate
 # ---
-# sizes:  matrices it multiplies fastest in each format among those with a module, nil where it has none
-# lanes:  requested subgroup size, 32 where supported for wide native subgroups
-# native: the device's native subgroupSize
-# groups: most subgroups of a workgroup
+# sizes:                matrices it multiplies fastest in each format among those with a module, nil where it has none
+# lanes:                requested subgroup size, 32 where supported for wide native subgroups
+# native:               the device's native subgroupSize
+# groups:               most subgroups of a built-in cooperative workgroup
+# version:              physical device API version
+# min_subgroup:         smallest required compute subgroup, zero without size control
+# max_subgroup:         largest required compute subgroup, zero without size control
+# byte_access:          storageBuffer8BitAccess
+# shader_float16:       shaderFloat16 arithmetic
+# shader_int8:          shaderInt8 arithmetic
+# coop_half_16x16x16:   subgroup half product with single sums
+# coop_bfloat_16x16x16: subgroup bfloat product with single sums
+# coop_int8_16x16x16:   subgroup signed byte product with signed 32-bit sums
 pub rec Offer {
-    sizes:  [FORMATS]*Size;
-    lanes:  u32;
-    native: u32;
-    groups: u32;
+    sizes:                [FORMATS]*Size;
+    lanes:                u32;
+    native:               u32;
+    groups:               u32;
+    version:              u32;
+    min_subgroup:         u32;
+    max_subgroup:         u32;
+    byte_access:          u1;
+    shader_float16:       u1;
+    shader_int8:          u1;
+    coop_half_16x16x16:   u1;
+    coop_bfloat_16x16x16: u1;
+    coop_int8_16x16x16:   u1;
 }
 
-# whether a device multiplies matrices in any format
+# whether a built-in matrix module can run
 pub fun offered(o: *Offer) u1 {
     ret o.sizes[HALF] != nil || o.sizes[BFLOAT] != nil;
 }
 
-# extensions the matrices of a device need
+# records to chain, first for discovery and then just for features in use
+rec Paths {
+    bytes:      u1;
+    arithmetic: u1;
+    control:    u1;
+    matrix:     u1;
+    bfloat:     u1;
+}
+
+fun enabled(o: *Offer) Paths {
+    val bfloat: u1 = o.sizes[BFLOAT] != nil || o.coop_bfloat_16x16x16;
+    ret Paths{
+        bytes:   o.byte_access, arithmetic: o.shader_int8 || o.shader_float16 || o.sizes[HALF] != nil,
+        control: o.min_subgroup != 0 || offered(o), bfloat: bfloat,
+        matrix:  bfloat || o.sizes[HALF] != nil || o.coop_half_16x16x16 || o.coop_int8_16x16x16
+    };
+}
+
+# matrix extensions, apart from features promoted to core
 # ---
+# o:     device offer
 # names: receives up to FORMATS names
 # ret:   how many
 pub fun extensions(o: *Offer, names: **u8) u32 {
-    if (!offered(o)) { ret 0; }
+    val paths: Paths = enabled(o);
+    if (!paths.matrix) { ret 0; }
     names[0] = vk.KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
-    if (o.sizes[BFLOAT] == nil) { ret 1; }
+    if (!paths.bfloat) { ret 1; }
     names[1] = vk.KHR_SHADER_BFLOAT16_EXTENSION_NAME;
     ret 2;
 }
 
-# features of a device, chained in a query of what it has or in a request for what the matrices need
+# feature records and extension name storage owned by the caller through vkCreateDevice
+# ---
+# bfloat:     KHR bfloat types and matrix operations
+# matrix:     KHR cooperative matrices
+# newest:     Vulkan 1.3 subgroup control and built-in shader features
+# newer:      Vulkan 1.2 arithmetic, storage and memory model
+# older:      Vulkan 1.1 storage features for built-in shaders
+# bytes:      byte storage before Vulkan 1.2
+# arithmetic: shaderFloat16 and shaderInt8 before Vulkan 1.2
+# model:      Vulkan memory model before Vulkan 1.2
+# control:    subgroup size control before Vulkan 1.3
+# names:      matrix extensions plus up to four extensions promoted to core
 pub rec Features {
-    bfloat: vk.PhysicalDeviceShaderBfloat16FeaturesKHR;
-    matrix: vk.PhysicalDeviceCooperativeMatrixFeaturesKHR;
-    newest: vk.PhysicalDeviceVulkan13Features;
-    newer:  vk.PhysicalDeviceVulkan12Features;
-    older:  vk.PhysicalDeviceVulkan11Features;
+    bfloat:     vk.PhysicalDeviceShaderBfloat16FeaturesKHR;
+    matrix:     vk.PhysicalDeviceCooperativeMatrixFeaturesKHR;
+    newest:     vk.PhysicalDeviceVulkan13Features;
+    newer:      vk.PhysicalDeviceVulkan12Features;
+    older:      vk.PhysicalDeviceVulkan11Features;
+    bytes:      vk.PhysicalDevice8BitStorageFeatures;
+    arithmetic: vk.PhysicalDeviceShaderFloat16Int8Features;
+    model:      vk.PhysicalDeviceVulkanMemoryModelFeatures;
+    control:    vk.PhysicalDeviceSubgroupSizeControlFeatures;
+    names:      [FORMATS + 4]*u8;
 }
 
-# link the records and return the first
-# ---
-# bfloat: whether the device has the extension of that record
-fun chain(f: *Features, bfloat: u1) ptr {
-    f.bfloat.sType = vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR;
-    f.matrix.sType = vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
-    f.newest.sType = vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-    f.newer.sType  = vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-    f.older.sType  = vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-    if (bfloat) { f.matrix.pNext = ?f.bfloat; }
-    f.newest.pNext = ?f.matrix;
-    f.newer.pNext  = ?f.newest;
-    f.older.pNext  = ?f.newer;
-    ret ?f.older;
+# all Vulkan feature records start with this common header
+fun prepend(head: ptr, record: ptr, kind: i32) ptr {
+    val header: *vk.BaseOutStructure = record;
+    header.sType = kind;
+    header.pNext = head;
+    ret record;
+}
+
+# never mix a core aggregate with its individual records. even Vulkan11Features first appeared in 1.2
+fun chain(f: *Features, version: u32, paths: Paths) ptr {
+    var head: ptr = nil;
+    if (paths.bfloat) { head = prepend(head, ?f.bfloat, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR); }
+    if (paths.matrix) { head = prepend(head, ?f.matrix, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR); }
+
+    if (version >= CORE_13 && paths.control) {
+        head = prepend(head, ?f.newest, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+        if (paths.matrix) { head = prepend(head, ?f.older, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES); }
+    }
+    or (paths.control) { head = prepend(head, ?f.control, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES); }
+
+    if (version >= CORE_12) {
+        if (paths.bytes || paths.arithmetic || paths.matrix) {
+            head = prepend(head, ?f.newer, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
+        }
+        ret head;
+    }
+    if (paths.bytes)      { head = prepend(head, ?f.bytes, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES); }
+    if (paths.arithmetic) { head = prepend(head, ?f.arithmetic, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES); }
+    if (paths.matrix)     { head = prepend(head, ?f.model, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES); }
+    ret head;
 }
 
 # whether a device has what the shaders of a format need
@@ -123,32 +197,80 @@ fun complete(f: *Features, format: u32) u1 {
     ret f.newer.shaderFloat16 != 0;
 }
 
-# ask for the features the matrices of a device need, in a chain for its creation
+# request only the negotiated bits, not the rest of the driver's feature query
+# ---
+# o:   device offer
+# f:   receives the records for device creation
+# ret: head of the device feature chain
 pub fun request(o: *Offer, f: *Features) ptr {
-    @f                            = Features{};
-    f.matrix.cooperativeMatrix    = 1;
-    f.newest.subgroupSizeControl  = 1;
-    f.newest.computeFullSubgroups = 1;
-    f.newest.maintenance4         = 1;
-    # the compiler zeroes shared memory by an initializer
-    f.newest.shaderZeroInitializeWorkgroupMemory = 1;
-    f.newer.vulkanMemoryModel                    = 1;
-    # with the memory model on, the atomics of every other shader need its widest scope
-    f.newer.vulkanMemoryModelDeviceScope = 1;
-    f.older.storageBuffer16BitAccess     = 1;
-
-    val bfloat: u1 = o.sizes[BFLOAT] != nil;
-    f.newer.shaderFloat16                    = (o.sizes[HALF] != nil)::u32;
-    f.bfloat.shaderBFloat16Type              = bfloat::u32;
-    f.bfloat.shaderBFloat16CooperativeMatrix = bfloat::u32;
-    ret chain(f, bfloat);
+    @f = Features{};
+    val paths: Paths = enabled(o);
+    f.matrix.cooperativeMatrix               = paths.matrix::u32;
+    f.bfloat.shaderBFloat16Type              = paths.bfloat::u32;
+    f.bfloat.shaderBFloat16CooperativeMatrix = paths.bfloat::u32;
+    f.newest.subgroupSizeControl             = paths.control::u32;
+    f.newer.storageBuffer8BitAccess          = o.byte_access::u32;
+    f.newer.shaderFloat16                    = (o.shader_float16 || o.sizes[HALF] != nil)::u32;
+    f.newer.shaderInt8                       = o.shader_int8::u32;
+    f.newer.vulkanMemoryModel                = paths.matrix::u32;
+    # with the Vulkan memory model on, the other shaders' atomics need device scope
+    f.newer.vulkanMemoryModelDeviceScope = paths.matrix::u32;
+    if (offered(o)) {
+        f.newest.computeFullSubgroups                = 1;
+        f.newest.maintenance4                        = 1;
+        f.newest.shaderZeroInitializeWorkgroupMemory = 1;
+        f.older.storageBuffer16BitAccess             = 1;
+    }
+    f.bytes.storageBuffer8BitAccess      = f.newer.storageBuffer8BitAccess;
+    f.arithmetic.shaderFloat16           = f.newer.shaderFloat16;
+    f.arithmetic.shaderInt8              = f.newer.shaderInt8;
+    f.control.subgroupSizeControl        = f.newest.subgroupSizeControl;
+    f.model.vulkanMemoryModel            = f.newer.vulkanMemoryModel;
+    f.model.vulkanMemoryModelDeviceScope = f.newer.vulkanMemoryModelDeviceScope;
+    ret chain(f, o.version, paths);
 }
 
-# whether a combination multiplies matrices of a size in its format with exact enough sums, which are those in single
+# set the feature chain and the matching extensions, omitting names promoted to core
+# ---
+# o:    device offer
+# f:    storage that stays live through device creation
+# info: device create info to populate
+pub fun configure(o: *Offer, f: *Features, info: *vk.DeviceCreateInfo) {
+    info.pNext = request(o, f);
+    var n:     u32   = extensions(o, ?f.names[0]);
+    val paths: Paths = enabled(o);
+    if (o.version < CORE_12) {
+        if (paths.bytes) {
+            f.names[n] = BYTE_STORAGE;
+            n          = n + 1;
+        }
+        if (paths.arithmetic) {
+            f.names[n] = ARITHMETIC;
+            n          = n + 1;
+        }
+        if (paths.matrix) {
+            f.names[n] = MEMORY_MODEL;
+            n          = n + 1;
+        }
+    }
+    if (o.version < CORE_13 && paths.control) {
+        f.names[n] = SUBGROUP_CONTROL;
+        n          = n + 1;
+    }
+    info.enabledExtensionCount   = n;
+    info.ppEnabledExtensionNames = nil;
+    if (n != 0) { info.ppEnabledExtensionNames = ?f.names[0]; }
+}
+
+# subgroup products with the same input type on both sides and non-saturating accumulation
+fun product(p: *vk.CooperativeMatrixPropertiesKHR, input: i32, sums: i32) u1 {
+    ret p.scope == vk.SCOPE_SUBGROUP_KHR && p.AType == input && p.BType == input &&
+        p.CType == sums && p.ResultType == sums && p.saturatingAccumulation == 0;
+}
+
 fun matches(p: *vk.CooperativeMatrixPropertiesKHR, size: *Size) u1 {
-    ret p.MSize == size.high && p.KSize == size.deep && p.NSize == size.wide && p.scope == vk.SCOPE_SUBGROUP_KHR &&
-        p.AType == COMPONENTS[size.format] && p.BType == COMPONENTS[size.format] &&
-        p.CType == vk.COMPONENT_TYPE_FLOAT32_KHR && p.ResultType == vk.COMPONENT_TYPE_FLOAT32_KHR && p.saturatingAccumulation == 0;
+    ret p.MSize == size.high && p.KSize == size.deep && p.NSize == size.wide &&
+        product(p, COMPONENTS[size.format], vk.COMPONENT_TYPE_FLOAT32_KHR);
 }
 
 # the size with the highest multiply-accumulate volume per cooperative instruction that has a module in a format,
@@ -174,10 +296,10 @@ fun choose(listed: *vk.CooperativeMatrixPropertiesKHR, count: usize, format: u32
     ret best;
 }
 
-fun extended(listed: *vk.ExtensionProperties, count: u32, name: *u8) u1 {
+fun revision(listed: *vk.ExtensionProperties, count: u32, name: *u8) u32 {
     var i: u32 = 0;
     for (i < count) {
-        if (str_equals(?listed[i].extensionName[0], name)) { ret 1; }
+        if (str_equals(?listed[i].extensionName[0], name)) { ret listed[i].specVersion; }
         i = i + 1;
     }
     ret 0;
@@ -190,63 +312,137 @@ fun choose_lanes(native: u32, min_lanes: u32, max_lanes: u32) u32 {
     ret native;
 }
 
-# what a device offers, which is nothing without the extension, a feature its shaders need or a size with a module
-# ---
-# version: Vulkan version of the device
-# scratch: tape for the lists the driver fills
-pub fun offer(api: *vk.InstanceDispatch, physical: vk.PhysicalDevice, version: u32, scratch: *T.Tape) Offer {
-    val none: Offer = Offer{};
-    if (version < API_VERSION || api.vkEnumerateDeviceExtensionProperties == nil || api.vkGetPhysicalDeviceFeatures2 == nil ||
-        api.vkGetPhysicalDeviceProperties2 == nil || api.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR == nil) { ret none; }
-    var count: u32 = 0;
-    if (api.vkEnumerateDeviceExtensionProperties(physical, nil, ?count, nil) != vk.SUCCESS || count == 0) { ret none; }
-    val names: *vk.ExtensionProperties = T.reserve[vk.ExtensionProperties](scratch, count::usize);
-    if (names == nil || api.vkEnumerateDeviceExtensionProperties(physical, nil, ?count, names) != vk.SUCCESS) { ret none; }
-    if (!extended(names, count, vk.KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))                                    { ret none; }
-    val bfloat: u1 = extended(names, count, vk.KHR_SHADER_BFLOAT16_EXTENSION_NAME);
+# extension discovery can fail without losing any features promoted to core
+fun available(version: u32, names: *vk.ExtensionProperties, count: u32) Paths {
+    # revision 3 introduced the current memory model feature record
+    val model:  u1 = version >= CORE_12 || revision(names, count, MEMORY_MODEL) >= 3;
+    val matrix: u1 = model && revision(names, count, vk.KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) != 0;
+    ret Paths{
+        bytes:      version >= CORE_12 || revision(names, count, BYTE_STORAGE) != 0,
+        arithmetic: version >= CORE_12 || revision(names, count, ARITHMETIC) != 0,
+        # revision 1 had no feature query
+        control: version >= CORE_13 || revision(names, count, SUBGROUP_CONTROL) >= 2,
+        matrix:  matrix, bfloat: matrix && revision(names, count, vk.KHR_SHADER_BFLOAT16_EXTENSION_NAME) != 0
+    };
+}
 
-    var has:   Features;
-    var asked: vk.PhysicalDeviceFeatures2 = vk.PhysicalDeviceFeatures2{sType: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, pNext: chain(?has, bfloat)};
+fun discover(api: *vk.InstanceDispatch, physical: vk.PhysicalDevice, version: u32, scratch: *T.Tape) Paths {
+    var count: u32 = 0;
+    if (api.vkEnumerateDeviceExtensionProperties != nil &&
+        api.vkEnumerateDeviceExtensionProperties(physical, nil, ?count, nil) == vk.SUCCESS && count != 0) {
+        val names: *vk.ExtensionProperties = T.reserve[vk.ExtensionProperties](scratch, count::usize);
+        if (names != nil && api.vkEnumerateDeviceExtensionProperties(physical, nil, ?count, names) == vk.SUCCESS) {
+            ret available(version, names, count);
+        }
+    }
+    ret available(version, nil, 0);
+}
+
+# normalize the extension records into the same fields the core query fills
+fun query(api: *vk.InstanceDispatch, physical: vk.PhysicalDevice, version: u32, paths: Paths, has: *Features) {
+    if (api.vkGetPhysicalDeviceFeatures2 == nil) { ret; }
+    var asked: vk.PhysicalDeviceFeatures2 = vk.PhysicalDeviceFeatures2{
+        sType: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, pNext: chain(has, version, paths)
+    };
     api.vkGetPhysicalDeviceFeatures2(physical, ?asked);
+    if (version < CORE_12) {
+        has.newer.storageBuffer8BitAccess      = has.bytes.storageBuffer8BitAccess;
+        has.newer.shaderFloat16                = has.arithmetic.shaderFloat16;
+        has.newer.shaderInt8                   = has.arithmetic.shaderInt8;
+        has.newer.vulkanMemoryModel            = has.model.vulkanMemoryModel;
+        has.newer.vulkanMemoryModelDeviceScope = has.model.vulkanMemoryModelDeviceScope;
+    }
+    if (version < CORE_13) { has.newest.subgroupSizeControl = has.control.subgroupSizeControl; }
+}
+
+# required subgroup size is optional even with subgroupSizeControl, and is stage specific
+fun subgroups(o: *Offer, has: *Features, native: u32, control: *vk.PhysicalDeviceSubgroupSizeControlProperties) {
+    o.native = native;
+    if (has.newest.subgroupSizeControl != 0 && (control.requiredSubgroupSizeStages & vk.SHADER_STAGE_COMPUTE_BIT) != 0 &&
+        control.minSubgroupSize != 0 && control.maxSubgroupSize >= control.minSubgroupSize) {
+        o.min_subgroup = control.minSubgroupSize;
+        o.max_subgroup = control.maxSubgroupSize;
+    }
+    o.lanes = choose_lanes(native, o.min_subgroup, o.max_subgroup);
+}
+
+# exact custom-kernel shapes are independent of built-in tile choices and workgroup limits
+fun matrices(o: *Offer, has: *Features, listed: *vk.CooperativeMatrixPropertiesKHR, count: usize,
+    limits: *vk.PhysicalDeviceLimits, max_groups: u32) {
+    var i: usize = 0;
+    for (i < count) {
+        val p: *vk.CooperativeMatrixPropertiesKHR = ?listed[i];
+        if (p.MSize == 16 && p.KSize == 16 && p.NSize == 16) {
+            if (product(p, vk.COMPONENT_TYPE_FLOAT16_KHR, vk.COMPONENT_TYPE_FLOAT32_KHR)) { o.coop_half_16x16x16 = o.shader_float16; }
+            if (product(p, vk.COMPONENT_TYPE_BFLOAT16_KHR, vk.COMPONENT_TYPE_FLOAT32_KHR)) {
+                o.coop_bfloat_16x16x16 = has.bfloat.shaderBFloat16Type != 0 && has.bfloat.shaderBFloat16CooperativeMatrix != 0;
+            }
+            if (product(p, vk.COMPONENT_TYPE_SINT8_KHR, vk.COMPONENT_TYPE_SINT32_KHR)) { o.coop_int8_16x16x16 = o.shader_int8; }
+        }
+        i = i + 1;
+    }
+
+    # only our built-ins need Vulkan 1.3, full subgroups and room to stage several subgroups' operands
+    if (o.version < CORE_13 || o.min_subgroup == 0 || o.lanes < o.min_subgroup || o.lanes > o.max_subgroup ||
+        limits.maxComputeSharedMemorySize < L.STAGED * $size_of(u32)) { ret; }
+    var groups: u32 = limits.maxComputeWorkGroupInvocations / o.lanes;
+    if (groups > max_groups)     { groups = max_groups; }
+    if (groups < L.SMALL_GROUPS) { ret; }
+    o.groups = groups;
+    var format: u32 = 0;
+    for (format < FORMATS) {
+        if (complete(has, format)) { o.sizes[format] = choose(listed, count, format); }
+        format = format + 1;
+    }
+}
+
+# discover optional compute features independently of the built-in cooperative shader set
+# ---
+# api:      instance commands
+# physical: physical device to query
+# version:  Vulkan version of the device
+# scratch:  tape for the lists the driver fills
+# ret:      features to request and built-in modules to load
+pub fun offer(api: *vk.InstanceDispatch, physical: vk.PhysicalDevice, version: u32, scratch: *T.Tape) Offer {
+    val paths: Paths = discover(api, physical, version, scratch);
+    var has:   Features;
+    query(api, physical, version, paths, ?has);
+    var out: Offer = Offer{version: version, byte_access: has.newer.storageBuffer8BitAccess != 0,
+        shader_float16: has.newer.shaderFloat16 != 0, shader_int8: has.newer.shaderInt8 != 0};
+    if (api.vkGetPhysicalDeviceProperties2 == nil) { ret out; }
 
     var matrix: vk.PhysicalDeviceCooperativeMatrixPropertiesKHR = vk.PhysicalDeviceCooperativeMatrixPropertiesKHR{
         sType: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR
     };
     var control: vk.PhysicalDeviceSubgroupSizeControlProperties = vk.PhysicalDeviceSubgroupSizeControlProperties{
-        sType: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES, pNext: ?matrix
+        sType: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES
     };
     var subgroup: vk.PhysicalDeviceSubgroupProperties = vk.PhysicalDeviceSubgroupProperties{
-        sType: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES, pNext: ?control
+        sType: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES
     };
+    if (has.matrix.cooperativeMatrix != 0) { subgroup.pNext = ?matrix; }
+    if (has.newest.subgroupSizeControl != 0) {
+        control.pNext  = subgroup.pNext;
+        subgroup.pNext = ?control;
+    }
     var properties: vk.PhysicalDeviceProperties2 = vk.PhysicalDeviceProperties2{sType: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, pNext: ?subgroup};
     api.vkGetPhysicalDeviceProperties2(physical, ?properties);
-    if ((matrix.cooperativeMatrixSupportedStages & control.requiredSubgroupSizeStages & vk.SHADER_STAGE_COMPUTE_BIT) == 0) { ret none; }
+    subgroups(?out, ?has, subgroup.subgroupSize, ?control);
 
-    # a workgroup is several subgroups, which stage the operands in its shared memory
-    val limits: *vk.PhysicalDeviceLimits = ?properties.properties.limits;
-    val native: u32                      = subgroup.subgroupSize;
-    if (native == 0 || limits.maxComputeSharedMemorySize < L.STAGED * $size_of(u32)) { ret none; }
-    val lanes:  u32 = choose_lanes(native, control.minSubgroupSize, control.maxSubgroupSize);
-    var groups: u32 = limits.maxComputeWorkGroupInvocations / lanes;
-    if (groups > control.maxComputeWorkgroupSubgroups) { groups = control.maxComputeWorkgroupSubgroups; }
-    if (groups < L.SMALL_GROUPS)                       { ret none; }
-
-    count = 0;
-    if (api.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(physical, ?count, nil) != vk.SUCCESS || count == 0) { ret none; }
+    # SPV_KHR_cooperative_matrix requires VulkanMemoryModel, including device scope for our other shaders
+    if ((matrix.cooperativeMatrixSupportedStages & vk.SHADER_STAGE_COMPUTE_BIT) == 0 || has.newer.vulkanMemoryModel == 0 ||
+        has.newer.vulkanMemoryModelDeviceScope == 0 || api.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR == nil) { ret out; }
+    var count: u32 = 0;
+    if (api.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(physical, ?count, nil) != vk.SUCCESS || count == 0) { ret out; }
     val listed: *vk.CooperativeMatrixPropertiesKHR = T.reserve[vk.CooperativeMatrixPropertiesKHR](scratch, count::usize);
-    if (listed == nil) { ret none; }
+    if (listed == nil) { ret out; }
     var i: u32 = 0;
     for (i < count) {
         listed[i] = vk.CooperativeMatrixPropertiesKHR{sType: vk.STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR};
         i         = i + 1;
     }
-    if (api.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(physical, ?count, listed) != vk.SUCCESS) { ret none; }
-
-    var out:    Offer = Offer{lanes: lanes, native: native, groups: groups};
-    var format: u32   = 0;
-    for (format < FORMATS) {
-        if (complete(?has, format)) { out.sizes[format] = choose(listed, count::usize, format); }
-        format = format + 1;
+    if (api.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(physical, ?count, listed) == vk.SUCCESS) {
+        matrices(?out, ?has, listed, count::usize, ?properties.properties.limits, control.maxComputeWorkgroupSubgroups);
     }
     ret out;
 }
@@ -461,10 +657,109 @@ test choose__takes_the_fastest_size_with_a_module {
     ret 0;
 }
 
+#[testing]
+fun extension(name: *u8, version: u32) vk.ExtensionProperties {
+    var e: vk.ExtensionProperties = vk.ExtensionProperties{specVersion: version};
+    var i: usize                  = 0;
+    for (name[i] != 0) {
+        e.extensionName[i] = name[i];
+        i                  = i + 1;
+    }
+    ret e;
+}
+
+test custom_features__extension_and_core_paths {
+    val core11: u32                       = (1u32 << 22) | (1u32 << 12);
+    var names:  [_]vk.ExtensionProperties = [_]vk.ExtensionProperties{
+        extension(ARITHMETIC, 1), extension(SUBGROUP_CONTROL, 1), extension(BYTE_STORAGE, 1),
+        extension(vk.KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, 2), extension(MEMORY_MODEL, 3)
+    };
+    val early: Paths = available(core11, ?names[0], 2);
+    if (early.bytes || !early.arithmetic || early.control || early.matrix) { ret 1; }
+    names[1].specVersion = 2;
+    val legacy: Paths = available(core11, ?names[0], 4);
+    if (!legacy.control || !legacy.bytes || legacy.matrix) { ret 2; }
+    val full: Paths = available(core11, ?names[0], 5);
+    if (!full.matrix || full.bfloat) { ret 3; }
+    val core: Paths = available(CORE_13, nil, 0);
+    if (!core.bytes || !core.arithmetic || !core.control || core.matrix) { ret 4; }
+
+    var f:       Features;
+    var info:    vk.DeviceCreateInfo;
+    var o:       Offer                                          = Offer{version: core11, shader_int8: 1};
+    var control: vk.PhysicalDeviceSubgroupSizeControlProperties = vk.PhysicalDeviceSubgroupSizeControlProperties{
+        minSubgroupSize: 32, maxSubgroupSize: 64
+    };
+    f.newest.subgroupSizeControl = 1;
+    subgroups(?o, ?f, 64, ?control);
+    if (o.min_subgroup != 0 || o.lanes != 64) { ret 5; }
+    control.requiredSubgroupSizeStages = vk.SHADER_STAGE_COMPUTE_BIT;
+    f.newest.subgroupSizeControl       = 0;
+    subgroups(?o, ?f, 64, ?control);
+    if (o.min_subgroup != 0 || o.lanes != 64) { ret 6; }
+    f.newest.subgroupSizeControl = 1;
+    subgroups(?o, ?f, 64, ?control);
+    if (o.min_subgroup != 32 || o.max_subgroup != 64 || o.native != 64 || o.lanes != 32) { ret 7; }
+
+    # arithmetic and control without byte storage or any cooperative extension
+    configure(?o, ?f, ?info);
+    if (info.enabledExtensionCount != 2 || !str_equals(f.names[0], ARITHMETIC) || !str_equals(f.names[1], SUBGROUP_CONTROL)) { ret 8; }
+    if (info.pNext != ?f.arithmetic || f.arithmetic.shaderInt8 != 1 || f.arithmetic.pNext != ?f.control ||
+        f.control.subgroupSizeControl != 1 || f.control.pNext != nil) { ret 9; }
+    o.version     = CORE_12;
+    o.shader_int8 = 0;
+    o.byte_access = 1;
+    configure(?o, ?f, ?info);
+    if (info.enabledExtensionCount != 1 || !str_equals(f.names[0], SUBGROUP_CONTROL) || info.pNext != ?f.newer ||
+        f.newer.storageBuffer8BitAccess != 1 || f.newer.shaderInt8 != 0 || f.newer.pNext != ?f.control) { ret 10; }
+    o.version        = CORE_13;
+    o.shader_float16 = 1;
+    configure(?o, ?f, ?info);
+    if (info.enabledExtensionCount != 0 || info.pNext != ?f.newer || f.newer.shaderFloat16 != 1 ||
+        f.newer.pNext != ?f.newest || f.newest.subgroupSizeControl != 1 || f.newest.computeFullSubgroups != 0) { ret 11; }
+}
+
+test custom_features__exact_products_without_builtin_modules {
+    val s8:     i32                                  = vk.COMPONENT_TYPE_SINT8_KHR;
+    val s32:    i32                                  = vk.COMPONENT_TYPE_SINT32_KHR;
+    val single: i32                                  = vk.COMPONENT_TYPE_FLOAT32_KHR;
+    var listed: [_]vk.CooperativeMatrixPropertiesKHR = [_]vk.CooperativeMatrixPropertiesKHR{
+        listing(COMPONENTS[HALF], 16, 16, 8, single), listing(COMPONENTS[BFLOAT], 16, 16, 16, single),
+        listing(s8, 16, 16, 16, s32), listing(s8, 16, 16, 16, s32), listing(s8, 16, 16, 16, s32),
+        listing(s8, 16, 16, 16, s32), listing(s8, 16, 8, 16, s32)
+    };
+    listed[2].saturatingAccumulation = 1;
+    listed[3].BType                  = vk.COMPONENT_TYPE_UINT8_KHR;
+    listed[4].ResultType             = vk.COMPONENT_TYPE_UINT32_KHR;
+    listed[5].scope                  = vk.SCOPE_WORKGROUP_KHR;
+    var has:    Features;
+    var limits: vk.PhysicalDeviceLimits;
+    var o:      Offer = Offer{version: CORE_12, shader_float16: 1, shader_int8: 1};
+    has.bfloat.shaderBFloat16Type = 1;
+    matrices(?o, ?has, ?listed[0], $length_of(listed), ?limits, 0);
+    if (o.coop_half_16x16x16 || o.coop_bfloat_16x16x16 || o.coop_int8_16x16x16) { ret 1; }
+
+    listed[0].NSize                            = 16;
+    listed[2].saturatingAccumulation           = 0;
+    has.bfloat.shaderBFloat16CooperativeMatrix = 1;
+    o.shader_int8                              = 0;
+    matrices(?o, ?has, ?listed[0], 3, ?limits, 0);
+    if (!o.coop_half_16x16x16 || !o.coop_bfloat_16x16x16 || o.coop_int8_16x16x16) { ret 2; }
+    o = Offer{version: CORE_12, shader_int8: 1};
+    matrices(?o, ?has, ?listed[2], 1, ?limits, 0);
+    if (!o.coop_int8_16x16x16 || offered(?o)) { ret 3; }
+    var f:    Features;
+    var info: vk.DeviceCreateInfo;
+    configure(?o, ?f, ?info);
+    if (info.enabledExtensionCount != 1 || !str_equals(f.names[0], vk.KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) ||
+        f.newer.pNext != ?f.matrix || f.matrix.cooperativeMatrix != 1 || f.newer.shaderInt8 != 1 ||
+        f.newer.vulkanMemoryModel != 1 || f.newer.vulkanMemoryModelDeviceScope != 1 || f.newer.storageBuffer8BitAccess != 0) { ret 4; }
+}
+
 test request__asks_only_for_the_formats_offered {
     var f:     Features;
     var names: [FORMATS]*u8;
-    var o:     Offer = Offer{};
+    var o:     Offer = Offer{version: CORE_13};
     if (offered(?o) || extensions(?o, ?names[0]) != 0) { ret 1; }
 
     o.sizes[HALF] = ?SIZES[0];

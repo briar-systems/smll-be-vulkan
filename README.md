@@ -40,13 +40,41 @@ On devices that allow at least five storage buffers per stage (`maxPerStageDescr
 
 A driver compiles the kernels once for each storage format, and again for a bias, when a command first needs them. To avoid recompiling them on later runs, a caller can pass cached bytes back through `Config` and `configured` and read the updated bytes out with `cache`; the backend does no file I/O of its own.
 
-Callers can also compile custom Mach SPIR-V compute shaders through `Program` and `compile`, reusing the device's pipeline cache and attaching to the device until released with `release_kernel`. Embedded `[_]u8` bytecode must carry `#[align(4)]` so `Program.code` is 4-byte aligned, start with the SPIR-V magic `0x07230203`, and target Vulkan 1.1 with no optional device features to match how the device is opened. Bindings map to consecutive storage buffer descriptors in set 0, and parameters map to a single compute push-constant range at offset 0.
-
 For batched decode with `smll.models.llama_batch`, `smll_be_vk.paged` provides an opt-in FlashDecoding paged-KV attention hook (`open`, `close`, and `decode`) backed by `src/paged_attention.mach`. It stays separate from `smll_be_vk.device` so callers that do not import it do not pay for it.
 
 On queues that support timestamps, a caller can time GPU commands and staged transfers through SMLL's `profile_start`, `profile_label` and `profile_stop` hooks; nothing is recorded or read when profiling is off. Host-mapped copies on shared-memory devices and the zero fills of newly allocated buffers are not timed, so those fills appear as gaps between samples. A sample's start excludes barrier waits before a command begins, while its end waits for all earlier work to finish, so a short command overlapping a long one never ends before it, and some drivers, such as NVIDIA's, serialize overlapping work while timestamps are recorded. On small kernels of about 5 microseconds, profiling adds roughly 7 to 9 percent overhead.
 
 Tiled products, products read a vector at a time, convolutions and the scale and shift compute in `f32` and permit a multiplication and the addition that follows to round once, as a fused operation. Their results can therefore differ from the CPU's in the last place, besides what a different order of the sum changes. They are equal where every product and partial sum is exact in `f32`. No other kernel permits it. How cooperative matrices round their sums is up to the device: some, such as a Radeon 8060S under RADV, are off by a few units in the last place of `f32` even where every product and partial sum is exact in `f32`, so a `half` output can hold a tiny subnormal value in place of zero.
+
+## Custom compute shaders
+
+Use `Program` and `compile` in [smll_be_vk.device](doc/smll_be_vk/device.md) to compile SPIR-V with the device's pipeline cache. Release the kernel with `release_kernel` before closing the device. Embedded `[_]u8` code needs `#[align(4)]`, a nonzero length in whole words and the SPIR-V magic `0x07230203`. Bindings are consecutive storage buffers starting at binding 0 in set 0. Parameters occupy one compute push-constant range at offset 0.
+
+Target Vulkan 1.1 without optional features for portability. To select a faster shader, call `capabilities` on the open SMLL device. The result is a snapshot of enabled features, not everything the driver advertises. A nil, closed or foreign device returns all zeros.
+
+- `shader_float16` and `shader_int8` report arithmetic support (Vulkan 1.2 or `VK_KHR_shader_float16_int8`). Check `storage_buffer_8bit` separately for byte storage.
+- `coop_half_16x16x16` and `coop_bfloat_16x16x16` report matching inputs with `single` accumulation and result. `coop_int8_16x16x16` reports signed 8-bit inputs with signed 32-bit accumulation and result. Each describes an exact non-saturating subgroup product, independent of whether a built-in kernel can run. None implies buffer storage support.
+- `native_lanes` is the device subgroup size. `lanes` is the backend preference, 32 on wider devices that can request it and native otherwise. With `subgroup_size_control` (Vulkan 1.3 or `VK_EXT_subgroup_size_control` revision 2 or later), `required_subgroup_size` accepts powers of two from `min_subgroup` through `max_subgroup` for compute. Otherwise both bounds are zero. Leaving the request zero preserves the driver default. A size request does not require full subgroups.
+
+For example, given an open `device` and a `program` whose shader accepts a `u32` specialization constant with ID 0, set that constant and independently request 32 lanes when available:
+
+```mach
+use vulkan: smll_be_vk.device;
+use vk.lib.vk;
+
+val caps: vulkan.Capabilities = vulkan.capabilities(?device);
+if (caps.subgroup_size_control && caps.min_subgroup <= 32 && caps.max_subgroup >= 32) {
+    program.required_subgroup_size = 32;
+}
+var value: u32 = 7;
+var map: vk.SpecializationMapEntry = vk.SpecializationMapEntry{constantID: 0, offset: 0, size: 4};
+program.spec_map = ?map;
+program.spec_count = 1;
+program.spec_data = ?value;
+program.spec_bytes = 4;
+```
+
+Omit all four `spec_` fields for shader defaults. Otherwise provide a nonempty map with unique IDs and nonempty byte ranges inside `spec_data`. Keep the map, data, code and entry name live through `compile`. It checks the structure before calling Vulkan, not the shader's types or workgroup limits after specialization. Those remain the caller's responsibility.
 
 ## Work on it
 

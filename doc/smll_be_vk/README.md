@@ -50,7 +50,7 @@ Version 0.18.0.
 | [`bytes`](bytes.md) | native byte fill, copy and gather |
 | [`compute`](compute.md) | strided device kernels over rank-four output spaces sharing one descriptor layout |
 | [`conv`](conv.md) | convolutions tiled like products, one workgroup per block of maps and places |
-| [`cooperative`](cooperative.md) | cooperative matrices of a device, which products of 16-bit operands run on where it has a size the shaders are built for |
+| [`cooperative`](cooperative.md) | optional compute features and built-in cooperative matrix selection |
 | [`device`](device.md) | independent Vulkan compute devices |
 | [`dropout`](dropout.md) | deterministic Philox4x32-10 dropout over logical row-major coordinates, single or packed 16-bit pairs |
 | [`layout`](layout.md) | shared host and SPIR-V command encoding |

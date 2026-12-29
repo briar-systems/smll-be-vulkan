@@ -2,28 +2,28 @@
 
 # smll_be_vk.cooperative
 
-cooperative matrices of a device, which products of 16-bit operands run on where it has a size the shaders are built for
+optional compute features and built-in cooperative matrix selection
 
-the matrix sizes a device multiplies differ between vendors and between formats, and a shader states both in its types.
-so each size in use in a format is one module in matrix/ and one row of SIZES. a device lists its sizes with the fastest
-first, and gets the first one that has a module in each format. everything about a size is in its row, and the shader
-body, the pass after it and the choice of a product read it from there
+custom shaders can use individual features even without a matching built-in module.
+each built-in size and format has one module in matrix/ and one row in SIZES.
+the shader body, the pass after it and the choice of a product read that row
 
 Source: [`src/cooperative.mach`](../../src/cooperative.mach)
 
 | Type | | |
 | :--- | :--- | :--- |
 | [`Size`](#size) | `rec` | one size of matrices, as a product of rows by contracted elements with contracted elements by columns |
-| [`Offer`](#offer) | `rec` | what a device offers |
-| [`Features`](#features) | `rec` | features of a device, chained in a query of what it has or in a request for what the matrices need |
+| [`Offer`](#offer) | `rec` | optional compute features to enable, with built-in shader choices kept separate |
+| [`Features`](#features) | `rec` | feature records and extension name storage owned by the caller through vkCreateDevice |
 | [`Plan`](#plan) | `rec` | tile and split-K configuration for one cooperative-matrix product |
 
 | Functions | |
 | :--- | :--- |
-| [`offered`](#offered) | whether a device multiplies matrices in any format |
-| [`extensions`](#extensions) | extensions the matrices of a device need |
-| [`request`](#request) | ask for the features the matrices of a device need, in a chain for its creation |
-| [`offer`](#offer-1) | what a device offers, which is nothing without the extension, a feature its shaders need or a size with a module |
+| [`offered`](#offered) | whether a built-in matrix module can run |
+| [`extensions`](#extensions) | matrix extensions, apart from features promoted to core |
+| [`request`](#request) | request only the negotiated bits, not the rest of the driver's feature query |
+| [`configure`](#configure) | set the feature chain and the matching extensions, omitting names promoted to core |
+| [`offer`](#offer-1) | discover optional compute features independently of the built-in cooperative shader set |
 | [`large_limit`](#large_limit) | fewest large tiles required to pick block_large for a product |
 | [`plan`](#plan-1) | choose tile size and split-K count for a cooperative-matrix product |
 | [`shared`](#shared) | matrices of a device in the format both operands of a product share, or nil |
@@ -77,35 +77,71 @@ one size of matrices, as a product of rows by contracted elements with contracte
 
 ```mach
 pub rec Offer {
-    sizes:  [FORMATS]*Size;
-    lanes:  u32;
-    native: u32;
-    groups: u32;
+    sizes:                [FORMATS]*Size;
+    lanes:                u32;
+    native:               u32;
+    groups:               u32;
+    version:              u32;
+    min_subgroup:         u32;
+    max_subgroup:         u32;
+    byte_access:          u1;
+    shader_float16:       u1;
+    shader_int8:          u1;
+    coop_half_16x16x16:   u1;
+    coop_bfloat_16x16x16: u1;
+    coop_int8_16x16x16:   u1;
 }
 ```
 
-what a device offers
+optional compute features to enable, with built-in shader choices kept separate
 
 | Field | Type | |
 | :--- | :--- | :--- |
 | `sizes` | `[FORMATS]*Size` | matrices it multiplies fastest in each format among those with a module, nil where it has none |
 | `lanes` | `u32` | requested subgroup size, 32 where supported for wide native subgroups |
 | `native` | `u32` | the device's native subgroupSize |
-| `groups` | `u32` | most subgroups of a workgroup |
+| `groups` | `u32` | most subgroups of a built-in cooperative workgroup |
+| `version` | `u32` | physical device API version |
+| `min_subgroup` | `u32` | smallest required compute subgroup, zero without size control |
+| `max_subgroup` | `u32` | largest required compute subgroup, zero without size control |
+| `byte_access` | `u1` | storageBuffer8BitAccess |
+| `shader_float16` | `u1` | shaderFloat16 arithmetic |
+| `shader_int8` | `u1` | shaderInt8 arithmetic |
+| `coop_half_16x16x16` | `u1` | subgroup half product with single sums |
+| `coop_bfloat_16x16x16` | `u1` | subgroup bfloat product with single sums |
+| `coop_int8_16x16x16` | `u1` | subgroup signed byte product with signed 32-bit sums |
 
 ### Features
 
 ```mach
 pub rec Features {
-    bfloat: vk.lib.vk.PhysicalDeviceShaderBfloat16FeaturesKHR;
-    matrix: vk.lib.vk.PhysicalDeviceCooperativeMatrixFeaturesKHR;
-    newest: vk.lib.vk.PhysicalDeviceVulkan13Features;
-    newer:  vk.lib.vk.PhysicalDeviceVulkan12Features;
-    older:  vk.lib.vk.PhysicalDeviceVulkan11Features;
+    bfloat:     vk.lib.vk.PhysicalDeviceShaderBfloat16FeaturesKHR;
+    matrix:     vk.lib.vk.PhysicalDeviceCooperativeMatrixFeaturesKHR;
+    newest:     vk.lib.vk.PhysicalDeviceVulkan13Features;
+    newer:      vk.lib.vk.PhysicalDeviceVulkan12Features;
+    older:      vk.lib.vk.PhysicalDeviceVulkan11Features;
+    bytes:      vk.lib.vk.PhysicalDevice8BitStorageFeatures;
+    arithmetic: vk.lib.vk.PhysicalDeviceShaderFloat16Int8Features;
+    model:      vk.lib.vk.PhysicalDeviceVulkanMemoryModelFeatures;
+    control:    vk.lib.vk.PhysicalDeviceSubgroupSizeControlFeatures;
+    names:      [FORMATS + 4]*u8;
 }
 ```
 
-features of a device, chained in a query of what it has or in a request for what the matrices need
+feature records and extension name storage owned by the caller through vkCreateDevice
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `bfloat` | `vk.lib.vk.PhysicalDeviceShaderBfloat16FeaturesKHR` | KHR bfloat types and matrix operations |
+| `matrix` | `vk.lib.vk.PhysicalDeviceCooperativeMatrixFeaturesKHR` | KHR cooperative matrices |
+| `newest` | `vk.lib.vk.PhysicalDeviceVulkan13Features` | Vulkan 1.3 subgroup control and built-in shader features |
+| `newer` | `vk.lib.vk.PhysicalDeviceVulkan12Features` | Vulkan 1.2 arithmetic, storage and memory model |
+| `older` | `vk.lib.vk.PhysicalDeviceVulkan11Features` | Vulkan 1.1 storage features for built-in shaders |
+| `bytes` | `vk.lib.vk.PhysicalDevice8BitStorageFeatures` | byte storage before Vulkan 1.2 |
+| `arithmetic` | `vk.lib.vk.PhysicalDeviceShaderFloat16Int8Features` | shaderFloat16 and shaderInt8 before Vulkan 1.2 |
+| `model` | `vk.lib.vk.PhysicalDeviceVulkanMemoryModelFeatures` | Vulkan memory model before Vulkan 1.2 |
+| `control` | `vk.lib.vk.PhysicalDeviceSubgroupSizeControlFeatures` | subgroup size control before Vulkan 1.3 |
+| `names` | `[FORMATS + 4]*u8` | matrix extensions plus up to four extensions promoted to core |
 
 ### Plan
 
@@ -137,7 +173,7 @@ tile and split-K configuration for one cooperative-matrix product
 pub fun offered(o: *Offer) u1
 ```
 
-whether a device multiplies matrices in any format
+whether a built-in matrix module can run
 
 ### extensions
 
@@ -145,10 +181,11 @@ whether a device multiplies matrices in any format
 pub fun extensions(o: *Offer, names: **u8) u32
 ```
 
-extensions the matrices of a device need
+matrix extensions, apart from features promoted to core
 
 | Parameter | |
 | :--- | :--- |
+| `o` | device offer |
 | `names` | receives up to FORMATS names |
 | **returns** | how many |
 
@@ -158,7 +195,27 @@ extensions the matrices of a device need
 pub fun request(o: *Offer, f: *Features) ptr
 ```
 
-ask for the features the matrices of a device need, in a chain for its creation
+request only the negotiated bits, not the rest of the driver's feature query
+
+| Parameter | |
+| :--- | :--- |
+| `o` | device offer |
+| `f` | receives the records for device creation |
+| **returns** | head of the device feature chain |
+
+### configure
+
+```mach
+pub fun configure(o: *Offer, f: *Features, info: *vk.lib.vk.DeviceCreateInfo)
+```
+
+set the feature chain and the matching extensions, omitting names promoted to core
+
+| Parameter | |
+| :--- | :--- |
+| `o` | device offer |
+| `f` | storage that stays live through device creation |
+| `info` | device create info to populate |
 
 ### offer
 
@@ -166,12 +223,15 @@ ask for the features the matrices of a device need, in a chain for its creation
 pub fun offer(api: *vk.lib.vk.InstanceDispatch, physical: vk.lib.vk.PhysicalDevice, version: u32, scratch: *smll.tensor.Tape) Offer
 ```
 
-what a device offers, which is nothing without the extension, a feature its shaders need or a size with a module
+discover optional compute features independently of the built-in cooperative shader set
 
 | Parameter | |
 | :--- | :--- |
+| `api` | instance commands |
+| `physical` | physical device to query |
 | `version` | Vulkan version of the device |
 | `scratch` | tape for the lists the driver fills |
+| **returns** | features to request and built-in modules to load |
 
 ### large_limit
 
