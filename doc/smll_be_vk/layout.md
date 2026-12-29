@@ -153,6 +153,9 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `ROTATE` | `u32` | `42` | paired rotary turn of each element and its partner a step away |
 | `SDPA` | `u32` | `43` | fused scaled dot-product attention |
 | `DROPOUT` | `u32` | `44` | deterministic Philox4x32-10 dropout mask over logical row-major coordinates |
+| `SDPA_PLAIN` | `u32` | `0` | forward specialization 1 and backward shader module order |
+| `SDPA_ADDITIVE` | `u32` | `1` | additive score bias |
+| `SDPA_PACKED` | `u32` | `2` | causal attention within each document |
 | `SDPA_Q` | `u32` | `0` | query binding in Sdpa.types |
 | `SDPA_K` | `u32` | `1` | key binding in Sdpa.types |
 | `SDPA_V` | `u32` | `2` | value binding in Sdpa.types |
@@ -674,11 +677,11 @@ uniform block of fused forward scaled dot-product attention over 4-D strided ten
 | `lse2` | `u32` | lse row stride |
 | `splits` | `u32` | split-K partitions for short-query decode (1 when direct) |
 | `g_tile` | `u32` | query heads grouped per decode workgroup |
-| `bias` | `u32` | optional additive bias offset |
-| `bias0` | `u32` | bias batch stride |
-| `bias1` | `u32` | bias head stride |
-| `bias2` | `u32` | bias row stride |
-| `bias3` | `u32` | bias key stride |
+| `bias` | `u32` | offset of additive bias or packed int32 document starts |
+| `bias0` | `u32` | mask batch stride |
+| `bias1` | `u32` | mask query head stride |
+| `bias2` | `u32` | mask row stride, one for packed starts |
+| `bias3` | `u32` | mask key stride, zero for packed starts |
 
 ### SdpaGrad
 
@@ -766,4 +769,5 @@ uniform block of fused backward scaled dot-product attention over 4-D strided te
 | `beta` | `f32` | prior output multiplier |
 | `pad1` | `f32` | explicit 4-byte padding |
 | `q` | `u32` | query offset (followed by batch/head/row strides for q, k, v, dy, y, lse, dq, dk, dv, and bias) |
+| `bias` | `u32` | offset of additive bias or packed int32 document starts, with the same strides as Sdpa |
 

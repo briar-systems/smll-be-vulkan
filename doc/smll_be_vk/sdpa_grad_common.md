@@ -67,7 +67,7 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | `out0_quads` | `Quads` |  |  |
 | `out1_buf` | `Words` |  | binding 6 holds dV in dkv and a live placeholder buffer in prep/dq |
 | `out1_quads` | `Quads` |  |  |
-| `bias_buf` | `Words` |  | optional broadcastable additive attention bias |
+| `bias_buf` | `Words` |  | optional broadcastable additive attention bias or packed document starts |
 | `bias_quads` | `Quads` |  |  |
 | `p` | `smll_be_vk.layout.SdpaGrad` |  |  |
 | `group` | `u32x3` |  |  |

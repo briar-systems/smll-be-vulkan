@@ -14,6 +14,14 @@ Source: [`src/sdpa_grad_tile.mach`](../../src/sdpa_grad_tile.mach)
 
 ---
 
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `PLAIN` | `u32` | `L.SDPA_PLAIN` | prefix visibility only |
+| `BIASED` | `u32` | `L.SDPA_ADDITIVE` | additive score bias |
+| `PACKED` | `u32` | `L.SDPA_PACKED` | causal visibility within each document |
+
 ## Variables
 
 | Name | Type | Value | |
@@ -50,17 +58,27 @@ pub fun load_row4($all_f32: u1, slot: u32, off: u32, limit: u32, col: u32, quad_
 
 ```mach
 #[relax("float-contract")]
-pub fun dkv_run($all_f32: u1, $biased: u1)
+pub fun dkv_run($all_f32: u1, $mode: u32)
 ```
 
 64x32 register-tiled backward dK and dV kernel (256 threads)
+
+| Parameter | |
+| :--- | :--- |
+| `$all_f32` | enable aligned f32 quad loads and stores |
+| `$mode` | PLAIN, BIASED or PACKED visibility |
 
 ### dq_run
 
 ```mach
 #[relax("float-contract")]
-pub fun dq_run($all_f32: u1, $biased: u1)
+pub fun dq_run($all_f32: u1, $mode: u32)
 ```
 
 64x32 register-tiled backward dQ kernel (256 threads)
+
+| Parameter | |
+| :--- | :--- |
+| `$all_f32` | enable aligned f32 quad loads and stores |
+| `$mode` | PLAIN, BIASED or PACKED visibility |
 
