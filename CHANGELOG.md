@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.20.2] - 2026-12-29
+
+### Fixed
+
+- Mach can now resolve smll-be-vulkan with SMLL 0.20.x, including its optional int8 Llama KV cache. SMLL 0.18.x and 0.19.x remain supported.
+
 ## [0.20.1] - 2026-12-29
 
 ### Fixed
