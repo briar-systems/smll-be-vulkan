@@ -4822,7 +4822,11 @@ fun ref_shader_hash(d: *Device) u64 {
     }
     i = 0;
     for (i < C.FORMATS) {
-        if (sdpa_coop_fits(d, i)) { h = ref_fnv1a(h, SDPA_COOP_CODES[i].code, SDPA_COOP_CODES[i].size); }
+        if (sdpa_coop_fits(d, i)) {
+            h = ref_fnv1a(h, SDPA_COOP_CODES[i].code, SDPA_COOP_CODES[i].size);
+            h = ref_fnv1a(h, SDPA_GRAD_COOP_CODES[i].code, SDPA_GRAD_COOP_CODES[i].size);
+            h = ref_fnv1a(h, SDPA_GRAD_COOP_BIAS_CODES[i].code, SDPA_GRAD_COOP_BIAS_CODES[i].size);
+        }
         i = i + 1;
     }
     ret h;
@@ -4988,6 +4992,13 @@ test pipeline_cache_envelope {
     d2.matrices.sizes[0] = ?extra_size;
     val with_extra_h: u64 = ref_fnv1a(base_h, ?extra_code[0], 4);
     if (with_extra_h == base_h || shader_hash(?d2) != with_extra_h) { ret 5; }
+
+    d2.has_shader_hash = 0;
+    d2.matrices.lanes  = 32;
+    extra_size.high    = 16;
+    extra_size.deep    = 16;
+    extra_size.wide    = 16;
+    if (shader_hash(?d2) == with_extra_h || shader_hash(?d2) != ref_shader_hash(?d2)) { ret 51; }
 
     var buf: [88]u8;
     fill_cache_envelope(?d, ?buf[0]);
