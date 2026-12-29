@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-29
+
+### Fixed
+
+- Projects can now use smll-be-vulkan with SMLL 0.19.x as well as 0.18.x. The previous dependency range prevented Mach from resolving the two packages together on SMLL 0.19.x.
+
 ## [0.20.0] - 2026-12-29
 
 ### Added
