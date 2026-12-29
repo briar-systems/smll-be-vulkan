@@ -1,0 +1,134 @@
+# native 8-bit storage kernels for fill, copy and gather with int32 indices
+#
+# uses StorageBuffer8BitAccess for byte-addressed storage buffers while keeping all
+# arithmetic in 32-bit integers and f32 so the module never declares OpCapability Int8.
+# float-to-byte stores saturate and truncate toward zero, with NaN mapped to zero.
+# the three entry points stay binding-isolated on descriptor set 0 so no entry point
+# reaches both Bytes and Words bindings at (0, 0) or (0, 2).
+
+use shader.atomic;
+use shader.sync;
+use L: smll_be_vk.layout;
+use smll_be_vk.operand.HALF_BITS;
+use smll_be_vk.operand.HALF_MASK;
+use smll_be_vk.operand.Place;
+use smll_be_vk.operand.bfloat;
+use smll_be_vk.operand.group;
+use smll_be_vk.operand.groups;
+use smll_be_vk.operand.half;
+use smll_be_vk.operand.lane;
+use smll_be_vk.operand.left;
+use smll_be_vk.operand.output;
+use smll_be_vk.operand.place;
+use smll_be_vk.operand.right;
+use smll_be_vk.operand.s;
+use smll_be_vk.operand.storage;
+use smll_be_vk.operand.widen;
+
+rec Bytes {
+    values: []u8;
+}
+
+#[gpu.storage(0, 0, "readonly")]
+var left_bytes:   Bytes;
+#[gpu.storage(0, 2)]
+var output_bytes: Bytes;
+
+fun slot() u32 {
+    ret (group[1] * groups[0] + group[0]) * L.GROUP + lane;
+}
+
+fun decode_byte(code: u32, raw: u32) f32 {
+    if (code == L.INT8) { ret ((raw << 24):~i32 >> 24)::f32; }
+    ret raw::f32;
+}
+
+fun encode_byte(code: u32, x: f32) u32 {
+    if (code == L.INT8) {
+        if (x >= 127.0)  { ret 127; }
+        if (x <= -128.0) { ret 128; }
+        if (x == x)      { ret (x::i32:~u32) & 0xff; }
+        ret 0;
+    }
+    if (x >= 255.0) { ret 255; }
+    if (x > 0.0)    { ret x::u32; }
+    ret 0;
+}
+
+fun read_byte_a(i: u32) f32 {
+    ret decode_byte(storage(L.A), left_bytes.values[i]::u32);
+}
+
+fun read_word_a(i: u32) f32 {
+    val code: u32 = storage(L.A);
+    if (code == L.INT32)  { ret (left.values[i]:~i32)::f32; }
+    if (code == L.SINGLE) { ret left.values[i]:~f32; }
+    val h: u32 = (left.values[i >> 1] >> ((i & 1) * HALF_BITS)) & HALF_MASK;
+    if (code == L.HALF) { ret widen(h); }
+    ret (h << HALF_BITS):~f32;
+}
+
+fun store_byte_y(i: u32, value: f32) {
+    val code: u32 = storage(L.Y);
+    var out:  f32 = s.alpha:~f32 * value;
+    if (s.beta:~f32 != 0.0) { out = out + s.beta:~f32 * decode_byte(code, output_bytes.values[i]::u32); }
+    output_bytes.values[i] = encode_byte(code, out)::u8;
+}
+
+fun read_word_y(i: u32) f32 {
+    val code: u32 = storage(L.Y);
+    if (code == L.INT32)  { ret (output.values[i]:~i32)::f32; }
+    if (code == L.SINGLE) { ret output.values[i]:~f32; }
+    val word: u32 = atomic.atomic_load_u32(?output.values[i >> 1], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED);
+    val h:    u32 = (word >> ((i & 1) * HALF_BITS)) & HALF_MASK;
+    if (code == L.HALF) { ret widen(h); }
+    ret (h << HALF_BITS):~f32;
+}
+
+fun put_word_y(i: u32, h: u32) {
+    val shift: u32 = (i & 1) * HALF_BITS;
+    atomic.atomic_and_u32(?output.values[i >> 1], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED, ~(HALF_MASK << shift));
+    atomic.atomic_or_u32(?output.values[i >> 1], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED, h << shift);
+}
+
+fun store_word_y(i: u32, value: f32) {
+    var out: f32 = s.alpha:~f32 * value;
+    if (s.beta:~f32 != 0.0) { out = out + s.beta:~f32 * read_word_y(i); }
+
+    val code: u32 = storage(L.Y);
+    if (code == L.INT32)  { output.values[i] = out::i32:~u32; }
+    or (code == L.SINGLE) { output.values[i] = out:~u32; }
+    or (code == L.HALF)   { put_word_y(i, half(out)); }
+    or                    { put_word_y(i, bfloat(out)); }
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun byte_byte() {
+    val index: u32 = slot();
+    if (index >= s.d0 * s.d1 * s.d2 * s.d3) { ret; }
+    val p: Place = place(index);
+    if (s.op == L.FILL)   { store_byte_y(p.y, 1.0); }
+    or (s.op == L.GATHER) { store_byte_y(p.y, read_byte_a(p.a + right.values[p.b] * s.astep)); }
+    or                    { store_byte_y(p.y, read_byte_a(p.a)); }
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun byte_word() {
+    val index: u32 = slot();
+    if (index >= s.d0 * s.d1 * s.d2 * s.d3) { ret; }
+    val p: Place = place(index);
+    if (s.op == L.GATHER) { store_word_y(p.y, read_byte_a(p.a + right.values[p.b] * s.astep)); }
+    or                    { store_word_y(p.y, read_byte_a(p.a)); }
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun word_byte() {
+    val index: u32 = slot();
+    if (index >= s.d0 * s.d1 * s.d2 * s.d3) { ret; }
+    val p: Place = place(index);
+    if (s.op == L.GATHER) { store_byte_y(p.y, read_word_a(p.a + right.values[p.b] * s.astep)); }
+    or                    { store_byte_y(p.y, read_word_a(p.a)); }
+}

@@ -240,6 +240,8 @@ pub val HALF:   u32 = 2;  # binary16 storage, two elements per word with the fir
 pub val BFLOAT: u32 = 3;  # upper half of a binary32, packed like half
 
 pub val MIXED: u32 = 4;  # inputs of a kernel that differ in storage, or share 16-bit words with the output
+pub val INT8:  u32 = 5;  # two's complement 8-bit storage, one element per byte
+pub val UINT8: u32 = 6;  # unsigned 8-bit storage, one element per byte
 
 pub val A:    u32 = 0;  # first input binding
 pub val B:    u32 = 1;  # second input binding

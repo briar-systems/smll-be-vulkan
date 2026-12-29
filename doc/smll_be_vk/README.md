@@ -19,6 +19,7 @@ Version 0.17.0.
 | `paged_attention` | `module` | [`smll_be_vk.paged_attention`](paged_attention.md) |
 | `rotate` | `module` | [`smll_be_vk.rotate`](rotate.md) |
 | `dropout` | `module` | [`smll_be_vk.dropout`](dropout.md) |
+| `byte` | `module` | [`smll_be_vk.byte`](byte.md) |
 | `sdpa` | `module` | [`smll_be_vk.sdpa`](sdpa.md) |
 | `sdpa_tile64` | `module` | [`smll_be_vk.sdpa_tile64`](sdpa_tile64.md) |
 | `sdpa_grad` | `module` | [`smll_be_vk.sdpa_grad`](sdpa_grad.md) |
@@ -46,6 +47,7 @@ Version 0.17.0.
 | :--- | :--- |
 | [`adam`](adam.md) | fused Adam/AdamW parameter update and overflow check over strided rank-four tensors |
 | [`bias`](bias.md) | the bias of a convolution, one term for each channel it writes, which joins a sum just before a kernel stores it |
+| [`byte`](byte.md) | native 8-bit storage kernels for fill, copy and gather with int32 indices |
 | [`compute`](compute.md) | strided device kernels over rank-four output spaces sharing one descriptor layout |
 | [`conv`](conv.md) | convolutions tiled like products, one workgroup per block of maps and places |
 | [`cooperative`](cooperative.md) | cooperative matrices of a device, which products of 16-bit operands run on where it has a size the shaders are built for |
