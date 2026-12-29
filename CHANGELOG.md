@@ -9,6 +9,16 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-29
+
+### Added
+
+- Fused forward and backward attention support SMLL 0.18.0's `nn.packed_causal_attention`. Each token sees only its own document up to that token. At 2,048 tokens, the document starts take 8 KiB per sequence instead of 8 MiB for a dense `half` bias shared across heads ([#107](https://github.com/briar-systems/smll-be-vulkan/issues/107)).
+
+### Changed
+
+- Cooperative attention gradients scan additive bias across consecutive keys and distribute work across heads. For a full masked tile with aligned `half` bias, the key and value gradient probe now uses two vector loads per lane instead of 16 scalar loads in SPIR-V ([#108](https://github.com/briar-systems/smll-be-vulkan/issues/108)).
+
 ## [0.19.0] - 2026-12-29
 
 ### Added
