@@ -137,26 +137,26 @@ pub fun reduce_dkv() {
 #[gpu.stage("compute")]
 #[gpu.workgroup(256, 1, 1)]
 pub fun dkv_single() {
-    T.dkv_run(1, 0);
+    T.dkv_run(1, T.PLAIN);
 }
 
 #[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(256, 1, 1)]
 pub fun dkv_mixed() {
-    T.dkv_run(0, 0);
+    T.dkv_run(0, T.PLAIN);
 }
 
 #[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(256, 1, 1)]
 pub fun dq_single() {
-    T.dq_run(1, 0);
+    T.dq_run(1, T.PLAIN);
 }
 
 #[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(256, 1, 1)]
 pub fun dq_mixed() {
-    T.dq_run(0, 0);
+    T.dq_run(0, T.PLAIN);
 }

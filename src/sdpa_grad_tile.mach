@@ -2,6 +2,7 @@
 
 use shader.math;
 use L: smll_be_vk.layout;
+use smll_be_vk.operand.four;
 use C: smll_be_vk.sdpa_grad_common;
 use smll_be_vk.sdpa_grad_common.group;
 use smll_be_vk.sdpa_grad_common.lane;
@@ -9,6 +10,15 @@ use smll_be_vk.sdpa_grad_common.p;
 
 val BR: u32 = 32;
 val BC: u32 = 64;
+
+# prefix visibility only
+pub val PLAIN: u32 = 0;
+
+# additive score bias
+pub val BIASED: u32 = 1;
+
+# causal visibility within each document
+pub val PACKED: u32 = 2;
 
 #[gpu.shared]
 var     sh_a: [1024]f32x4;
@@ -178,6 +188,37 @@ fun store_grad_quad(
     if (col + 3 < col_limit) { C.store_out(which, slot, off + 3, v[3]); }
 }
 
+# number of visible keys in a packed query row
+# ---
+# base: start table offset for this batch and query head
+# row:  valid query row
+# ret:  inclusive distance from the start of the document
+#[inline("always")]
+fun packed_span(base: u32, row: u32) u32 {
+    ret row + 1 - C.bias_buf.values[base + row];
+}
+
+# unsigned distance wraps for future keys, so one comparison checks both bounds
+# ---
+# rows:  query rows
+# keys:  key indices
+# spans: visible lengths, zero for tail rows
+# ret:   all bits set for each visible lane
+#[inline("always")]
+fun packed_mask(rows: u32x4, keys: u32x4, spans: u32x4) u32x4 {
+    ret rows - keys < spans;
+}
+
+# clear masked lanes even when the score or derivative is nonfinite
+# ---
+# v:    probabilities or score gradients
+# mask: visibility bits
+# ret:  visible lanes of v, zero elsewhere
+#[inline("always")]
+fun masked(v: f32x4, mask: u32x4) f32x4 {
+    ret (v:~u32x4 & mask):~f32x4;
+}
+
 #[inline("always")]
 #[relax("float-contract")]
 fun mask_4(v: f32x4, r_ok: u1, vis: u32, key0: u32) f32x4 {
@@ -245,8 +286,11 @@ fun tile_any_barrier(any_loc: u1, ty: u32, tx: u32) u1 {
 }
 
 # 64x32 register-tiled backward dK and dV kernel (256 threads)
+# ---
+# $all_f32: enable aligned f32 quad loads and stores
+# $mode:    PLAIN, BIASED or PACKED visibility
 #[relax("float-contract")]
-pub fun dkv_run($all_f32: u1, $biased: u1) {
+pub fun dkv_run($all_f32: u1, $mode: u32) {
     val split: u1  = (p.flags & L.SDPA_GRAD_SPLIT_GQA) != 0;
     val k0:    u32 = group[0] * BC;
     val b:     u32 = group[2];
@@ -310,6 +354,10 @@ pub fun dkv_run($all_f32: u1, $biased: u1) {
     val c0:       u32   = tx * 2;
     val c1:       u32   = c0 + 1;
 
+    $if (mode == PACKED) {
+        val keys: u32x4 = u32x4{key0, key0 + 1, key0 + 2, key0 + 3};
+    }
+
     var gh: u32 = 0;
     for (gh < gh_n) {
         val h:       u32 = h0 + gh;
@@ -317,21 +365,27 @@ pub fun dkv_run($all_f32: u1, $biased: u1) {
         val dy_base: u32 = p.dy + b * p.dy0 + h * p.dy1;
         val dl_base: u32 = (b * p.d1 + h) * p.d2;
 
+        $if (mode != PLAIN) {
+            val bh_base: u32 = p.bias + b * p.bias0 + h * p.bias1;
+        }
         var r0: u32 = r_start;
         for (r0 < p.d2) {
+            $if (mode == PACKED) {
+                # starts never decrease, so this workgroup can stop scanning rows for h together
+                if (C.bias_buf.values[bh_base + r0] > k0 + BC - 1) { brk; }
+            }
             var r_c0:   u32 = 0;
             var r_c1:   u32 = 0;
             var vis_c0: u32 = 0;
             var vis_c1: u32 = 0;
-            $if (biased) {
+            $if (mode == BIASED) {
                 r_c0   = r0 + c0;
                 r_c1   = r0 + c1;
                 vis_c0 = C.row_visible(r_c0);
                 vis_c1 = C.row_visible(r_c1);
                 # keep tile active if any visible (row, key) has non-(-inf) bias or NaN lse;
                 # skipping all-(-inf) finite-lse tiles assumes finite Q/K
-                val bh_base: u32 = p.bias + b * p.bias0 + h * p.bias1;
-                var any_loc: u1  = 0;
+                var any_loc: u1 = 0;
                 if (r_c0 < p.d2 && key0 < vis_c0) {
                     val l0_raw: f32 = C.dlse_buf.values[(dl_base + r_c0) * 2 + 1]:~f32;
                     if (C.is_nan(l0_raw) || C.bias_any4(bh_base + r_c0 * p.bias2, key0, vis_c0)) { any_loc = 1; }
@@ -348,9 +402,13 @@ pub fun dkv_run($all_f32: u1, $biased: u1) {
             stage_32x64_R(all_f32, L.SDPA_GRAD_Q, q_base, p.q2, r0, p.d2, p.depth, q_quad);
             C.sdpa_barrier();
 
-            $if (!biased) {
+            $if (mode != BIASED) {
                 r_c0 = r0 + c0;
                 r_c1 = r0 + c1;
+            }
+            $if (mode == PACKED) {
+                var span0: u32 = 0;
+                var span1: u32 = 0;
             }
             var d_c0: f32 = 0.0;
             var d_c1: f32 = 0.0;
@@ -359,10 +417,12 @@ pub fun dkv_run($all_f32: u1, $biased: u1) {
             if (r_c0 < p.d2) {
                 d_c0 = C.dlse_buf.values[(dl_base + r_c0) * 2]:~f32;
                 l_c0 = C.dlse_buf.values[(dl_base + r_c0) * 2 + 1]:~f32 * C.LOG2E;
+                $if (mode == PACKED) { span0 = packed_span(bh_base, r_c0); }
             }
             if (r_c1 < p.d2) {
                 d_c1 = C.dlse_buf.values[(dl_base + r_c1) * 2]:~f32;
                 l_c1 = C.dlse_buf.values[(dl_base + r_c1) * 2 + 1]:~f32 * C.LOG2E;
+                $if (mode == PACKED) { span1 = packed_span(bh_base, r_c1); }
             }
 
             var s_c0: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
@@ -384,7 +444,7 @@ pub fun dkv_run($all_f32: u1, $biased: u1) {
 
             var p_c0: f32x4;
             var p_c1: f32x4;
-            $if (biased) {
+            $if (mode == BIASED) {
                 val log2e4: f32x4 = splat(C.LOG2E);
                 var z_c0:   f32x4 = s_c0 * sc4;
                 var z_c1:   f32x4 = s_c1 * sc4;
@@ -400,13 +460,23 @@ pub fun dkv_run($all_f32: u1, $biased: u1) {
                 p_c1 = math.exp2_4(s_c1 * sc4 - splat(l_c1));
                 if (C.is_nan(l_c0)) { p_c0 = qn4; }
                 if (C.is_nan(l_c1)) { p_c1 = qn4; }
-                vis_c0 = C.row_visible(r_c0);
-                vis_c1 = C.row_visible(r_c1);
+                $if (mode == PLAIN) {
+                    vis_c0 = C.row_visible(r_c0);
+                    vis_c1 = C.row_visible(r_c1);
+                }
             }
-            val bound0: u1 = r_c0 >= p.d2 || key0 + 4 > vis_c0;
-            val bound1: u1 = r_c1 >= p.d2 || key0 + 4 > vis_c1;
-            if (bound0) { p_c0 = mask_4(p_c0, r_c0 < p.d2, vis_c0, key0); }
-            if (bound1) { p_c1 = mask_4(p_c1, r_c1 < p.d2, vis_c1, key0); }
+            $if (mode == PACKED) {
+                val mask0: u32x4 = packed_mask(four(r_c0), keys, four(span0));
+                val mask1: u32x4 = packed_mask(four(r_c1), keys, four(span1));
+                p_c0 = masked(p_c0, mask0);
+                p_c1 = masked(p_c1, mask1);
+            }
+            $or {
+                val bound0: u1 = r_c0 >= p.d2 || key0 + 4 > vis_c0;
+                val bound1: u1 = r_c1 >= p.d2 || key0 + 4 > vis_c1;
+                if (bound0) { p_c0 = mask_4(p_c0, r_c0 < p.d2, vis_c0, key0); }
+                if (bound1) { p_c1 = mask_4(p_c1, r_c1 < p.d2, vis_c1, key0); }
+            }
 
             if (do_dv) {
                 sh_p[c0 * 16 + (ty ^ (c0 & 15))] = p_c0;
@@ -454,8 +524,14 @@ pub fun dkv_run($all_f32: u1, $biased: u1) {
 
                 var ds_c0: f32x4 = p_c0 * (dp_c0 - splat(d_c0));
                 var ds_c1: f32x4 = p_c1 * (dp_c1 - splat(d_c1));
-                if (bound0) { ds_c0 = mask_4(ds_c0, r_c0 < p.d2, vis_c0, key0); }
-                if (bound1) { ds_c1 = mask_4(ds_c1, r_c1 < p.d2, vis_c1, key0); }
+                $if (mode == PACKED) {
+                    ds_c0 = masked(ds_c0, mask0);
+                    ds_c1 = masked(ds_c1, mask1);
+                }
+                $or {
+                    if (bound0) { ds_c0 = mask_4(ds_c0, r_c0 < p.d2, vis_c0, key0); }
+                    if (bound1) { ds_c1 = mask_4(ds_c1, r_c1 < p.d2, vis_c1, key0); }
+                }
 
                 C.sdpa_barrier();
                 sh_p[c0 * 16 + (ty ^ (c0 & 15))] = ds_c0;
@@ -500,8 +576,11 @@ pub fun dkv_run($all_f32: u1, $biased: u1) {
 }
 
 # 64x32 register-tiled backward dQ kernel (256 threads)
+# ---
+# $all_f32: enable aligned f32 quad loads and stores
+# $mode:    PLAIN, BIASED or PACKED visibility
 #[relax("float-contract")]
-pub fun dq_run($all_f32: u1, $biased: u1) {
+pub fun dq_run($all_f32: u1, $mode: u32) {
     var rb: u32 = group[0];
     if ((p.flags & L.SDPA_GRAD_CAUSAL) != 0) { rb = C.groups[0] - 1 - group[0]; }
     val r0: u32 = rb * BC;
@@ -528,6 +607,15 @@ pub fun dq_run($all_f32: u1, $biased: u1) {
     stage_64x64_T(all_f32, 0, L.SDPA_GRAD_Q, q_base, p.q2, r0, p.d2, p.depth, q_quad);
     stage_64x64_T(all_f32, 1, L.SDPA_GRAD_DY, dy_base, p.dy2, r0, p.d2, p.d3, dy_quad);
 
+    $if (mode != PLAIN) {
+        val bh_base: u32 = p.bias + b * p.bias0 + h * p.bias1;
+    }
+    $if (mode == PACKED) {
+        var span0: u32 = 0;
+        var span1: u32 = 0;
+        var span2: u32 = 0;
+        var span3: u32 = 0;
+    }
     val row0: u32 = r0 + ty * 4;
     var d_r0: f32 = 0.0;
     var d_r1: f32 = 0.0;
@@ -540,18 +628,22 @@ pub fun dq_run($all_f32: u1, $biased: u1) {
     if (row0 + 0 < p.d2) {
         d_r0 = C.dlse_buf.values[(dl_base + row0 + 0) * 2]:~f32;
         lse0 = C.dlse_buf.values[(dl_base + row0 + 0) * 2 + 1]:~f32 * C.LOG2E;
+        $if (mode == PACKED) { span0 = packed_span(bh_base, row0 + 0); }
     }
     if (row0 + 1 < p.d2) {
         d_r1 = C.dlse_buf.values[(dl_base + row0 + 1) * 2]:~f32;
         lse1 = C.dlse_buf.values[(dl_base + row0 + 1) * 2 + 1]:~f32 * C.LOG2E;
+        $if (mode == PACKED) { span1 = packed_span(bh_base, row0 + 1); }
     }
     if (row0 + 2 < p.d2) {
         d_r2 = C.dlse_buf.values[(dl_base + row0 + 2) * 2]:~f32;
         lse2 = C.dlse_buf.values[(dl_base + row0 + 2) * 2 + 1]:~f32 * C.LOG2E;
+        $if (mode == PACKED) { span2 = packed_span(bh_base, row0 + 2); }
     }
     if (row0 + 3 < p.d2) {
         d_r3 = C.dlse_buf.values[(dl_base + row0 + 3) * 2]:~f32;
         lse3 = C.dlse_buf.values[(dl_base + row0 + 3) * 2 + 1]:~f32 * C.LOG2E;
+        $if (mode == PACKED) { span3 = packed_span(bh_base, row0 + 3); }
     }
     val d_vec:   f32x4 = f32x4{d_r0, d_r1, d_r2, d_r3};
     val lse_vec: f32x4 = f32x4{lse0, lse1, lse2, lse3};
@@ -565,10 +657,6 @@ pub fun dq_run($all_f32: u1, $biased: u1) {
     var last_row: u32 = r0 + BC - 1;
     if (last_row >= p.d2) { last_row = p.d2 - 1; }
     val max_vis:  u32   = C.row_visible(last_row);
-    val vis0:     u32   = C.row_visible(row0 + 0);
-    val vis1:     u32   = C.row_visible(row0 + 1);
-    val vis2:     u32   = C.row_visible(row0 + 2);
-    val vis3:     u32   = C.row_visible(row0 + 3);
     val d_quads:  u32   = (p.depth + 3) >> 2;
     val vd_quads: u32   = (p.d3 + 3) >> 2;
     val sc4:      f32x4 = splat(p.scale * C.LOG2E);
@@ -576,15 +664,27 @@ pub fun dq_run($all_f32: u1, $biased: u1) {
     val c1:       u32   = c0 + 1;
 
     var kc: u32 = 0;
+    $if (mode == PACKED) {
+        val rows:  u32x4 = u32x4{row0, row0 + 1, row0 + 2, row0 + 3};
+        val spans: u32x4 = u32x4{span0, span1, span2, span3};
+        # all lanes start at the tile containing the earliest document start in the block
+        kc = C.bias_buf.values[bh_base + r0] & ~(BR - 1);
+    }
+    $or {
+        val vis0: u32 = C.row_visible(row0 + 0);
+        val vis1: u32 = C.row_visible(row0 + 1);
+        val vis2: u32 = C.row_visible(row0 + 2);
+        val vis3: u32 = C.row_visible(row0 + 3);
+    }
+
     for (kc < max_vis) {
         var kc0: u32 = 0;
         var kc1: u32 = 0;
-        $if (biased) {
+        $if (mode == BIASED) {
             kc0 = kc + c0;
             kc1 = kc + c1;
-            val bh_base: u32 = p.bias + b * p.bias0 + h * p.bias1;
-            val bh0:     u32 = bh_base + kc0 * p.bias3;
-            val bh1:     u32 = bh_base + kc1 * p.bias3;
+            val bh0: u32 = bh_base + kc0 * p.bias3;
+            val bh1: u32 = bh_base + kc1 * p.bias3;
             # keep tile active if any visible (row, key) has non-(-inf) bias or NaN lse;
             # skipping all-(-inf) finite-lse tiles assumes finite Q/K
             val ok0_0:   u1 = row0 + 0 < p.d2 && kc0 < vis0;
@@ -648,7 +748,7 @@ pub fun dq_run($all_f32: u1, $biased: u1) {
 
         var p_c0: f32x4;
         var p_c1: f32x4;
-        $if (biased) {
+        $if (mode == BIASED) {
             val log2e4: f32x4 = splat(C.LOG2E);
             val z_c0:   f32x4 = C.add_bias4(s_c0 * sc4, C.bias_read4_rows(bh0, row0, kc0), log2e4);
             val z_c1:   f32x4 = C.add_bias4(s_c1 * sc4, C.bias_read4_rows(bh1, row0, kc1), log2e4);
@@ -660,16 +760,29 @@ pub fun dq_run($all_f32: u1, $biased: u1) {
             p_c0 = propagate_qnan4(math.exp2_4(s_c0 * sc4 - lse_vec), lse_vec, qnan);
             p_c1 = propagate_qnan4(math.exp2_4(s_c1 * sc4 - lse_vec), lse_vec, qnan);
         }
-        var ds_c0: f32x4 = p_c0 * (dp_c0 - d_vec);
-        var ds_c1: f32x4 = p_c1 * (dp_c1 - d_vec);
-        $if (!biased) {
+        $if (mode != BIASED) {
             kc0 = kc + c0;
             kc1 = kc + c1;
         }
-        val full: u1 = row0 + 3 < p.d2 && kc1 < vis0;
-        if (!full) {
-            ds_c0 = mask_key4(ds_c0, kc0, row0, vis0, vis1, vis2, vis3);
-            ds_c1 = mask_key4(ds_c1, kc1, row0, vis0, vis1, vis2, vis3);
+        $if (mode == PACKED) {
+            val mask0: u32x4 = packed_mask(rows, four(kc0), spans);
+            val mask1: u32x4 = packed_mask(rows, four(kc1), spans);
+            p_c0 = masked(p_c0, mask0);
+            p_c1 = masked(p_c1, mask1);
+        }
+
+        var ds_c0: f32x4 = p_c0 * (dp_c0 - d_vec);
+        var ds_c1: f32x4 = p_c1 * (dp_c1 - d_vec);
+        $if (mode == PACKED) {
+            ds_c0 = masked(ds_c0, mask0);
+            ds_c1 = masked(ds_c1, mask1);
+        }
+        $or {
+            val full: u1 = row0 + 3 < p.d2 && kc1 < vis0;
+            if (!full) {
+                ds_c0 = mask_key4(ds_c0, kc0, row0, vis0, vis1, vis2, vis3);
+                ds_c1 = mask_key4(ds_c1, kc1, row0, vis0, vis1, vis2, vis3);
+            }
         }
         sh_p[c0 * 16 + (ty ^ (c0 & 15))] = ds_c0;
         sh_p[c1 * 16 + (ty ^ (c1 & 15))] = ds_c1;

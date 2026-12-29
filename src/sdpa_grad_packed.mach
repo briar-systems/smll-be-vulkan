@@ -1,0 +1,38 @@
+# Vulkan 1.1 packed causal backward SDPA compute shaders for head depths up to 64
+#
+# binding 7 holds u32 document starts per query row (bias2 = 1, bias3 = 0). Rows and keys coincide, visible = 1.
+# starts[0] = 0. Each subsequent start repeats the previous start or equals the current row.
+
+use T: smll_be_vk.sdpa_grad_tile;
+
+# compute packed causal dK and dV with f32 storage
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(256, 1, 1)]
+pub fun dkv_single() {
+    T.dkv_run(1, T.PACKED);
+}
+
+# compute packed causal dK and dV with mixed storage
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(256, 1, 1)]
+pub fun dkv_mixed() {
+    T.dkv_run(0, T.PACKED);
+}
+
+# compute packed causal dQ with f32 storage
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(256, 1, 1)]
+pub fun dq_single() {
+    T.dq_run(1, T.PACKED);
+}
+
+# compute packed causal dQ with mixed storage
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(256, 1, 1)]
+pub fun dq_mixed() {
+    T.dq_run(0, T.PACKED);
+}
