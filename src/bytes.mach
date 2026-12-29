@@ -1,0 +1,75 @@
+# native byte fill, copy and gather. each invocation owns its output element, including in strided views
+
+use shader.math;
+use L: smll_be_vk.layout;
+use O: smll_be_vk.operand;
+use smll_be_vk.operand.s;
+
+rec Bytes {
+    values: []u8;
+}
+
+#[gpu.storage(0, 0, "readonly")]
+var source: Bytes;
+#[gpu.storage(0, 2)]
+var target: Bytes;
+
+# widen immediately on load so signed and unsigned storage need no shaderInt8 arithmetic
+fun decode(code: u32, bits: u32) f32 {
+    if (code == L.INT8) { ret ((bits << 24):~i32 >> 24)::f32; }
+    ret bits::f32;
+}
+
+# clamp before truncating so the conversion is defined even at infinity
+fun encode(code: u32, value: f32) u32 {
+    if (O.is_nan(value)) { ret 0; }
+    if (code == L.INT8)  { ret math.clamp(value, -128.0, 127.0)::i32:~u32; }
+    ret math.clamp(value, 0.0, 255.0)::u32;
+}
+
+# each entry uses just one storage width at each binding
+fun run($from_single: u1, $to_single: u1) {
+    val index: u32 = (O.group[1] * O.groups[0] + O.group[0]) * L.GROUP + O.lane;
+    if (index >= s.d0 * s.d1 * s.d2 * s.d3) { ret; }
+
+    val p: O.Place = O.place(index);
+    var x: f32     = 1.0;
+    $if (from_single) { x = O.left.values[p.a]:~f32; }
+    $or {
+        if (s.op != L.FILL) {
+            var a: u32 = p.a;
+            if (s.op == L.GATHER) { a = a + O.right.values[p.b] * s.astep; }
+            x = decode(O.storage(L.A), source.values[a]::u32);
+        }
+    }
+
+    var y:    f32 = s.alpha:~f32 * x;
+    val beta: f32 = s.beta:~f32;
+    $if (to_single) {
+        if (beta != 0.0) { y = y + beta * O.output.values[p.y]:~f32; }
+        O.output.values[p.y] = y:~u32;
+    }
+    $or {
+        val code: u32 = O.storage(L.Y);
+        if (beta != 0.0) { y = y + beta * decode(code, target.values[p.y]::u32); }
+        target.values[p.y] = encode(code, y)::u8;
+    }
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun move() {
+    run(0, 0);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun widen() {
+    run(0, 1);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.GROUP, 1, 1)]
+fun narrow() {
+    run(1, 0);
+}

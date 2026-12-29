@@ -5,6 +5,7 @@ Version 0.18.0.
 | Artifact | Kind | Entry |
 | :--- | :--- | :--- |
 | `compute` | `module` | [`smll_be_vk.compute`](compute.md) |
+| `bytes` | `module` | [`smll_be_vk.bytes`](bytes.md) |
 | `tile` | `module` | [`smll_be_vk.tile`](tile.md) |
 | `vector` | `module` | [`smll_be_vk.vector`](vector.md) |
 | `conv` | `module` | [`smll_be_vk.conv`](conv.md) |
@@ -46,6 +47,7 @@ Version 0.18.0.
 | :--- | :--- |
 | [`adam`](adam.md) | fused Adam/AdamW parameter update and overflow check over strided rank-four tensors |
 | [`bias`](bias.md) | the bias of a convolution, one term for each channel it writes, which joins a sum just before a kernel stores it |
+| [`bytes`](bytes.md) | native byte fill, copy and gather |
 | [`compute`](compute.md) | strided device kernels over rank-four output spaces sharing one descriptor layout |
 | [`conv`](conv.md) | convolutions tiled like products, one workgroup per block of maps and places |
 | [`cooperative`](cooperative.md) | cooperative matrices of a device, which products of 16-bit operands run on where it has a size the shaders are built for |

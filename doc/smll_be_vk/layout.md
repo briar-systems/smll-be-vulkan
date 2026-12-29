@@ -187,6 +187,8 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `HALF` | `u32` | `2` | binary16 storage, two elements per word with the first in the low half |
 | `BFLOAT` | `u32` | `3` | upper half of a binary32, packed like half |
 | `MIXED` | `u32` | `4` | inputs of a kernel that differ in storage, or share 16-bit words with the output |
+| `INT8` | `u32` | `5` | native signed byte storage |
+| `UINT8` | `u32` | `6` | native unsigned byte storage |
 | `A` | `u32` | `0` | first input binding |
 | `B` | `u32` | `1` | second input binding |
 | `Y` | `u32` | `2` | output binding |

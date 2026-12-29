@@ -87,7 +87,7 @@ expose the Vulkan adapters accessible through the supplied loader
 | Parameter | |
 | :--- | :--- |
 | `loader` | pointer to the platform vkGetInstanceProcAddr function value, valid through open |
-| **returns** | driver producing independently owned compute devices storing binary32, binary16, bfloat16 and int32 |
+| **returns** | driver producing independently owned compute devices storing binary32, binary16, bfloat16, int32 and optionally int8 and uint8 |
 
 ### configured
 
@@ -105,7 +105,7 @@ damaged file is ignored without error.
 | Parameter | |
 | :--- | :--- |
 | `config` | loader and optional pipeline cache bytes from an earlier run |
-| **returns** | driver producing independently owned compute devices storing binary32, binary16, bfloat16 and int32 |
+| **returns** | driver producing independently owned compute devices storing binary32, binary16, bfloat16, int32 and optionally int8 and uint8 |
 
 ### cache
 
