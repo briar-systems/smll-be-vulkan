@@ -679,10 +679,10 @@ pub fun coop_dkv_64[Left, Right, Sum, Elem, Mode]() {
             $or {
                 val full: u1 = r0 + r_off + 16 <= p.d2 && key < C.row_visible(r0 + r_off);
             }
-            var p0:   f32x4;
-            var p1:   f32x4;
-            var p2:   f32x4;
-            var p3:   f32x4;
+            var p0: f32x4;
+            var p1: f32x4;
+            var p2: f32x4;
+            var p3: f32x4;
             $if ($type_of(mode) == Biased) {
                 val log2e4: f32x4 = splat(C.LOG2E);
                 var s0:     f32x4 = read_sp4(sr_off + 0) * sc4;
@@ -1126,10 +1126,10 @@ pub fun coop_dq_64[Left, Right, Sum, Elem, Mode]() {
         $or {
             val full: u1 = r_ok && kc + col_off + 16 <= vis;
         }
-        var p0:   f32x4;
-        var p1:   f32x4;
-        var p2:   f32x4;
-        var p3:   f32x4;
+        var p0: f32x4;
+        var p1: f32x4;
+        var p2: f32x4;
+        var p3: f32x4;
         $if ($type_of(mode) == Biased) {
             if (lse_nan) {
                 p0 = qn4;

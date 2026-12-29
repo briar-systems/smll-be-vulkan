@@ -75,7 +75,7 @@ pub var p: L.Sdpa;
 
 # 0 plain, 1 additive bias, 2 packed causal documents
 #[gpu.spec(1)]
-pub var bias_mode: u32 = 0;
+pub var bias_mode: u32 = L.SDPA_PLAIN;
 
 #[gpu.builtin("workgroup_id")]
 pub var group:  u32x3;
@@ -88,14 +88,14 @@ pub var lane:   u32;
 #[inline("always")]
 #[relax("float-contract")]
 pub fun biased() u1 {
-    ret bias_mode == 1;
+    ret bias_mode == L.SDPA_ADDITIVE;
 }
 
 # whether the compiled pipeline reads packed document starts
 #[inline("always")]
 #[relax("float-contract")]
 pub fun packed() u1 {
-    ret bias_mode == 2;
+    ret bias_mode == L.SDPA_PACKED;
 }
 
 # bit-exact NaN test safe under relaxed float-contract compilation

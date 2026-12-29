@@ -6,11 +6,11 @@ use smll_be_vk.matrix.sdpa_grad_block.coop_dq_64;
 use smll_be_vk.matrix.sdpa_grad_block.lanes;
 
 # rows in a matrix product
-val HIGH:     u32 = 16;
+val HIGH: u32 = 16;
 # contracted dimension of a matrix product
-val DEEP:     u32 = 16;
+val DEEP: u32 = 16;
 # columns in a matrix product
-val WIDE:     u32 = 16;
+val WIDE: u32 = 16;
 # SPIR-V subgroup scope for cooperative matrices
 val SUBGROUP: u32 = 3;
 

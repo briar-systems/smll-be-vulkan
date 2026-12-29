@@ -12,13 +12,13 @@ val BR: u32 = 32;
 val BC: u32 = 64;
 
 # prefix visibility only
-pub val PLAIN: u32 = 0;
+pub val PLAIN: u32 = L.SDPA_PLAIN;
 
 # additive score bias
-pub val BIASED: u32 = 1;
+pub val BIASED: u32 = L.SDPA_ADDITIVE;
 
 # causal visibility within each document
-pub val PACKED: u32 = 2;
+pub val PACKED: u32 = L.SDPA_PACKED;
 
 #[gpu.shared]
 var     sh_a: [1024]f32x4;

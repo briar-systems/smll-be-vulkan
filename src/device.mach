@@ -32,6 +32,7 @@ val SDPA_SLOTS:           u32   = 7;  # those six plus its dynamic uniform block
 val PIPELINES:            u32   = BYTE_NARROW + 1;
 val ADAM_PIPELINE:        u32   = PIPELINES * VARIANTS;
 val NO_PIPELINE:          u32   = ADAM_PIPELINE + 1;
+val SDPA_MODES:           u32   = 3;
 val SDPA_PIPELINES:       u32   = 7;
 val SDPA_BASE:            u32   = NO_PIPELINE + 1;
 val SDPA_NONE:            u32   = INVALID;
@@ -58,7 +59,7 @@ val SDPA_LOG2E:           f64   = 1.4426950408889634;
 val SDPA_GRAD_BINDINGS:        u32   = 8;  # storage buffers of backward SDPA kernels
 val SDPA_GRAD_SLOTS:           u32   = 9;  # those eight plus its dynamic uniform block
 val SDPA_GRAD_PIPELINES:       u32   = 10;
-val SDPA_GRAD_BASE:            u32   = SDPA_BASE + 2 * SDPA_PIPELINES;
+val SDPA_GRAD_BASE:            u32   = SDPA_BASE + SDPA_MODES * SDPA_PIPELINES;
 val SDPA_GRAD_NONE:            u32   = INVALID;
 val SDPA_GRAD_PREP:            u32   = 0;
 val SDPA_GRAD_DKV_SINGLE:      u32   = 1;
@@ -135,55 +136,61 @@ val MANY: usize = 4096;
 val ALONE: [_]usize = [_]usize{64, 64, 32};
 
 #[embed("{artifact.compute.out}")]
-val COMPUTE_CODE:               [_]u8;
+val COMPUTE_CODE:                 [_]u8;
 #[embed("{artifact.tile.out}")]
-val TILE_CODE:                  [_]u8;
+val TILE_CODE:                    [_]u8;
 #[embed("{artifact.vector.out}")]
-val VECTOR_CODE:                [_]u8;
+val VECTOR_CODE:                  [_]u8;
 #[embed("{artifact.conv.out}")]
-val CONV_CODE:                  [_]u8;
+val CONV_CODE:                    [_]u8;
 #[embed("{artifact.thin.out}")]
-val THIN_CODE:                  [_]u8;
+val THIN_CODE:                    [_]u8;
 #[embed("{artifact.pool.out}")]
-val POOL_CODE:                  [_]u8;
+val POOL_CODE:                    [_]u8;
 #[embed("{artifact.softmax.out}")]
-val SOFTMAX_CODE:               [_]u8;
+val SOFTMAX_CODE:                 [_]u8;
 #[embed("{artifact.settle.out}")]
-val SETTLE_CODE:                [_]u8;
+val SETTLE_CODE:                  [_]u8;
 #[embed("{artifact.adam.out}")]
-val ADAM_CODE:                  [_]u8;
+val ADAM_CODE:                    [_]u8;
 #[embed("{artifact.quant.out}")]
-val QUANT_CODE:                 [_]u8;
+val QUANT_CODE:                   [_]u8;
 #[embed("{artifact.norm.out}")]
-val NORM_CODE:                  [_]u8;
+val NORM_CODE:                    [_]u8;
 #[embed("{artifact.winograd.out}")]
-val WINOGRAD_CODE:              [_]u8;
+val WINOGRAD_CODE:                [_]u8;
 #[embed("{artifact.rotate.out}")]
-val ROTATE_CODE:                [_]u8;
+val ROTATE_CODE:                  [_]u8;
 #[embed("{artifact.dropout.out}")]
-val DROPOUT_CODE:               [_]u8;
+val DROPOUT_CODE:                 [_]u8;
 #[embed("{artifact.sdpa.out}")]
-val SDPA_CODE:                  [_]u8;
+val SDPA_CODE:                    [_]u8;
 #[embed("{artifact.sdpa_tile64.out}")]
-val SDPA_TILE64_CODE:           [_]u8;
+val SDPA_TILE64_CODE:             [_]u8;
 #[embed("{artifact.sdpa_grad.out}")]
-val SDPA_GRAD_CODE:             [_]u8;
+val SDPA_GRAD_CODE:               [_]u8;
 #[embed("{artifact.sdpa_grad_bias.out}")]
-val SDPA_GRAD_BIAS_CODE:        [_]u8;
+val SDPA_GRAD_BIAS_CODE:          [_]u8;
+#[embed("{artifact.sdpa_grad_packed.out}")]
+val SDPA_GRAD_PACKED_CODE:        [_]u8;
 #[embed("{artifact.sdpa_half_16x16x16.out}")]
-val SDPA_HALF_CODE:             [_]u8;
+val SDPA_HALF_CODE:               [_]u8;
 #[embed("{artifact.sdpa_bfloat_16x16x16.out}")]
-val SDPA_BFLOAT_CODE:           [_]u8;
+val SDPA_BFLOAT_CODE:             [_]u8;
 #[embed("{artifact.sdpa_grad_half_16x16x16.out}")]
-val SDPA_GRAD_HALF_CODE:        [_]u8;
+val SDPA_GRAD_HALF_CODE:          [_]u8;
 #[embed("{artifact.sdpa_grad_bfloat_16x16x16.out}")]
-val SDPA_GRAD_BFLOAT_CODE:      [_]u8;
+val SDPA_GRAD_BFLOAT_CODE:        [_]u8;
 #[embed("{artifact.sdpa_grad_half_bias_16x16x16.out}")]
-val SDPA_GRAD_HALF_BIAS_CODE:   [_]u8;
+val SDPA_GRAD_HALF_BIAS_CODE:     [_]u8;
+#[embed("{artifact.sdpa_grad_half_packed_16x16x16.out}")]
+val SDPA_GRAD_HALF_PACKED_CODE:   [_]u8;
 #[embed("{artifact.sdpa_grad_bfloat_bias_16x16x16.out}")]
-val SDPA_GRAD_BFLOAT_BIAS_CODE: [_]u8;
+val SDPA_GRAD_BFLOAT_BIAS_CODE:   [_]u8;
+#[embed("{artifact.sdpa_grad_bfloat_packed_16x16x16.out}")]
+val SDPA_GRAD_BFLOAT_PACKED_CODE: [_]u8;
 #[embed("{artifact.bytes.out}")]
-val BYTE_CODE:                  [_]u8;
+val BYTE_CODE:                    [_]u8;
 
 # one SPIR-V module
 # ---
@@ -206,43 +213,51 @@ val MODULES: [SHADERS]Shader = [SHADERS]Shader{
     Shader{code: ?SDPA_TILE64_CODE, size: $length_of(SDPA_TILE64_CODE)}, Shader{code: ?SDPA_GRAD_CODE, size: $length_of(SDPA_GRAD_CODE)},
     Shader{code: ?DROPOUT_CODE, size: $length_of(DROPOUT_CODE)},
     Shader{code: ?SDPA_GRAD_BIAS_CODE, size: $length_of(SDPA_GRAD_BIAS_CODE)},
+    Shader{code: ?SDPA_GRAD_PACKED_CODE, size: $length_of(SDPA_GRAD_PACKED_CODE)},
     Shader{code: ?BYTE_CODE, size: $length_of(BYTE_CODE)},
     Shader{}, Shader{}
 };
-val COMPUTE_MODULE:        u32 = 0;
-val TILE_MODULE:           u32 = 1;
-val VECTOR_MODULE:         u32 = 2;
-val CONV_MODULE:           u32 = 3;
-val THIN_MODULE:           u32 = 4;
-val SOFTMAX_MODULE:        u32 = 5;
-val POOL_MODULE:           u32 = 6;
-val SETTLE_MODULE:         u32 = 7;
-val ADAM_MODULE:           u32 = 8;
-val QUANT_MODULE:          u32 = 9;
-val NORM_MODULE:           u32 = 10;
-val WINOGRAD_MODULE:       u32 = 11;
-val ROTATE_MODULE:         u32 = 12;
-val SDPA_MODULE:           u32 = 13;
-val SDPA_TILE64_MODULE:    u32 = 14;
-val SDPA_GRAD_MODULE:      u32 = 15;
-val DROPOUT_MODULE:        u32 = 16;
-val SDPA_GRAD_BIAS_MODULE: u32 = 17;
-val BYTE_MODULE:           u32 = 18;
-val MATRIX_MODULE:         u32 = 19;  # first of those the device multiplies matrices by, one for each format
+val COMPUTE_MODULE:          u32 = 0;
+val TILE_MODULE:             u32 = 1;
+val VECTOR_MODULE:           u32 = 2;
+val CONV_MODULE:             u32 = 3;
+val THIN_MODULE:             u32 = 4;
+val SOFTMAX_MODULE:          u32 = 5;
+val POOL_MODULE:             u32 = 6;
+val SETTLE_MODULE:           u32 = 7;
+val ADAM_MODULE:             u32 = 8;
+val QUANT_MODULE:            u32 = 9;
+val NORM_MODULE:             u32 = 10;
+val WINOGRAD_MODULE:         u32 = 11;
+val ROTATE_MODULE:           u32 = 12;
+val SDPA_MODULE:             u32 = 13;
+val SDPA_TILE64_MODULE:      u32 = 14;
+val SDPA_GRAD_MODULE:        u32 = 15;
+val DROPOUT_MODULE:          u32 = 16;
+val SDPA_GRAD_BIAS_MODULE:   u32 = 17;
+val SDPA_GRAD_PACKED_MODULE: u32 = 18;
+val BYTE_MODULE:             u32 = 19;
+val MATRIX_MODULE:           u32 = 20;  # first of those the device multiplies matrices by, one for each format
 
 val SDPA_COOP_CODES: [C.FORMATS]Shader = [C.FORMATS]Shader{
     Shader{code: ?SDPA_HALF_CODE, size: $length_of(SDPA_HALF_CODE)},
     Shader{code: ?SDPA_BFLOAT_CODE, size: $length_of(SDPA_BFLOAT_CODE)}
 };
 
-val SDPA_GRAD_COOP_CODES: [C.FORMATS]Shader = [C.FORMATS]Shader{
-    Shader{code: ?SDPA_GRAD_HALF_CODE, size: $length_of(SDPA_GRAD_HALF_CODE)},
-    Shader{code: ?SDPA_GRAD_BFLOAT_CODE, size: $length_of(SDPA_GRAD_BFLOAT_CODE)}
-};
-
-val SDPA_GRAD_COOP_BIAS_CODES: [C.FORMATS]Shader = [C.FORMATS]Shader{
-    Shader{code: ?SDPA_GRAD_HALF_BIAS_CODE, size: $length_of(SDPA_GRAD_HALF_BIAS_CODE)},
-    Shader{code: ?SDPA_GRAD_BFLOAT_BIAS_CODE, size: $length_of(SDPA_GRAD_BFLOAT_BIAS_CODE)}
+val SDPA_GRAD_TILE_MODULES: [SDPA_MODES]u32               = [SDPA_MODES]u32{SDPA_GRAD_MODULE, SDPA_GRAD_BIAS_MODULE, SDPA_GRAD_PACKED_MODULE};
+val SDPA_GRAD_COOP_CODES:   [SDPA_MODES][C.FORMATS]Shader = [SDPA_MODES][C.FORMATS]Shader{
+    [C.FORMATS]Shader{
+        Shader{code: ?SDPA_GRAD_HALF_CODE, size: $length_of(SDPA_GRAD_HALF_CODE)},
+        Shader{code: ?SDPA_GRAD_BFLOAT_CODE, size: $length_of(SDPA_GRAD_BFLOAT_CODE)}
+    },
+    [C.FORMATS]Shader{
+        Shader{code: ?SDPA_GRAD_HALF_BIAS_CODE, size: $length_of(SDPA_GRAD_HALF_BIAS_CODE)},
+        Shader{code: ?SDPA_GRAD_BFLOAT_BIAS_CODE, size: $length_of(SDPA_GRAD_BFLOAT_BIAS_CODE)}
+    },
+    [C.FORMATS]Shader{
+        Shader{code: ?SDPA_GRAD_HALF_PACKED_CODE, size: $length_of(SDPA_GRAD_HALF_PACKED_CODE)},
+        Shader{code: ?SDPA_GRAD_BFLOAT_PACKED_CODE, size: $length_of(SDPA_GRAD_BFLOAT_PACKED_CODE)}
+    }
 };
 
 rec SdpaEntry {
@@ -568,55 +583,54 @@ rec Frame {
 }
 
 rec Device {
-    allocator:              A.Allocator;
-    instance:               vk.Instance;
-    api:                    vk.InstanceDispatch;
-    physical:               vk.PhysicalDevice;
-    device:                 vk.Device;
-    commands:               vk.DeviceDispatch;
-    queue:                  vk.Queue;
-    family:                 u32;
-    shared:                 u1;
-    timestamp_bits:         u32;
-    vendor_id:              u32;
-    device_id:              u32;
-    driver_version:         u32;
-    cache_uuid:             [16]u8;
-    cache:                  vk.PipelineCache;
-    shader_hash:            u64;
-    has_shader_hash:        u1;
-    matrices:               C.Offer;
-    limits:                 vk.PhysicalDeviceLimits;
-    memory:                 vk.PhysicalDeviceMemoryProperties;
-    set_layout:             vk.DescriptorSetLayout;
-    plan_layout:            vk.DescriptorSetLayout;
-    plan_pool:              vk.DescriptorPool;
-    plan_set:               vk.DescriptorSet;
-    plans:                  Allocation;
-    stride:                 usize;
-    layout:                 vk.PipelineLayout;
-    modules:                [SHADERS]vk.ShaderModule;
-    pipelines:              [PIPELINES * VARIANTS]vk.Pipeline;
-    adam_set_layout:        vk.DescriptorSetLayout;
-    adam_layout:            vk.PipelineLayout;
-    adam_pipeline:          vk.Pipeline;
-    sdpa_set_layout:        vk.DescriptorSetLayout;
-    sdpa_layout:            vk.PipelineLayout;
-    sdpa_modules:           [C.FORMATS]vk.ShaderModule;
-    sdpa_pipelines:         [2 * SDPA_PIPELINES]vk.Pipeline;
-    sdpa_grad_set_layout:   vk.DescriptorSetLayout;
-    sdpa_grad_layout:       vk.PipelineLayout;
-    sdpa_grad_modules:      [C.FORMATS]vk.ShaderModule;
-    sdpa_grad_bias_modules: [C.FORMATS]vk.ShaderModule;
-    sdpa_grad_pipelines:    [2 * SDPA_GRAD_PIPELINES]vk.Pipeline;
-    frames:                 [FRAMES]Frame;
-    current:                u32;
-    share:                  u32;
-    staging:                Allocation;
-    scratch:                Allocation;
-    capacity:               usize;
-    blocks:                 *Block;
-    profile:                Profile;
+    allocator:            A.Allocator;
+    instance:             vk.Instance;
+    api:                  vk.InstanceDispatch;
+    physical:             vk.PhysicalDevice;
+    device:               vk.Device;
+    commands:             vk.DeviceDispatch;
+    queue:                vk.Queue;
+    family:               u32;
+    shared:               u1;
+    timestamp_bits:       u32;
+    vendor_id:            u32;
+    device_id:            u32;
+    driver_version:       u32;
+    cache_uuid:           [16]u8;
+    cache:                vk.PipelineCache;
+    shader_hash:          u64;
+    has_shader_hash:      u1;
+    matrices:             C.Offer;
+    limits:               vk.PhysicalDeviceLimits;
+    memory:               vk.PhysicalDeviceMemoryProperties;
+    set_layout:           vk.DescriptorSetLayout;
+    plan_layout:          vk.DescriptorSetLayout;
+    plan_pool:            vk.DescriptorPool;
+    plan_set:             vk.DescriptorSet;
+    plans:                Allocation;
+    stride:               usize;
+    layout:               vk.PipelineLayout;
+    modules:              [SHADERS]vk.ShaderModule;
+    pipelines:            [PIPELINES * VARIANTS]vk.Pipeline;
+    adam_set_layout:      vk.DescriptorSetLayout;
+    adam_layout:          vk.PipelineLayout;
+    adam_pipeline:        vk.Pipeline;
+    sdpa_set_layout:      vk.DescriptorSetLayout;
+    sdpa_layout:          vk.PipelineLayout;
+    sdpa_modules:         [C.FORMATS]vk.ShaderModule;
+    sdpa_pipelines:       [SDPA_MODES * SDPA_PIPELINES]vk.Pipeline;
+    sdpa_grad_set_layout: vk.DescriptorSetLayout;
+    sdpa_grad_layout:     vk.PipelineLayout;
+    sdpa_grad_modules:    [SDPA_MODES][C.FORMATS]vk.ShaderModule;
+    sdpa_grad_pipelines:  [SDPA_MODES * SDPA_GRAD_PIPELINES]vk.Pipeline;
+    frames:               [FRAMES]Frame;
+    current:              u32;
+    share:                u32;
+    staging:              Allocation;
+    scratch:              Allocation;
+    capacity:             usize;
+    blocks:               *Block;
+    profile:              Profile;
 }
 
 fun instance(d: *Device, loader: vk.GetInstanceProcAddr) u1 {
@@ -721,8 +735,12 @@ fun shader_hash(d: *Device) u64 {
     for (i < C.FORMATS) {
         if (sdpa_coop_fits(d, i)) {
             h = hash_bytes(h, SDPA_COOP_CODES[i].code, SDPA_COOP_CODES[i].size);
-            h = hash_bytes(h, SDPA_GRAD_COOP_CODES[i].code, SDPA_GRAD_COOP_CODES[i].size);
-            h = hash_bytes(h, SDPA_GRAD_COOP_BIAS_CODES[i].code, SDPA_GRAD_COOP_BIAS_CODES[i].size);
+            var mode: u32 = 0;
+            for (mode < SDPA_MODES) {
+                val shader: Shader = SDPA_GRAD_COOP_CODES[mode][i];
+                h    = hash_bytes(h, shader.code, shader.size);
+                mode = mode + 1;
+            }
         }
         i = i + 1;
     }
@@ -990,14 +1008,15 @@ fun setup(d: *Device, cache_data: *u8, cache_bytes: usize) u1 {
                 sType: vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize: SDPA_COOP_CODES[i].size, pCode: SDPA_COOP_CODES[i].code
             };
             if (d.commands.vkCreateShaderModule(d.device, ?coop_s, nil, ?d.sdpa_modules[i]) != vk.SUCCESS) { ret 0; }
-            var grad_coop_s: vk.ShaderModuleCreateInfo = vk.ShaderModuleCreateInfo{
-                sType: vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize: SDPA_GRAD_COOP_CODES[i].size, pCode: SDPA_GRAD_COOP_CODES[i].code
-            };
-            if (d.commands.vkCreateShaderModule(d.device, ?grad_coop_s, nil, ?d.sdpa_grad_modules[i]) != vk.SUCCESS) { ret 0; }
-            var grad_coop_bias_s: vk.ShaderModuleCreateInfo = vk.ShaderModuleCreateInfo{
-                sType: vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize: SDPA_GRAD_COOP_BIAS_CODES[i].size, pCode: SDPA_GRAD_COOP_BIAS_CODES[i].code
-            };
-            if (d.commands.vkCreateShaderModule(d.device, ?grad_coop_bias_s, nil, ?d.sdpa_grad_bias_modules[i]) != vk.SUCCESS) { ret 0; }
+            var mode: u32 = 0;
+            for (mode < SDPA_MODES) {
+                val from:   Shader                    = SDPA_GRAD_COOP_CODES[mode][i];
+                var shader: vk.ShaderModuleCreateInfo = vk.ShaderModuleCreateInfo{
+                    sType: vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize: from.size, pCode: from.code
+                };
+                if (d.commands.vkCreateShaderModule(d.device, ?shader, nil, ?d.sdpa_grad_modules[mode][i]) != vk.SUCCESS) { ret 0; }
+                mode = mode + 1;
+            }
         }
         i = i + 1;
     }
@@ -1178,20 +1197,24 @@ fun destroy(d: *Device) {
         }
         if (d.adam_pipeline != nil) { d.commands.vkDestroyPipeline(d.device, d.adam_pipeline, nil); }
         i = 0;
-        for (i < 2 * SDPA_PIPELINES) {
+        for (i < SDPA_MODES * SDPA_PIPELINES) {
             if (d.sdpa_pipelines[i] != nil) { d.commands.vkDestroyPipeline(d.device, d.sdpa_pipelines[i], nil); }
             i = i + 1;
         }
         i = 0;
-        for (i < 2 * SDPA_GRAD_PIPELINES) {
+        for (i < SDPA_MODES * SDPA_GRAD_PIPELINES) {
             if (d.sdpa_grad_pipelines[i] != nil) { d.commands.vkDestroyPipeline(d.device, d.sdpa_grad_pipelines[i], nil); }
             i = i + 1;
         }
         i = 0;
         for (i < C.FORMATS) {
-            if (d.sdpa_modules[i] != nil)           { d.commands.vkDestroyShaderModule(d.device, d.sdpa_modules[i], nil); }
-            if (d.sdpa_grad_modules[i] != nil)      { d.commands.vkDestroyShaderModule(d.device, d.sdpa_grad_modules[i], nil); }
-            if (d.sdpa_grad_bias_modules[i] != nil) { d.commands.vkDestroyShaderModule(d.device, d.sdpa_grad_bias_modules[i], nil); }
+            if (d.sdpa_modules[i] != nil) { d.commands.vkDestroyShaderModule(d.device, d.sdpa_modules[i], nil); }
+            var mode: u32 = 0;
+            for (mode < SDPA_MODES) {
+                val module: vk.ShaderModule = d.sdpa_grad_modules[mode][i];
+                if (module != nil) { d.commands.vkDestroyShaderModule(d.device, module, nil); }
+                mode = mode + 1;
+            }
             i = i + 1;
         }
         if (d.sdpa_grad_layout != nil)     { d.commands.vkDestroyPipelineLayout(d.device, d.sdpa_grad_layout, nil); }
@@ -1239,7 +1262,7 @@ fun open_with(loader: vk.GetInstanceProcAddr, cache_data: *u8, cache_bytes: usiz
     if (can_profile(d)) {
         profiler = B.Profiler{start: profile_start, label: profile_label, stop: profile_stop};
     }
-    @device = B.Device{context: d, supports: supports, allocate: allocate, release: release,
+    @device = B.Device{context: d, supports: supports, packed_sdpa: 1, allocate: allocate, release: release,
         transfer: transfer, dispatch: dispatch, synchronize: sync, close: close, profiler: profiler};
     ret 1;
 }
@@ -3445,6 +3468,26 @@ fun sdpa_code(o: opt[B.DType]) u32 {
     ret L.MIXED;
 }
 
+# the forward specialization and backward module share the same mask modes
+# ---
+# q:   validated attention query
+# ret: pipeline plane for this mask
+fun sdpa_mode(q: *B.Query) u32 {
+    if (sel q.sdpa.starts.some) { ret L.SDPA_PACKED; }
+    if (sel q.bias.some)        { ret L.SDPA_ADDITIVE; }
+    ret L.SDPA_PLAIN;
+}
+
+# packed starts and additive bias are mutually exclusive and share a binding
+# ---
+# c:   forward or backward command
+# s:   attention parameters of the command
+# ret: view whose offset and strides describe the mask, empty for plain attention
+fun sdpa_mask(c: *B.Command, s: *B.Sdpa) *B.View {
+    if (s.starts.buffer != nil) { ret ?s.starts; }
+    ret ?c.bias;
+}
+
 # kernel that runs an attention sooner than separate commands would, SDPA_NONE when there is none
 fun choose_sdpa(d: *Device, q: *B.Query) u32 {
     if (d == nil || d.sdpa_layout == nil || d.limits.maxPerStageDescriptorStorageBuffers < SDPA_BINDINGS || !sdpa_grad_opt_ok(q.bias)) {
@@ -3457,7 +3500,7 @@ fun choose_sdpa(d: *Device, q: *B.Query) u32 {
     if (!a.dense || !a.apart || a.batch == 0 || a.heads == 0 || a.group == 0) { ret SDPA_NONE; }
     if (a.rows == 0 || a.keys == 0 || a.depth == 0 || a.width == 0)           { ret SDPA_NONE; }
 
-    if (a.rows <= SDPA_DECODE_MAX_ROWS && a.group >= 2 && a.depth <= 128 && a.width <= 128 && sdpa_decode_fits(d, a)) {
+    if (!sel a.starts.some && a.rows <= SDPA_DECODE_MAX_ROWS && a.group >= 2 && a.depth <= 128 && a.width <= 128 && sdpa_decode_fits(d, a)) {
         if (a.depth <= 64 && a.width <= 64) { ret SDPA_DECODE_64; }
         ret SDPA_DECODE_128;
     }
@@ -3490,7 +3533,8 @@ fun choose_sdpa(d: *Device, q: *B.Query) u32 {
 }
 
 fun encode_sdpa(c: *B.Command, s: *B.Sdpa) L.Sdpa {
-    var types: u32 = (input(?c.a, ?c.y) << (L.SDPA_Q * L.TYPE_WIDTH)) |
+    val mask:  *B.View = sdpa_mask(c, s);
+    var types: u32     = (input(?c.a, ?c.y) << (L.SDPA_Q * L.TYPE_WIDTH)) |
         (input(?c.b, ?c.y) << (L.SDPA_K * L.TYPE_WIDTH)) |
         (input(?c.more[0], ?c.y) << (L.SDPA_V * L.TYPE_WIDTH)) |
         (storage(c.y.buffer.dtype) << (L.SDPA_Y * L.TYPE_WIDTH));
@@ -3542,17 +3586,17 @@ fun encode_sdpa(c: *B.Command, s: *B.Sdpa) L.Sdpa {
         lse2:       c.more[1].strides[2]::u32,
         splits:     1,
         g_tile:     1,
-        bias:       c.bias.offset::u32,
-        bias0:      c.bias.strides[0]::u32,
-        bias1:      c.bias.strides[1]::u32,
-        bias2:      c.bias.strides[2]::u32,
-        bias3:      c.bias.strides[3]::u32
+        bias:       mask.offset::u32,
+        bias0:      mask.strides[0]::u32,
+        bias1:      mask.strides[1]::u32,
+        bias2:      mask.strides[2]::u32,
+        bias3:      mask.strides[3]::u32
     };
 }
 
-fun sdpa_pipeline(d: *Device, id: u32, biased: u1) vk.Pipeline {
-    if (id >= SDPA_PIPELINES) { ret nil; }
-    val slot: u32 = id + biased::u32 * SDPA_PIPELINES;
+fun sdpa_pipeline(d: *Device, id: u32, mode: u32) vk.Pipeline {
+    if (id >= SDPA_PIPELINES || mode >= SDPA_MODES) { ret nil; }
+    val slot: u32 = id + mode * SDPA_PIPELINES;
     if (d.sdpa_pipelines[slot] != nil) { ret d.sdpa_pipelines[slot]; }
 
     val entry: SdpaEntry       = SDPA_ENTRIES[id];
@@ -3569,7 +3613,7 @@ fun sdpa_pipeline(d: *Device, id: u32, biased: u1) vk.Pipeline {
         vk.SpecializationMapEntry{constantID: 0, offset: 0, size: $size_of(u32)},
         vk.SpecializationMapEntry{constantID: 1, offset: $size_of(u32), size: $size_of(u32)}
     };
-    var spec_data: [2]u32                = [2]u32{d.matrices.lanes, biased::u32};
+    var spec_data: [2]u32                = [2]u32{d.matrices.lanes, mode};
     var special:   vk.SpecializationInfo = vk.SpecializationInfo{
         dataSize: $size_of([2]u32), pData: ?spec_data[0]
     };
@@ -3601,7 +3645,7 @@ fun sdpa_record(
     v: *Allocation,
     y: *Allocation,
     aux: *Allocation,
-    bias_buf: *Allocation,
+    mask_buf: *Allocation,
     reads: *vk.Buffer,
     n_reads: u32,
     writes: *vk.Buffer,
@@ -3621,7 +3665,7 @@ fun sdpa_record(
 
     val at:      usize                               = (d.current::usize * SUBMIT::usize + f.dispatches::usize) * d.stride;
     var buffers: [SDPA_SLOTS]vk.DescriptorBufferInfo = [SDPA_SLOTS]vk.DescriptorBufferInfo{
-        info(q), info(k), info(v), info(y), info(aux), info(bias_buf),
+        info(q), info(k), info(v), info(y), info(aux), info(mask_buf),
         vk.DescriptorBufferInfo{buffer: d.plans.buffer, range: $size_of(L.Sdpa)}
     };
     var writes_desc: [SDPA_SLOTS]vk.WriteDescriptorSet;
@@ -3662,9 +3706,10 @@ fun dispatch_sdpa(d: *Device, c: *B.Command, s: *B.Sdpa) u1 {
     val cmd_q: B.Query = B.query(c);
     val id:    u32     = choose_sdpa(d, ?cmd_q);
     if (id == SDPA_NONE) { ret 0; }
-    val has_bias: u1          = c.bias.buffer != nil;
-    val slot:     u32         = id + has_bias::u32 * SDPA_PIPELINES;
-    val code:     vk.Pipeline = sdpa_pipeline(d, id, has_bias);
+    val mode:     u32         = sdpa_mode(?cmd_q);
+    val has_mask: u1          = mode != L.SDPA_PLAIN;
+    val slot:     u32         = id + mode * SDPA_PIPELINES;
+    val code:     vk.Pipeline = sdpa_pipeline(d, id, mode);
     if (code == nil) { ret 0; }
 
     val q:       *Allocation = c.a.buffer.handle;
@@ -3674,8 +3719,8 @@ fun dispatch_sdpa(d: *Device, c: *B.Command, s: *B.Sdpa) u1 {
     val has_lse: u1          = c.more[1].buffer != nil;
     var lse_buf: *Allocation = y;
     if (has_lse) { lse_buf = c.more[1].buffer.handle; }
-    var bias_buf: *Allocation = q;
-    if (has_bias) { bias_buf = c.bias.buffer.handle; }
+    var mask_buf: *Allocation = q;
+    if (has_mask) { mask_buf = sdpa_mask(c, s).buffer.handle; }
     var params: L.Sdpa = encode_sdpa(c, s);
 
     if (id == SDPA_DECODE_64 || id == SDPA_DECODE_128) {
@@ -3719,32 +3764,32 @@ fun dispatch_sdpa(d: *Device, c: *B.Command, s: *B.Sdpa) u1 {
         if (splits == 1) {
             var reads: [5]vk.Buffer = [5]vk.Buffer{q.buffer, k.buffer, v.buffer, y.buffer, nil};
             var nr:    u32          = 4;
-            if (has_bias) {
-                reads[nr] = bias_buf.buffer;
+            if (has_mask) {
+                reads[nr] = mask_buf.buffer;
                 nr        = nr + 1;
             }
             var writes_buf: [2]vk.Buffer = [2]vk.Buffer{y.buffer, lse_buf.buffer};
             var nw:         u32          = 1;
             if (has_lse) { nw = 2; }
-            ret sdpa_record(d, slot, code, ?params, q, k, v, y, lse_buf, bias_buf, ?reads[0], nr, ?writes_buf[0], nw, 1, q_groups, br_total);
+            ret sdpa_record(d, slot, code, ?params, q, k, v, y, lse_buf, mask_buf, ?reads[0], nr, ?writes_buf[0], nw, 1, q_groups, br_total);
         }
 
-        val combine: vk.Pipeline = sdpa_pipeline(d, SDPA_DECODE_COMBINE, 0);
+        val combine: vk.Pipeline = sdpa_pipeline(d, SDPA_DECODE_COMBINE, L.SDPA_PLAIN);
         if (combine == nil) { ret 0; }
         val aux:      *Allocation  = ?d.scratch;
         var p1_reads: [4]vk.Buffer = [4]vk.Buffer{q.buffer, k.buffer, v.buffer, nil};
         var p1_nr:    u32          = 3;
-        if (has_bias) {
-            p1_reads[p1_nr] = bias_buf.buffer;
+        if (has_mask) {
+            p1_reads[p1_nr] = mask_buf.buffer;
             p1_nr           = p1_nr + 1;
         }
         var p1_writes: [1]vk.Buffer = [1]vk.Buffer{aux.buffer};
-        if (!sdpa_record(d, slot, code, ?params, q, k, v, y, aux, bias_buf, ?p1_reads[0], p1_nr, ?p1_writes[0], 1, splits, q_groups, br_total)) {
+        if (!sdpa_record(d, slot, code, ?params, q, k, v, y, aux, mask_buf, ?p1_reads[0], p1_nr, ?p1_writes[0], 1, splits, q_groups, br_total)) {
             ret 0;
         }
         var p2_reads:  [2]vk.Buffer = [2]vk.Buffer{aux.buffer, y.buffer};
         var p2_writes: [1]vk.Buffer = [1]vk.Buffer{y.buffer};
-        ret sdpa_record(d, SDPA_DECODE_COMBINE, combine, ?params, q, k, v, y, aux, bias_buf, ?p2_reads[0], 2, ?p2_writes[0], 1,
+        ret sdpa_record(d, SDPA_DECODE_COMBINE, combine, ?params, q, k, v, y, aux, mask_buf, ?p2_reads[0], 2, ?p2_writes[0], 1,
             c.dims[2], c.dims[1], c.dims[0]);
     }
 
@@ -3754,14 +3799,14 @@ fun dispatch_sdpa(d: *Device, c: *B.Command, s: *B.Sdpa) u1 {
 
     var reads: [5]vk.Buffer = [5]vk.Buffer{q.buffer, k.buffer, v.buffer, y.buffer, nil};
     var nr:    u32          = 4;
-    if (has_bias) {
-        reads[nr] = bias_buf.buffer;
+    if (has_mask) {
+        reads[nr] = mask_buf.buffer;
         nr        = nr + 1;
     }
     var writes_buf: [2]vk.Buffer = [2]vk.Buffer{y.buffer, lse_buf.buffer};
     var nw:         u32          = 1;
     if (has_lse) { nw = 2; }
-    ret sdpa_record(d, slot, code, ?params, q, k, v, y, lse_buf, bias_buf, ?reads[0], nr, ?writes_buf[0], nw, gx, gy, gz);
+    ret sdpa_record(d, slot, code, ?params, q, k, v, y, lse_buf, mask_buf, ?reads[0], nr, ?writes_buf[0], nw, gx, gy, gz);
 }
 
 fun sdpa_grad_prep_fits(d: *Device, a: *B.Attention) u1 {
@@ -3790,12 +3835,12 @@ fun sdpa_grad_tile_fits(d: *Device, a: *B.Attention, kv: usize) u1 {
         a.batch <= d.limits.maxComputeWorkGroupCount[2]::usize;
 }
 
-fun sdpa_grad_coop_runs(d: *Device, format: u32, a: *B.Attention, kv: usize, biased: u1) u1 {
-    if (d.sdpa_grad_modules[format] == nil || (biased && d.sdpa_grad_bias_modules[format] == nil)) { ret 0; }
-    if (d.limits.maxComputeSharedMemorySize < SDPA_GRAD_COOP_SHARED)                               { ret 0; }
-    if (d.limits.maxComputeWorkGroupInvocations < d.matrices.lanes * SDPA_GRAD_COOP_GROUPS)        { ret 0; }
-    if (d.limits.maxComputeWorkGroupSize[0] < d.matrices.lanes)                                    { ret 0; }
-    if (d.limits.maxComputeWorkGroupSize[1] < SDPA_GRAD_COOP_GROUPS)                               { ret 0; }
+fun sdpa_grad_coop_runs(d: *Device, format: u32, a: *B.Attention, kv: usize, mode: u32) u1 {
+    if (d.sdpa_grad_modules[mode][format] == nil)                                           { ret 0; }
+    if (d.limits.maxComputeSharedMemorySize < SDPA_GRAD_COOP_SHARED)                        { ret 0; }
+    if (d.limits.maxComputeWorkGroupInvocations < d.matrices.lanes * SDPA_GRAD_COOP_GROUPS) { ret 0; }
+    if (d.limits.maxComputeWorkGroupSize[0] < d.matrices.lanes)                             { ret 0; }
+    if (d.limits.maxComputeWorkGroupSize[1] < SDPA_GRAD_COOP_GROUPS)                        { ret 0; }
     ret ceil(a.keys, 64) <= d.limits.maxComputeWorkGroupCount[0]::usize &&
         ceil(a.rows, 64) <= d.limits.maxComputeWorkGroupCount[0]::usize &&
         kv <= d.limits.maxComputeWorkGroupCount[1]::usize &&
@@ -3833,13 +3878,13 @@ fun choose_sdpa_grad(d: *Device, q: *B.Query) u32 {
         (!sel a.dk.some || sdpa_code(a.dk) == base) &&
         (!sel a.dv.some || sdpa_code(a.dv) == base);
 
-    val biased: u1 = sel q.bias.some;
-    if (uniform && base == L.HALF && sdpa_grad_coop_runs(d, C.HALF, a, kv, biased))     { ret SDPA_GRAD_WAY_HALF; }
-    if (uniform && base == L.BFLOAT && sdpa_grad_coop_runs(d, C.BFLOAT, a, kv, biased)) { ret SDPA_GRAD_WAY_BFLOAT; }
-    if (uniform && base == L.HALF && d.matrices.sizes[C.HALF] != nil)                   { ret SDPA_GRAD_NONE; }
-    if (uniform && base == L.BFLOAT && d.matrices.sizes[C.BFLOAT] != nil)               { ret SDPA_GRAD_NONE; }
-    if (!sdpa_grad_tile_fits(d, a, kv))                                                 { ret SDPA_GRAD_NONE; }
-    if (uniform && base == L.SINGLE)                                                    { ret SDPA_GRAD_WAY_SINGLE; }
+    val mode: u32 = sdpa_mode(q);
+    if (uniform && base == L.HALF && sdpa_grad_coop_runs(d, C.HALF, a, kv, mode))     { ret SDPA_GRAD_WAY_HALF; }
+    if (uniform && base == L.BFLOAT && sdpa_grad_coop_runs(d, C.BFLOAT, a, kv, mode)) { ret SDPA_GRAD_WAY_BFLOAT; }
+    if (uniform && base == L.HALF && d.matrices.sizes[C.HALF] != nil)                 { ret SDPA_GRAD_NONE; }
+    if (uniform && base == L.BFLOAT && d.matrices.sizes[C.BFLOAT] != nil)             { ret SDPA_GRAD_NONE; }
+    if (!sdpa_grad_tile_fits(d, a, kv))                                               { ret SDPA_GRAD_NONE; }
+    if (uniform && base == L.SINGLE)                                                  { ret SDPA_GRAD_WAY_SINGLE; }
     ret SDPA_GRAD_WAY_MIXED;
 }
 
@@ -3854,6 +3899,7 @@ fun split_gqa_types1(types1: u32) u32 {
 
 fun encode_sdpa_grad(c: *B.Command, g: *B.SdpaGrad) L.SdpaGrad {
     val s:      *B.Sdpa = ?g.sdpa;
+    val mask:   *B.View = sdpa_mask(c, s);
     val types0: u32     = (grad_view_code(?c.a) << (L.SDPA_GRAD_Q * L.TYPE_WIDTH)) |
         (grad_view_code(?c.b) << (L.SDPA_GRAD_K * L.TYPE_WIDTH)) |
         (grad_view_code(?c.more[0]) << (L.SDPA_GRAD_V * L.TYPE_WIDTH)) |
@@ -3887,24 +3933,18 @@ fun encode_sdpa_grad(c: *B.Command, g: *B.SdpaGrad) L.SdpaGrad {
         dq:     c.y.offset::u32, dq0: c.y.strides[0]::u32, dq1: c.y.strides[1]::u32, dq2: c.y.strides[2]::u32,
         dk:     g.dk.offset::u32, dk0: g.dk.strides[0]::u32, dk1: g.dk.strides[1]::u32, dk2: g.dk.strides[2]::u32,
         dv:     g.dv.offset::u32, dv0: g.dv.strides[0]::u32, dv1: g.dv.strides[1]::u32, dv2: g.dv.strides[2]::u32,
-        bias:   c.bias.offset::u32, bias0: c.bias.strides[0]::u32, bias1: c.bias.strides[1]::u32, bias2: c.bias.strides[2]::u32, bias3: c.bias.strides[3]::u32
+        bias:   mask.offset::u32, bias0: mask.strides[0]::u32, bias1: mask.strides[1]::u32, bias2: mask.strides[2]::u32, bias3: mask.strides[3]::u32
     };
 }
 
-fun sdpa_grad_pipeline(d: *Device, id: u32, biased: u1) vk.Pipeline {
-    if (id >= SDPA_GRAD_PIPELINES) { ret nil; }
-    val slot: u32 = id + biased::u32 * SDPA_GRAD_PIPELINES;
+fun sdpa_grad_pipeline(d: *Device, id: u32, mode: u32) vk.Pipeline {
+    if (id >= SDPA_GRAD_PIPELINES || mode >= SDPA_MODES) { ret nil; }
+    val slot: u32 = id + mode * SDPA_GRAD_PIPELINES;
     if (d.sdpa_grad_pipelines[slot] != nil) { ret d.sdpa_grad_pipelines[slot]; }
 
     val entry: SdpaEntry       = SDPA_GRAD_ENTRIES[id];
-    var mod:   vk.ShaderModule = d.modules[entry.module];
-    if (entry.coop) {
-        mod = d.sdpa_grad_modules[entry.module];
-        if (biased) { mod = d.sdpa_grad_bias_modules[entry.module]; }
-    }
-    or (biased && entry.module == SDPA_GRAD_MODULE) {
-        mod = d.modules[SDPA_GRAD_BIAS_MODULE];
-    }
+    var mod:   vk.ShaderModule = d.modules[SDPA_GRAD_TILE_MODULES[mode]];
+    if (entry.coop) { mod = d.sdpa_grad_modules[mode][entry.module]; }
     if (mod == nil) { ret nil; }
 
     var info: vk.ComputePipelineCreateInfo = vk.ComputePipelineCreateInfo{
@@ -4008,9 +4048,10 @@ fun dispatch_sdpa_grad(d: *Device, c: *B.Command, g: *B.SdpaGrad) u1 {
     val fwd_y: *Allocation = c.more[2].buffer.handle;
     if (g.lse.buffer == nil) { ret 0; }
     val lse:      *Allocation = g.lse.buffer.handle;
-    val has_bias: u1          = c.bias.buffer != nil;
-    var bias_buf: *Allocation = q;
-    if (has_bias) { bias_buf = c.bias.buffer.handle; }
+    val mode:     u32         = sdpa_mode(?cmd_q);
+    val has_mask: u1          = mode != L.SDPA_PLAIN;
+    var mask_buf: *Allocation = q;
+    if (has_mask) { mask_buf = sdpa_mask(c, ?g.sdpa).buffer.handle; }
     var dq: *Allocation = nil;
     if (c.y.buffer != nil) { dq = c.y.buffer.handle; }
     var dk: *Allocation = nil;
@@ -4040,7 +4081,7 @@ fun dispatch_sdpa_grad(d: *Device, c: *B.Command, g: *B.SdpaGrad) u1 {
     var params:    L.SdpaGrad              = encode_sdpa_grad(c, g);
 
     # pass 1: compute row D = dot(dY, Y) and read natural-log lse
-    val prep_code: vk.Pipeline = sdpa_grad_pipeline(d, SDPA_GRAD_PREP, 0);
+    val prep_code: vk.Pipeline = sdpa_grad_pipeline(d, SDPA_GRAD_PREP, L.SDPA_PLAIN);
     if (prep_code == nil) { ret 0; }
     var prep_infos: [SDPA_GRAD_BINDINGS]vk.DescriptorBufferInfo = [SDPA_GRAD_BINDINGS]vk.DescriptorBufferInfo{
         info(q), info(k), info(fwd_y), info(dy), dlse_info, info(lse), info(q), info(q)
@@ -4058,8 +4099,8 @@ fun dispatch_sdpa_grad(d: *Device, c: *B.Command, g: *B.SdpaGrad) u1 {
         if (way == SDPA_GRAD_WAY_HALF)   { dkv_id = SDPA_GRAD_DKV_COOP_HALF; }
         or (way == SDPA_GRAD_WAY_BFLOAT) { dkv_id = SDPA_GRAD_DKV_COOP_BFLOAT; }
         or (way == SDPA_GRAD_WAY_SINGLE) { dkv_id = SDPA_GRAD_DKV_SINGLE; }
-        val dkv_slot: u32         = dkv_id + has_bias::u32 * SDPA_GRAD_PIPELINES;
-        val dkv_code: vk.Pipeline = sdpa_grad_pipeline(d, dkv_id, has_bias);
+        val dkv_slot: u32         = dkv_id + mode * SDPA_GRAD_PIPELINES;
+        val dkv_code: vk.Pipeline = sdpa_grad_pipeline(d, dkv_id, mode);
         if (dkv_code == nil) { ret 0; }
 
         if (split_gqa) {
@@ -4088,12 +4129,12 @@ fun dispatch_sdpa_grad(d: *Device, c: *B.Command, g: *B.SdpaGrad) u1 {
                 dv_p_info = vk.DescriptorBufferInfo{buffer: d.scratch.buffer, offset: dv_p_off, range: dv_p_bytes};
             }
             var split_infos: [SDPA_GRAD_BINDINGS]vk.DescriptorBufferInfo = [SDPA_GRAD_BINDINGS]vk.DescriptorBufferInfo{
-                info(q), info(k), info(v), info(dy), dlse_info, dk_p_info, dv_p_info, info(bias_buf)
+                info(q), info(k), info(v), info(dy), dlse_info, dk_p_info, dv_p_info, info(mask_buf)
             };
             var split_reads: [6]vk.Buffer = [6]vk.Buffer{q.buffer, k.buffer, v.buffer, dy.buffer, d.scratch.buffer, nil};
             var split_nr:    u32          = 5;
-            if (has_bias) {
-                split_reads[split_nr] = bias_buf.buffer;
+            if (has_mask) {
+                split_reads[split_nr] = mask_buf.buffer;
                 split_nr              = split_nr + 1;
             }
             var split_writes: [1]vk.Buffer = [1]vk.Buffer{d.scratch.buffer};
@@ -4102,7 +4143,7 @@ fun dispatch_sdpa_grad(d: *Device, c: *B.Command, g: *B.SdpaGrad) u1 {
                 ret 0;
             }
 
-            val red_code: vk.Pipeline = sdpa_grad_pipeline(d, SDPA_GRAD_REDUCE_DKV, 0);
+            val red_code: vk.Pipeline = sdpa_grad_pipeline(d, SDPA_GRAD_REDUCE_DKV, L.SDPA_PLAIN);
             if (red_code == nil) { ret 0; }
             var out0_info: vk.DescriptorBufferInfo = info(q);
             if (dk != nil) { out0_info = info(dk); }
@@ -4140,7 +4181,7 @@ fun dispatch_sdpa_grad(d: *Device, c: *B.Command, g: *B.SdpaGrad) u1 {
             var dkv_out1: *Allocation = dv;
             if (dkv_out1 == nil) { dkv_out1 = dk; }
             var dkv_infos: [SDPA_GRAD_BINDINGS]vk.DescriptorBufferInfo = [SDPA_GRAD_BINDINGS]vk.DescriptorBufferInfo{
-                info(q), info(k), info(v), info(dy), dlse_info, info(dkv_out0), info(dkv_out1), info(bias_buf)
+                info(q), info(k), info(v), info(dy), dlse_info, info(dkv_out0), info(dkv_out1), info(mask_buf)
             };
             var dkv_reads:  [8]vk.Buffer = [8]vk.Buffer{q.buffer, k.buffer, v.buffer, dy.buffer, d.scratch.buffer, nil, nil, nil};
             var dkv_nr:     u32          = 5;
@@ -4158,8 +4199,8 @@ fun dispatch_sdpa_grad(d: *Device, c: *B.Command, g: *B.SdpaGrad) u1 {
                 dkv_writes[dkv_nw] = dv.buffer;
                 dkv_nw             = dkv_nw + 1;
             }
-            if (has_bias) {
-                dkv_reads[dkv_nr] = bias_buf.buffer;
+            if (has_mask) {
+                dkv_reads[dkv_nr] = mask_buf.buffer;
                 dkv_nr            = dkv_nr + 1;
             }
             if (!sdpa_grad_record(d, dkv_slot, dkv_code, ?params, ?dkv_infos[0], ?dkv_reads[0], dkv_nr,
@@ -4175,17 +4216,17 @@ fun dispatch_sdpa_grad(d: *Device, c: *B.Command, g: *B.SdpaGrad) u1 {
         if (way == SDPA_GRAD_WAY_HALF)   { dq_id = SDPA_GRAD_DQ_COOP_HALF; }
         or (way == SDPA_GRAD_WAY_BFLOAT) { dq_id = SDPA_GRAD_DQ_COOP_BFLOAT; }
         or (way == SDPA_GRAD_WAY_SINGLE) { dq_id = SDPA_GRAD_DQ_SINGLE; }
-        val dq_slot: u32         = dq_id + has_bias::u32 * SDPA_GRAD_PIPELINES;
-        val dq_code: vk.Pipeline = sdpa_grad_pipeline(d, dq_id, has_bias);
+        val dq_slot: u32         = dq_id + mode * SDPA_GRAD_PIPELINES;
+        val dq_code: vk.Pipeline = sdpa_grad_pipeline(d, dq_id, mode);
         if (dq_code == nil) { ret 0; }
 
         var dq_infos: [SDPA_GRAD_BINDINGS]vk.DescriptorBufferInfo = [SDPA_GRAD_BINDINGS]vk.DescriptorBufferInfo{
-            info(q), info(k), info(v), info(dy), dlse_info, info(dq), info(q), info(bias_buf)
+            info(q), info(k), info(v), info(dy), dlse_info, info(dq), info(q), info(mask_buf)
         };
         var dq_reads: [7]vk.Buffer = [7]vk.Buffer{q.buffer, k.buffer, v.buffer, dy.buffer, d.scratch.buffer, dq.buffer, nil};
         var dq_nr:    u32          = 6;
-        if (has_bias) {
-            dq_reads[dq_nr] = bias_buf.buffer;
+        if (has_mask) {
+            dq_reads[dq_nr] = mask_buf.buffer;
             dq_nr           = dq_nr + 1;
         }
         var dq_writes: [1]vk.Buffer = [1]vk.Buffer{dq.buffer};
@@ -4824,8 +4865,9 @@ fun ref_shader_hash(d: *Device) u64 {
     for (i < C.FORMATS) {
         if (sdpa_coop_fits(d, i)) {
             h = ref_fnv1a(h, SDPA_COOP_CODES[i].code, SDPA_COOP_CODES[i].size);
-            h = ref_fnv1a(h, SDPA_GRAD_COOP_CODES[i].code, SDPA_GRAD_COOP_CODES[i].size);
-            h = ref_fnv1a(h, SDPA_GRAD_COOP_BIAS_CODES[i].code, SDPA_GRAD_COOP_BIAS_CODES[i].size);
+            h = ref_fnv1a(h, SDPA_GRAD_COOP_CODES[L.SDPA_PLAIN][i].code, SDPA_GRAD_COOP_CODES[L.SDPA_PLAIN][i].size);
+            h = ref_fnv1a(h, SDPA_GRAD_COOP_CODES[L.SDPA_ADDITIVE][i].code, SDPA_GRAD_COOP_CODES[L.SDPA_ADDITIVE][i].size);
+            h = ref_fnv1a(h, SDPA_GRAD_COOP_CODES[L.SDPA_PACKED][i].code, SDPA_GRAD_COOP_CODES[L.SDPA_PACKED][i].size);
         }
         i = i + 1;
     }
@@ -6999,8 +7041,8 @@ test sdpa_lse_and_grad_routing {
     d.matrices.lanes                             = 32;
     d.sdpa_modules[C.HALF]                       = 0x200::usize:~ptr;
     d.sdpa_modules[C.BFLOAT]                     = 0x300::usize:~ptr;
-    d.sdpa_grad_modules[C.HALF]                  = 0x400::usize:~ptr;
-    d.sdpa_grad_modules[C.BFLOAT]                = 0x500::usize:~ptr;
+    d.sdpa_grad_modules[L.SDPA_PLAIN][C.HALF]    = 0x400::usize:~ptr;
+    d.sdpa_grad_modules[L.SDPA_PLAIN][C.BFLOAT]  = 0x500::usize:~ptr;
     if (SDPA_GRAD_TILE_THREADS != 256 || SDPA_GRAD_ENTRIES[SDPA_GRAD_REDUCE_DKV].coop) { ret 99; }
 
     val fs: opt[B.DType] = opt[B.DType].some{B.DType.single{}};
@@ -7116,11 +7158,68 @@ test sdpa_lse_and_grad_routing {
     if (genc.dk != 3 || genc.dv != 5 || genc.lse != 7 || genc.alpha != 0.5f32)          { ret 15; }
 }
 
+test packed_sdpa_routes_and_encodes_starts {
+    var d: Device;
+    d.sdpa_layout                                = 0x100::usize:~ptr;
+    d.sdpa_grad_layout                           = 0x110::usize:~ptr;
+    d.limits.maxPerStageDescriptorStorageBuffers = SDPA_GRAD_BINDINGS;
+    d.limits.maxComputeSharedMemorySize          = SDPA_GRAD_TILE_SHARED;
+    d.limits.maxComputeWorkGroupInvocations      = 256;
+    d.limits.maxComputeWorkGroupSize             = [3]u32{256, 256, 64};
+    d.limits.maxComputeWorkGroupCount            = [3]u32{65535, 65535, 65535};
+    d.matrices.lanes                             = 32;
+    d.sdpa_modules[C.HALF]                       = 0x200::usize:~ptr;
+    var device: B.Device = B.Device{context: ?d, supports: supports, packed_sdpa: 1};
+
+    val single: opt[B.DType] = opt[B.DType].some{B.DType.single{}};
+    val half:   opt[B.DType] = opt[B.DType].some{B.DType.half{}};
+    var f:      B.Query      = B.Query{
+        op:   B.Operation.sdpa{}, y: half, a: half, b: half,
+        more: [B.MORE]opt[B.DType]{half, single, opt[B.DType].none{}},
+        sdpa: B.Attention{batch: 2, heads: 4, group: 2, rows: 129, keys: 129, depth: 64, width: 64, dense: 1, apart: 1,
+            starts: opt[B.DType].some{B.DType.int32{}}}
+    };
+    var g: B.Query = f;
+    g.op       = B.Operation.sdpa_grad{};
+    g.more[1]  = half;
+    g.more[2]  = half;
+    g.sdpa.dk  = half;
+    g.sdpa.dv  = half;
+    g.sdpa.lse = single;
+    if (sdpa_mode(?f) != L.SDPA_PACKED || sdpa_mode(?g) != L.SDPA_PACKED)     { ret 1; }
+    if (!B.supports(?device, ?f) || choose_sdpa(?d, ?f) != SDPA_COOP_HALF_64) { ret 2; }
+    if (choose_sdpa_grad(?d, ?g) != SDPA_GRAD_WAY_MIXED)                      { ret 3; }
+    d.sdpa_grad_modules[L.SDPA_PACKED][C.HALF] = 0x300::usize:~ptr;
+    if (!B.supports(?device, ?g) || choose_sdpa_grad(?d, ?g) != SDPA_GRAD_WAY_HALF) { ret 4; }
+    f.y = single;
+    if (choose_sdpa(?d, ?f) != SDPA_TILE64_MIXED) { ret 5; }
+    f.sdpa.rows = 2;
+    f.sdpa.keys = 2;
+    if (B.supports(?device, ?f)) { ret 6; }
+    f.sdpa.starts = opt[B.DType].none{};
+    if (choose_sdpa(?d, ?f) != SDPA_DECODE_64 || sdpa_mode(?f) != L.SDPA_PLAIN) { ret 7; }
+    f.bias = half;
+    if (sdpa_mode(?f) != L.SDPA_ADDITIVE) { ret 8; }
+
+    # folded independent sequences can have a nonzero query head stride
+    var starts: B.Buffer  = B.Buffer{dtype: B.DType.int32{}};
+    var buf:    B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    var c:      B.Command = B.Command{inner: 129, y: B.View{buffer: ?buf}, a: B.View{buffer: ?buf}, b: B.View{buffer: ?buf}};
+    c.more[0].buffer = ?buf;
+    var grad: B.SdpaGrad = B.SdpaGrad{sdpa: B.Sdpa{visible: 1,
+        starts: B.View{buffer: ?starts, offset: 7, strides: [B.RANK]usize{520, 130, 1, 0}}}};
+    val fp: L.Sdpa     = encode_sdpa(?c, ?grad.sdpa);
+    val gp: L.SdpaGrad = encode_sdpa_grad(?c, ?grad);
+    if (fp.bias != 7 || fp.bias0 != 520 || fp.bias1 != 130 || fp.bias2 != 1 || fp.bias3 != 0) { ret 9; }
+    if (gp.bias != 7 || gp.bias0 != 520 || gp.bias1 != 130 || gp.bias2 != 1 || gp.bias3 != 0) { ret 10; }
+    if (fp.flags != L.SDPA_CAUSAL || gp.flags != (L.SDPA_GRAD_CAUSAL | L.SDPA_GRAD_DO_DQ))    { ret 11; }
+}
+
 test sdpa_bias_routing_and_limits {
     if (SDPA_BINDINGS != 6)                                { ret 1; }
     if (ADAM_BINDINGS != 5)                                { ret 2; }
     if (SDPA_GRAD_BINDINGS != 8)                           { ret 3; }
-    if (SDPA_GRAD_BASE != SDPA_BASE + 2 * SDPA_PIPELINES)  { ret 4; }
+    if (SDPA_GRAD_BASE != SDPA_BASE + 3 * SDPA_PIPELINES)  { ret 4; }
     if (SDPA_TILE64_SHARED != 40976)                       { ret 5; }
     if (SDPA_COOP_SHARED != 28160)                         { ret 6; }
     if (SDPA_GRAD_COOP_SHARED != 19968)                    { ret 7; }
@@ -7130,21 +7229,21 @@ test sdpa_bias_routing_and_limits {
     if (L.SDPA_GRAD_DV != 8 || L.TYPE_WIDTH != 4)          { ret 11; }
 
     var d: Device;
-    d.adam_layout                                = 0x100::usize:~ptr;
-    d.sdpa_layout                                = 0x108::usize:~ptr;
-    d.sdpa_grad_layout                           = 0x110::usize:~ptr;
-    d.limits.maxPerStageDescriptorStorageBuffers = SDPA_GRAD_BINDINGS;
-    d.limits.maxComputeSharedMemorySize          = SDPA_GRAD_TILE_SHARED;
-    d.limits.maxComputeWorkGroupInvocations      = 256;
-    d.limits.maxComputeWorkGroupSize             = [3]u32{256, 256, 64};
-    d.limits.maxComputeWorkGroupCount            = [3]u32{65535, 65535, 65535};
-    d.matrices.lanes                             = 32;
-    d.sdpa_modules[C.HALF]                       = 0x200::usize:~ptr;
-    d.sdpa_modules[C.BFLOAT]                     = 0x300::usize:~ptr;
-    d.sdpa_grad_modules[C.HALF]                  = 0x400::usize:~ptr;
-    d.sdpa_grad_modules[C.BFLOAT]                = 0x500::usize:~ptr;
-    d.sdpa_grad_bias_modules[C.HALF]             = 0x600::usize:~ptr;
-    d.sdpa_grad_bias_modules[C.BFLOAT]           = 0x700::usize:~ptr;
+    d.adam_layout                                  = 0x100::usize:~ptr;
+    d.sdpa_layout                                  = 0x108::usize:~ptr;
+    d.sdpa_grad_layout                             = 0x110::usize:~ptr;
+    d.limits.maxPerStageDescriptorStorageBuffers   = SDPA_GRAD_BINDINGS;
+    d.limits.maxComputeSharedMemorySize            = SDPA_GRAD_TILE_SHARED;
+    d.limits.maxComputeWorkGroupInvocations        = 256;
+    d.limits.maxComputeWorkGroupSize               = [3]u32{256, 256, 64};
+    d.limits.maxComputeWorkGroupCount              = [3]u32{65535, 65535, 65535};
+    d.matrices.lanes                               = 32;
+    d.sdpa_modules[C.HALF]                         = 0x200::usize:~ptr;
+    d.sdpa_modules[C.BFLOAT]                       = 0x300::usize:~ptr;
+    d.sdpa_grad_modules[L.SDPA_PLAIN][C.HALF]      = 0x400::usize:~ptr;
+    d.sdpa_grad_modules[L.SDPA_PLAIN][C.BFLOAT]    = 0x500::usize:~ptr;
+    d.sdpa_grad_modules[L.SDPA_ADDITIVE][C.HALF]   = 0x600::usize:~ptr;
+    d.sdpa_grad_modules[L.SDPA_ADDITIVE][C.BFLOAT] = 0x700::usize:~ptr;
 
     val fs:  opt[B.DType] = opt[B.DType].some{B.DType.single{}};
     val fh:  opt[B.DType] = opt[B.DType].some{B.DType.half{}};
@@ -7436,32 +7535,32 @@ test sdpa_bias_routing_and_limits {
     d.limits.maxComputeSharedMemorySize = SDPA_GRAD_TILE_SHARED;
     gq.bias                             = fs;
     var fake_size: C.Size = C.Size{high: 16, deep: 16, wide: 16};
-    gq.y                             = fh;
-    gq.a                             = fh;
-    gq.b                             = fh;
-    gq.more[0]                       = fh;
-    gq.more[1]                       = fh;
-    gq.more[2]                       = fh;
-    gq.sdpa.dk                       = fh;
-    gq.sdpa.dv                       = fh;
-    d.sdpa_grad_bias_modules[C.HALF] = nil;
-    d.matrices.sizes[C.HALF]         = nil;
+    gq.y                                         = fh;
+    gq.a                                         = fh;
+    gq.b                                         = fh;
+    gq.more[0]                                   = fh;
+    gq.more[1]                                   = fh;
+    gq.more[2]                                   = fh;
+    gq.sdpa.dk                                   = fh;
+    gq.sdpa.dv                                   = fh;
+    d.sdpa_grad_modules[L.SDPA_ADDITIVE][C.HALF] = nil;
+    d.matrices.sizes[C.HALF]                     = nil;
     if (!supports(?d, ?gq) || choose_sdpa_grad(?d, ?gq) != SDPA_GRAD_WAY_MIXED) { ret 82; }
     d.matrices.sizes[C.HALF] = ?fake_size;
     if (supports(?d, ?gq) || choose_sdpa_grad(?d, ?gq) != SDPA_GRAD_NONE) { ret 83; }
-    d.matrices.sizes[C.HALF]         = nil;
-    d.sdpa_grad_bias_modules[C.HALF] = 0x600::usize:~ptr;
+    d.matrices.sizes[C.HALF]                     = nil;
+    d.sdpa_grad_modules[L.SDPA_ADDITIVE][C.HALF] = 0x600::usize:~ptr;
 
-    gq.y                               = fb;
-    gq.a                               = fb;
-    gq.b                               = fb;
-    gq.more[0]                         = fb;
-    gq.more[1]                         = fb;
-    gq.more[2]                         = fb;
-    gq.sdpa.dk                         = fb;
-    gq.sdpa.dv                         = fb;
-    d.sdpa_grad_bias_modules[C.BFLOAT] = nil;
-    d.matrices.sizes[C.BFLOAT]         = nil;
+    gq.y                                           = fb;
+    gq.a                                           = fb;
+    gq.b                                           = fb;
+    gq.more[0]                                     = fb;
+    gq.more[1]                                     = fb;
+    gq.more[2]                                     = fb;
+    gq.sdpa.dk                                     = fb;
+    gq.sdpa.dv                                     = fb;
+    d.sdpa_grad_modules[L.SDPA_ADDITIVE][C.BFLOAT] = nil;
+    d.matrices.sizes[C.BFLOAT]                     = nil;
     if (!supports(?d, ?gq) || choose_sdpa_grad(?d, ?gq) != SDPA_GRAD_WAY_MIXED) { ret 84; }
     d.matrices.sizes[C.BFLOAT] = ?fake_size;
     if (supports(?d, ?gq) || choose_sdpa_grad(?d, ?gq) != SDPA_GRAD_NONE) { ret 85; }
