@@ -137,6 +137,14 @@ fun tile_run($all_f32: u1) {
     val vis1:     u32 = C.row_visible(row0 + 1);
     val vis2:     u32 = C.row_visible(row0 + 2);
     val vis3:     u32 = C.row_visible(row0 + 3);
+    val start0:   u32 = C.row_start(b, h, row0);
+    val start1:   u32 = C.row_start(b, h, row0 + 1);
+    val start2:   u32 = C.row_start(b, h, row0 + 2);
+    val start3:   u32 = C.row_start(b, h, row0 + 3);
+    val span0:    u32 = vis0 - start0;
+    val span1:    u32 = vis1 - start1;
+    val span2:    u32 = vis2 - start2;
+    val span3:    u32 = vis3 - start3;
     val min_vis:  u32 = C.row_visible(r0);
     var last_row: u32 = r0 + BR - 1;
     if (last_row >= p.d2) { last_row = p.d2 - 1; }
@@ -172,7 +180,8 @@ fun tile_run($all_f32: u1) {
         control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
     }
 
-    var kc: u32 = 0;
+    # starts are nondecreasing, so the first query bounds the whole workgroup
+    var kc: u32 = C.row_start(b, h, r0) & ~(BC - 1);
     for (kc < max_vis) {
         if (C.biased()) {
             # skipping all-(-inf) tiles assumes finite Q/K (matching causal masking)
@@ -388,27 +397,18 @@ fun tile_run($all_f32: u1) {
             if (row0 + 2 < p.d2) { s2 = s2 + C.bias_read4(b_base + (row0 + 2) * p.bias2, key0, vis2) * log2e4; }
             if (row0 + 3 < p.d2) { s3 = s3 + C.bias_read4(b_base + (row0 + 3) * p.bias2, key0, vis3) * log2e4; }
         }
-        val boundary: u1 = kc + BC > min_vis;
+        # the last of four rows has the latest start unless it is padding
+        var boundary: u1 = kc + BC > min_vis;
+        if (C.packed() && (vis3 == 0 || kc < start3)) { boundary = 1; }
+        val col0: u32 = key0 - start0;
+        val col1: u32 = key0 - start1;
+        val col2: u32 = key0 - start2;
+        val col3: u32 = key0 - start3;
         if (boundary) {
-            if (key0 >= vis0)     { s0 = f32x4{neg_inf, s0[1], s0[2], s0[3]}; }
-            if (key0 + 1 >= vis0) { s0 = f32x4{s0[0], neg_inf, s0[2], s0[3]}; }
-            if (key0 + 2 >= vis0) { s0 = f32x4{s0[0], s0[1], neg_inf, s0[3]}; }
-            if (key0 + 3 >= vis0) { s0 = f32x4{s0[0], s0[1], s0[2], neg_inf}; }
-
-            if (key0 >= vis1)     { s1 = f32x4{neg_inf, s1[1], s1[2], s1[3]}; }
-            if (key0 + 1 >= vis1) { s1 = f32x4{s1[0], neg_inf, s1[2], s1[3]}; }
-            if (key0 + 2 >= vis1) { s1 = f32x4{s1[0], s1[1], neg_inf, s1[3]}; }
-            if (key0 + 3 >= vis1) { s1 = f32x4{s1[0], s1[1], s1[2], neg_inf}; }
-
-            if (key0 >= vis2)     { s2 = f32x4{neg_inf, s2[1], s2[2], s2[3]}; }
-            if (key0 + 1 >= vis2) { s2 = f32x4{s2[0], neg_inf, s2[2], s2[3]}; }
-            if (key0 + 2 >= vis2) { s2 = f32x4{s2[0], s2[1], neg_inf, s2[3]}; }
-            if (key0 + 3 >= vis2) { s2 = f32x4{s2[0], s2[1], s2[2], neg_inf}; }
-
-            if (key0 >= vis3)     { s3 = f32x4{neg_inf, s3[1], s3[2], s3[3]}; }
-            if (key0 + 1 >= vis3) { s3 = f32x4{s3[0], neg_inf, s3[2], s3[3]}; }
-            if (key0 + 2 >= vis3) { s3 = f32x4{s3[0], s3[1], neg_inf, s3[3]}; }
-            if (key0 + 3 >= vis3) { s3 = f32x4{s3[0], s3[1], s3[2], neg_inf}; }
+            s0 = C.mask4(s0, col0, span0, neg_inf);
+            s1 = C.mask4(s1, col1, span1, neg_inf);
+            s2 = C.mask4(s2, col2, span2, neg_inf);
+            s3 = C.mask4(s3, col3, span3, neg_inf);
         }
         if (C.biased()) {
             val qnan_b: f32 = C.QNAN:~f32;
@@ -479,25 +479,10 @@ fun tile_run($all_f32: u1) {
         if (mn[2]:~u32 != C.NEG_INF) { p2 = math.exp2_4(s2 - f32x4{mn[2], mn[2], mn[2], mn[2]}); }
         if (mn[3]:~u32 != C.NEG_INF) { p3 = math.exp2_4(s3 - f32x4{mn[3], mn[3], mn[3], mn[3]}); }
         if (boundary) {
-            if (key0 >= vis0)     { p0 = f32x4{0.0, p0[1], p0[2], p0[3]}; }
-            if (key0 + 1 >= vis0) { p0 = f32x4{p0[0], 0.0, p0[2], p0[3]}; }
-            if (key0 + 2 >= vis0) { p0 = f32x4{p0[0], p0[1], 0.0, p0[3]}; }
-            if (key0 + 3 >= vis0) { p0 = f32x4{p0[0], p0[1], p0[2], 0.0}; }
-
-            if (key0 >= vis1)     { p1 = f32x4{0.0, p1[1], p1[2], p1[3]}; }
-            if (key0 + 1 >= vis1) { p1 = f32x4{p1[0], 0.0, p1[2], p1[3]}; }
-            if (key0 + 2 >= vis1) { p1 = f32x4{p1[0], p1[1], 0.0, p1[3]}; }
-            if (key0 + 3 >= vis1) { p1 = f32x4{p1[0], p1[1], p1[2], 0.0}; }
-
-            if (key0 >= vis2)     { p2 = f32x4{0.0, p2[1], p2[2], p2[3]}; }
-            if (key0 + 1 >= vis2) { p2 = f32x4{p2[0], 0.0, p2[2], p2[3]}; }
-            if (key0 + 2 >= vis2) { p2 = f32x4{p2[0], p2[1], 0.0, p2[3]}; }
-            if (key0 + 3 >= vis2) { p2 = f32x4{p2[0], p2[1], p2[2], 0.0}; }
-
-            if (key0 >= vis3)     { p3 = f32x4{0.0, p3[1], p3[2], p3[3]}; }
-            if (key0 + 1 >= vis3) { p3 = f32x4{p3[0], 0.0, p3[2], p3[3]}; }
-            if (key0 + 2 >= vis3) { p3 = f32x4{p3[0], p3[1], 0.0, p3[3]}; }
-            if (key0 + 3 >= vis3) { p3 = f32x4{p3[0], p3[1], p3[2], 0.0}; }
+            p0 = C.mask4(p0, col0, span0, 0.0);
+            p1 = C.mask4(p1, col1, span1, 0.0);
+            p2 = C.mask4(p2, col2, span2, 0.0);
+            p3 = C.mask4(p3, col3, span3, 0.0);
         }
 
         val lp0: f32 = p0[0] + p0[1] + p0[2] + p0[3];

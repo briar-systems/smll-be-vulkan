@@ -64,7 +64,7 @@ pub var y_quads: Quads;
 #[gpu.storage(0, 4)]
 pub var scratch_buf: Words;
 
-# optional broadcastable additive attention bias
+# optional broadcastable additive attention bias or packed document starts
 #[gpu.storage(0, 5, "readonly")]
 pub var bias_buf:   Words;
 #[gpu.storage(0, 5, "readonly")]
@@ -73,8 +73,9 @@ pub var bias_quads: Quads;
 #[gpu.uniform(0, 6)]
 pub var p: L.Sdpa;
 
+# 0 plain, 1 additive bias, 2 packed causal documents
 #[gpu.spec(1)]
-pub var has_bias: u32 = 0;
+pub var bias_mode: u32 = 0;
 
 #[gpu.builtin("workgroup_id")]
 pub var group:  u32x3;
@@ -87,7 +88,14 @@ pub var lane:   u32;
 #[inline("always")]
 #[relax("float-contract")]
 pub fun biased() u1 {
-    ret has_bias != 0;
+    ret bias_mode == 1;
+}
+
+# whether the compiled pipeline reads packed document starts
+#[inline("always")]
+#[relax("float-contract")]
+pub fun packed() u1 {
+    ret bias_mode == 2;
 }
 
 # bit-exact NaN test safe under relaxed float-contract compilation
@@ -300,7 +308,41 @@ pub fun sdpa_store_pair(i: u32, first: f32, second: f32) {
     or                  { y_buf.values[i >> 1] = O.bfloat(x) | (O.bfloat(y) << O.HALF_BITS); }
 }
 
-# visible key prefix count for query row r
+# first visible key, zero for plain and additive attention or padded rows
+# ---
+# b:   batch index
+# h:   query head index
+# row: query row index
+# ret: document start in key coordinates
+#[inline("always")]
+#[relax("float-contract")]
+pub fun row_start(b: u32, h: u32, row: u32) u32 {
+    if (!packed() || row >= p.d2) { ret 0; }
+    ret bias_buf.values[p.bias + b * p.bias0 + h * p.bias1 + row];
+}
+
+# mask four scores or weights outside the visible interval
+# ---
+# v:    scores or weights in key order
+# col:  first key minus the row start, wrapping unsigned for earlier keys
+# span: visible key count from the row start
+# fill: negative infinity for scores, zero for weights
+# ret:  lanes with relative index below span, fill elsewhere
+#[inline("always")]
+#[relax("float-contract")]
+pub fun mask4(v: f32x4, col: u32, span: u32, fill: f32) f32x4 {
+    var x0: f32 = fill;
+    var x1: f32 = fill;
+    var x2: f32 = fill;
+    var x3: f32 = fill;
+    if (col < span)     { x0 = v[0]; }
+    if (col + 1 < span) { x1 = v[1]; }
+    if (col + 2 < span) { x2 = v[2]; }
+    if (col + 3 < span) { x3 = v[3]; }
+    ret f32x4{x0, x1, x2, x3};
+}
+
+# exclusive causal upper bound for query row r
 #[inline("always")]
 #[relax("float-contract")]
 pub fun row_visible(row: u32) u32 {
