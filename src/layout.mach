@@ -199,6 +199,11 @@ pub val SDPA: u32 = 43;  # fused scaled dot-product attention
 
 pub val DROPOUT: u32 = 44;  # deterministic Philox4x32-10 dropout mask over logical row-major coordinates
 
+# forward specialization 1 and backward shader module order
+pub val SDPA_PLAIN:    u32 = 0;  # prefix visibility only
+pub val SDPA_ADDITIVE: u32 = 1;  # additive score bias
+pub val SDPA_PACKED:   u32 = 2;  # causal attention within each document
+
 pub val SDPA_Q:    u32 = 0;  # query binding in Sdpa.types
 pub val SDPA_K:    u32 = 1;  # key binding in Sdpa.types
 pub val SDPA_V:    u32 = 2;  # value binding in Sdpa.types
@@ -605,11 +610,11 @@ pub rec Combine {
 # lse2:       lse row stride
 # splits:     split-K partitions for short-query decode (1 when direct)
 # g_tile:     query heads grouped per decode workgroup
-# bias:       optional additive bias offset
-# bias0:      bias batch stride
-# bias1:      bias head stride
-# bias2:      bias row stride
-# bias3:      bias key stride
+# bias:       offset of additive bias or packed int32 document starts
+# bias0:      mask batch stride
+# bias1:      mask query head stride
+# bias2:      mask row stride, one for packed starts
+# bias3:      mask key stride, zero for packed starts
 pub rec Sdpa {
     d0:         u32;
     d1:         u32;
@@ -677,6 +682,7 @@ pub rec Sdpa {
 # beta:    prior output multiplier
 # pad1:    explicit 4-byte padding
 # q:       query offset (followed by batch/head/row strides for q, k, v, dy, y, lse, dq, dk, dv, and bias)
+# bias:    offset of additive bias or packed int32 document starts, with the same strides as Sdpa
 pub rec SdpaGrad {
     d0:      u32;
     d1:      u32;

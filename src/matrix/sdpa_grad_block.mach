@@ -34,6 +34,16 @@ pub rec Biased {
     pad: u8;
 }
 
+# causal self-attention with one u32 document start per query row at binding 7
+#
+# rows and keys coincide, visible is one and the row and key strides are one and zero.
+# starts repeat or advance to the current row, so key k sees rows from k up to the next start
+# ---
+# pad: unused mode marker
+pub rec Packed {
+    pad: u8;
+}
+
 #[gpu.builtin("subgroup_id")]
 var subgroup: u32;
 
@@ -320,6 +330,53 @@ fun mask_cols4(v: f32x4, r_ok: u1, col0: u32, vis: u32) f32x4 {
     ret f32x4{x0, x1, x2, x3};
 }
 
+# dKV stages 32 starts just past the transposed scores, before P or dS reuses sh_sp
+val STARTS_OFF: u32 = 64 * 36;
+
+# number of rows in a strip whose document starts no later than key
+# ---
+# r_off: strip's first row within the query tile
+# key:   key owned by this lane
+# ret:   exclusive upper bound within the strip, before applying the causal lower bound
+#[inline("always")]
+fun packed_rows(r_off: u32, key: u32) u32 {
+    val base: u32 = STARTS_OFF + r_off;
+    if (sh_sp[base + 15] <= key) { ret 16; }
+    if (sh_sp[base] > key)       { ret 0; }
+
+    # only a strip crossing the document end needs the search
+    var lo: u32 = 1;
+    var hi: u32 = 15;
+    for (lo < hi) {
+        val mid: u32 = (lo + hi) >> 1;
+        if (sh_sp[base + mid] <= key) { lo = mid + 1; }
+        or                            { hi = mid; }
+    }
+    ret lo;
+}
+
+# clear scores outside a packed interval, including NaNs, by unsigned distance from its start
+# ---
+# at: first row (dKV) or key (dQ) in the strip
+# lo: inclusive lower bound
+# hi: exclusive upper bound, possibly below lo for an empty strip
+# v0: first four values
+# v1: second four values
+# v2: third four values
+# v3: last four values
+#[inline("always")]
+#[relax("float-contract")]
+fun mask_packed16(at: u32, lo: u32, hi: u32, v0: *f32x4, v1: *f32x4, v2: *f32x4, v3: *f32x4) {
+    val n:     u32   = math.max_u32(hi, lo) - lo;
+    val d:     u32   = at - lo;
+    val limit: u32x4 = u32x4{n, n, n, n};
+    val pos:   u32x4 = u32x4{d, d + 1, d + 2, d + 3};
+    @v0 = ((@v0):~u32x4 & (pos < limit)):~f32x4;
+    @v1 = ((@v1):~u32x4 & (pos + u32x4{4, 4, 4, 4} < limit)):~f32x4;
+    @v2 = ((@v2):~u32x4 & (pos + u32x4{8, 8, 8, 8} < limit)):~f32x4;
+    @v3 = ((@v3):~u32x4 & (pos + u32x4{12, 12, 12, 12} < limit)):~f32x4;
+}
+
 #[inline("always")]
 #[relax("float-contract")]
 fun write_out_f32_4(which: u32, off: u32, v: f32x4) {
@@ -433,7 +490,7 @@ pub fun coop_dkv_64[Left, Right, Sum, Elem, Mode]() {
     val b:     u32 = group[2];
     val kv:    u32 = p.d1 / p.group;
     var kh:    u32 = group[1];
-    $if ($type_of(mode) == Biased) {
+    $if ($type_of(mode) != Plain) {
         val tile: u32x2 = across_heads();
         k0 = tile[0] * BC;
         kh = tile[1];
@@ -525,8 +582,15 @@ pub fun coop_dkv_64[Left, Right, Sum, Elem, Mode]() {
         val dy_base: u32 = p.dy + b * p.dy0 + h * p.dy1;
         val dl_base: u32 = (b * p.d1 + h) * p.d2;
 
+        $if ($type_of(mode) == Packed) {
+            val starts: u32 = p.bias + b * p.bias0 + h * p.bias1;
+        }
         var r0: u32 = r_start;
         for (r0 < p.d2) {
+            $if ($type_of(mode) == Packed) {
+                # monotone starts make this exit uniform for the whole key block
+                if (C.bias_buf.values[starts + r0] >= k0 + BC) { brk; }
+            }
             $if ($type_of(mode) == Biased) {
                 # keep tile active if any visible (row, key) has non-(-inf) bias or NaN lse;
                 # skipping all-(-inf) finite-lse tiles assumes finite Q/K
@@ -570,11 +634,18 @@ pub fun coop_dkv_64[Left, Right, Sum, Elem, Mode]() {
             if (lane < 32) {
                 val rr: u32 = r0 + lane;
                 if (rr < p.d2) {
+                    $if ($type_of(mode) == Packed) {
+                        sh_sp[STARTS_OFF + lane] = C.bias_buf.values[starts + rr];
+                    }
                     val dl_idx: u32 = dl_base + rr;
                     sh_dl[lane]      = C.dlse_buf.values[dl_idx * 2]:~f32;
                     sh_dl[32 + lane] = C.dlse_buf.values[dl_idx * 2 + 1]:~f32 * C.LOG2E;
                 }
                 or {
+                    $if ($type_of(mode) == Packed) {
+                        # keep tails sorted and beyond every key
+                        sh_sp[STARTS_OFF + lane] = 0xffffffff;
+                    }
                     sh_dl[lane]      = 0.0;
                     sh_dl[32 + lane] = 0.0;
                 }
@@ -601,11 +672,17 @@ pub fun coop_dkv_64[Left, Right, Sum, Elem, Mode]() {
             store_sh[Sum](?sh_sp[s_base + 16], st1, ROWS, st_f32);
             C.sdpa_barrier();
 
-            val full: u1 = r0 + r_off + 16 <= p.d2 && key < C.row_visible(r0 + r_off);
-            var p0:   f32x4;
-            var p1:   f32x4;
-            var p2:   f32x4;
-            var p3:   f32x4;
+            $if ($type_of(mode) == Packed) {
+                val rows: u32 = packed_rows(r_off, key);
+                val full: u1  = key <= r0 + r_off && rows == 16;
+            }
+            $or {
+                val full: u1 = r0 + r_off + 16 <= p.d2 && key < C.row_visible(r0 + r_off);
+            }
+            var p0: f32x4;
+            var p1: f32x4;
+            var p2: f32x4;
+            var p3: f32x4;
             $if ($type_of(mode) == Biased) {
                 val log2e4: f32x4 = splat(C.LOG2E);
                 var s0:     f32x4 = read_sp4(sr_off + 0) * sc4;
@@ -678,10 +755,15 @@ pub fun coop_dkv_64[Left, Right, Sum, Elem, Mode]() {
                 p3 = propagate_qnan4(math.exp2_4(read_sp4(sr_off + 12) * sc4 - l3), l3, qnan);
             }
             if (!full) {
-                p0 = mask_rows4(p0, r0 + r_off + 0, key);
-                p1 = mask_rows4(p1, r0 + r_off + 4, key);
-                p2 = mask_rows4(p2, r0 + r_off + 8, key);
-                p3 = mask_rows4(p3, r0 + r_off + 12, key);
+                $if ($type_of(mode) == Packed) {
+                    mask_packed16(r0 + r_off, key, r0 + r_off + rows, ?p0, ?p1, ?p2, ?p3);
+                }
+                $or {
+                    p0 = mask_rows4(p0, r0 + r_off + 0, key);
+                    p1 = mask_rows4(p1, r0 + r_off + 4, key);
+                    p2 = mask_rows4(p2, r0 + r_off + 8, key);
+                    p3 = mask_rows4(p3, r0 + r_off + 12, key);
+                }
             }
 
             if (do_dv) {
@@ -776,10 +858,15 @@ pub fun coop_dkv_64[Left, Right, Sum, Elem, Mode]() {
                 var ds2: f32x4 = p2 * (read_sp4(sr_off + 8) - read_dl4(r_off + 8));
                 var ds3: f32x4 = p3 * (read_sp4(sr_off + 12) - read_dl4(r_off + 12));
                 if (!full) {
-                    ds0 = mask_rows4(ds0, r0 + r_off + 0, key);
-                    ds1 = mask_rows4(ds1, r0 + r_off + 4, key);
-                    ds2 = mask_rows4(ds2, r0 + r_off + 8, key);
-                    ds3 = mask_rows4(ds3, r0 + r_off + 12, key);
+                    $if ($type_of(mode) == Packed) {
+                        mask_packed16(r0 + r_off, key, r0 + r_off + rows, ?ds0, ?ds1, ?ds2, ?ds3);
+                    }
+                    $or {
+                        ds0 = mask_rows4(ds0, r0 + r_off + 0, key);
+                        ds1 = mask_rows4(ds1, r0 + r_off + 4, key);
+                        ds2 = mask_rows4(ds2, r0 + r_off + 8, key);
+                        ds3 = mask_rows4(ds3, r0 + r_off + 12, key);
+                    }
                 }
 
                 var hw0: u32 = 0;
@@ -893,7 +980,7 @@ pub fun coop_dkv_64[Left, Right, Sum, Elem, Mode]() {
 #[relax("float-contract")]
 pub fun coop_dq_64[Left, Right, Sum, Elem, Mode]() {
     var mode: Mode;
-    $if ($type_of(mode) == Biased) {
+    $if ($type_of(mode) != Plain) {
         val tile: u32x2 = across_heads();
         val r0:   u32   = (C.groups[0] - 1 - tile[0]) * BR;
         val h:    u32   = tile[1];
@@ -983,6 +1070,13 @@ pub fun coop_dq_64[Left, Right, Sum, Elem, Mode]() {
     }
 
     var kc: u32 = 0;
+    $if ($type_of(mode) == Packed) {
+        # the first row gives the earliest key tile for the entire workgroup
+        val starts: u32 = p.bias + b * p.bias0 + h * p.bias1;
+        kc = C.bias_buf.values[starts + r0] & ~31u32;
+        var start: u32 = 0;
+        if (r_ok) { start = C.bias_buf.values[starts + row]; }
+    }
     for (kc < max_vis) {
         $if ($type_of(mode) == Biased) {
             # keep tile active if any visible (row, key) has non-(-inf) bias or NaN lse;
@@ -1026,11 +1120,16 @@ pub fun coop_dq_64[Left, Right, Sum, Elem, Mode]() {
         store_sh[Sum](?sh_sp[s_base + 16], s1, ROWS, st_f32);
         C.sdpa_barrier();
 
-        val full: u1 = r_ok && kc + col_off + 16 <= vis;
-        var p0:   f32x4;
-        var p1:   f32x4;
-        var p2:   f32x4;
-        var p3:   f32x4;
+        $if ($type_of(mode) == Packed) {
+            val full: u1 = start <= kc + col_off && kc + col_off + 16 <= vis;
+        }
+        $or {
+            val full: u1 = r_ok && kc + col_off + 16 <= vis;
+        }
+        var p0: f32x4;
+        var p1: f32x4;
+        var p2: f32x4;
+        var p3: f32x4;
         $if ($type_of(mode) == Biased) {
             if (lse_nan) {
                 p0 = qn4;
@@ -1080,10 +1179,15 @@ pub fun coop_dq_64[Left, Right, Sum, Elem, Mode]() {
             }
         }
         if (!full) {
-            p0 = mask_cols4(p0, r_ok, kc + col_off + 0, vis);
-            p1 = mask_cols4(p1, r_ok, kc + col_off + 4, vis);
-            p2 = mask_cols4(p2, r_ok, kc + col_off + 8, vis);
-            p3 = mask_cols4(p3, r_ok, kc + col_off + 12, vis);
+            $if ($type_of(mode) == Packed) {
+                mask_packed16(kc + col_off, start, vis, ?p0, ?p1, ?p2, ?p3);
+            }
+            $or {
+                p0 = mask_cols4(p0, r_ok, kc + col_off + 0, vis);
+                p1 = mask_cols4(p1, r_ok, kc + col_off + 4, vis);
+                p2 = mask_cols4(p2, r_ok, kc + col_off + 8, vis);
+                p3 = mask_cols4(p3, r_ok, kc + col_off + 12, vis);
+            }
         }
         C.sdpa_barrier();
 
@@ -1111,10 +1215,15 @@ pub fun coop_dq_64[Left, Right, Sum, Elem, Mode]() {
         var ds2: f32x4 = p2 * (read_sp4(sr_off + 8) - d_row4);
         var ds3: f32x4 = p3 * (read_sp4(sr_off + 12) - d_row4);
         if (!full) {
-            ds0 = mask_cols4(ds0, r_ok, kc + col_off + 0, vis);
-            ds1 = mask_cols4(ds1, r_ok, kc + col_off + 4, vis);
-            ds2 = mask_cols4(ds2, r_ok, kc + col_off + 8, vis);
-            ds3 = mask_cols4(ds3, r_ok, kc + col_off + 12, vis);
+            $if ($type_of(mode) == Packed) {
+                mask_packed16(kc + col_off, start, vis, ?ds0, ?ds1, ?ds2, ?ds3);
+            }
+            $or {
+                ds0 = mask_cols4(ds0, r_ok, kc + col_off + 0, vis);
+                ds1 = mask_cols4(ds1, r_ok, kc + col_off + 4, vis);
+                ds2 = mask_cols4(ds2, r_ok, kc + col_off + 8, vis);
+                ds3 = mask_cols4(ds3, r_ok, kc + col_off + 12, vis);
+            }
         }
 
         var hw0: u32 = 0;

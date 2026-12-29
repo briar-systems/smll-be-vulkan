@@ -17,6 +17,7 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | Functions | |
 | :--- | :--- |
 | [`biased`](#biased) | whether the compiled pipeline adds a broadcastable additive attention bias |
+| [`packed`](#packed) | whether the compiled pipeline reads packed document starts |
 | [`is_nan`](#is_nan) | bit-exact NaN test safe under relaxed float-contract compilation |
 | [`max_score`](#max_score) | score maximum propagating NaN when biased, using GLSL NMax otherwise |
 | [`any_nan4`](#any_nan4) | whether any lane of v is NaN |
@@ -30,7 +31,9 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | [`bias_any4`](#bias_any4) | whether any visible key in [key0..key0+3] has a bias bit pattern other than -inf |
 | [`sdpa_store`](#sdpa_store) | scale, optional blend, and store one f32 value to output element i |
 | [`sdpa_store_pair`](#sdpa_store_pair) | store two neighbouring outputs starting at even index i for 16-bit outputs or any aligned pair |
-| [`row_visible`](#row_visible) | visible key prefix count for query row r |
+| [`row_start`](#row_start) | first visible key, zero for plain and additive attention or padded rows |
+| [`mask4`](#mask4) | mask four scores or weights outside the visible interval |
+| [`row_visible`](#row_visible) | exclusive causal upper bound for query row r |
 | [`sdpa_store_lse`](#sdpa_store_lse) | store natural-log log-sum-exp for one query row when SDPA_SAVE_LSE is requested |
 
 ---
@@ -60,10 +63,10 @@ Uses types from [`smll_be_vk.layout`](layout.md).
 | `y_buf` | `Words` |  |  |
 | `y_quads` | `Quads` |  |  |
 | `scratch_buf` | `Words` |  | split-K partial accumulator scratch buffer |
-| `bias_buf` | `Words` |  | optional broadcastable additive attention bias |
+| `bias_buf` | `Words` |  | optional broadcastable additive attention bias or packed document starts |
 | `bias_quads` | `Quads` |  |  |
 | `p` | `smll_be_vk.layout.Sdpa` |  |  |
-| `has_bias` | `u32` | `0` |  |
+| `bias_mode` | `u32` | `L.SDPA_PLAIN` | 0 plain, 1 additive bias, 2 packed causal documents |
 | `group` | `u32x3` |  |  |
 | `groups` | `u32x3` |  |  |
 | `lane` | `u32` |  |  |
@@ -111,6 +114,16 @@ pub fun biased() u1
 ```
 
 whether the compiled pipeline adds a broadcastable additive attention bias
+
+### packed
+
+```mach
+#[inline("always")]
+#[relax("float-contract")]
+pub fun packed() u1
+```
+
+whether the compiled pipeline reads packed document starts
 
 ### is_nan
 
@@ -238,6 +251,41 @@ pub fun sdpa_store_pair(i: u32, first: f32, second: f32)
 
 store two neighbouring outputs starting at even index i for 16-bit outputs or any aligned pair
 
+### row_start
+
+```mach
+#[inline("always")]
+#[relax("float-contract")]
+pub fun row_start(b: u32, h: u32, row: u32) u32
+```
+
+first visible key, zero for plain and additive attention or padded rows
+
+| Parameter | |
+| :--- | :--- |
+| `b` | batch index |
+| `h` | query head index |
+| `row` | query row index |
+| **returns** | document start in key coordinates |
+
+### mask4
+
+```mach
+#[inline("always")]
+#[relax("float-contract")]
+pub fun mask4(v: f32x4, col: u32, span: u32, fill: f32) f32x4
+```
+
+mask four scores or weights outside the visible interval
+
+| Parameter | |
+| :--- | :--- |
+| `v` | scores or weights in key order |
+| `col` | first key minus the row start, wrapping unsigned for earlier keys |
+| `span` | visible key count from the row start |
+| `fill` | negative infinity for scores, zero for weights |
+| **returns** | lanes with relative index below span, fill elsewhere |
+
 ### row_visible
 
 ```mach
@@ -246,7 +294,7 @@ store two neighbouring outputs starting at even index i for 16-bit outputs or an
 pub fun row_visible(row: u32) u32
 ```
 
-visible key prefix count for query row r
+exclusive causal upper bound for query row r
 
 ### sdpa_store_lse
 

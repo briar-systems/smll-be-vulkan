@@ -78,7 +78,7 @@ pub var out1_buf:   Words;
 #[gpu.storage(0, 6)]
 pub var out1_quads: Quads;
 
-# optional broadcastable additive attention bias
+# optional broadcastable additive attention bias or packed document starts
 #[gpu.storage(0, 7, "readonly")]
 pub var bias_buf:   Words;
 #[gpu.storage(0, 7, "readonly")]

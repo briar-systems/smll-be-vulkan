@@ -14,6 +14,7 @@ Source: [`src/matrix/sdpa_grad_block.mach`](../../../src/matrix/sdpa_grad_block.
 | :--- | :--- | :--- |
 | [`Plain`](#plain) | `rec` |  |
 | [`Biased`](#biased) | `rec` |  |
+| [`Packed`](#packed) | `rec` | causal self-attention with one u32 document start per query row at binding 7 |
 
 | Functions | |
 | :--- | :--- |
@@ -45,6 +46,23 @@ pub rec Biased {
     pad: u8;
 }
 ```
+
+### Packed
+
+```mach
+pub rec Packed {
+    pad: u8;
+}
+```
+
+causal self-attention with one u32 document start per query row at binding 7
+
+rows and keys coincide, visible is one and the row and key strides are one and zero.
+starts repeat or advance to the current row, so key k sees rows from k up to the next start
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `pad` | `u8` | unused mode marker |
 
 ## Functions
 

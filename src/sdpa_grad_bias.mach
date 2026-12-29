@@ -8,26 +8,26 @@ use T: smll_be_vk.sdpa_grad_tile;
 #[gpu.stage("compute")]
 #[gpu.workgroup(256, 1, 1)]
 pub fun dkv_single() {
-    T.dkv_run(1, 1);
+    T.dkv_run(1, T.BIASED);
 }
 
 #[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(256, 1, 1)]
 pub fun dkv_mixed() {
-    T.dkv_run(0, 1);
+    T.dkv_run(0, T.BIASED);
 }
 
 #[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(256, 1, 1)]
 pub fun dq_single() {
-    T.dq_run(1, 1);
+    T.dq_run(1, T.BIASED);
 }
 
 #[relax("float-contract")]
 #[gpu.stage("compute")]
 #[gpu.workgroup(256, 1, 1)]
 pub fun dq_mixed() {
-    T.dq_run(0, 1);
+    T.dq_run(0, T.BIASED);
 }
