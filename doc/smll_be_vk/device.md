@@ -9,13 +9,15 @@ Source: [`src/device.mach`](../../src/device.mach)
 | Type | | |
 | :--- | :--- | :--- |
 | [`Config`](#config) | `rec` | options for Vulkan devices opened through a driver |
-| [`Program`](#program) | `rec` | compiled custom compute shader program description |
+| [`Capabilities`](#capabilities) | `rec` | enabled compute features, independent of which built-in matrix kernels can run |
+| [`Program`](#program) | `rec` | custom compute shader and optional pipeline settings, borrowed only through compile |
 
 | Functions | |
 | :--- | :--- |
 | [`driver`](#driver) | expose the Vulkan adapters accessible through the supplied loader |
 | [`configured`](#configured) | expose the Vulkan adapters accessible through the supplied options |
 | [`cache`](#cache) | serialize the device's Vulkan pipeline cache into out |
+| [`capabilities`](#capabilities-1) | read the features enabled at open without querying the driver or borrowing device state |
 | [`compile`](#compile) | compile a custom SPIR-V compute pipeline on d, reusing its pipeline cache |
 
 ---
@@ -45,34 +47,79 @@ damaged file is ignored without error.
 | `cache` | `*u8` | cached pipeline bytes from an earlier run, nil for none |
 | `bytes` | `usize` | length of cache in bytes, zero for none |
 
+### Capabilities
+
+```mach
+pub rec Capabilities {
+    lanes:                 u32;
+    native_lanes:          u32;
+    min_subgroup:          u32;
+    max_subgroup:          u32;
+    subgroup_size_control: u1;
+    shader_float16:        u1;
+    shader_int8:           u1;
+    storage_buffer_8bit:   u1;
+    coop_half_16x16x16:    u1;
+    coop_bfloat_16x16x16:  u1;
+    coop_int8_16x16x16:    u1;
+}
+```
+
+enabled compute features, independent of which built-in matrix kernels can run
+
+matrix flags describe non-saturating subgroup operations with equal input types.
+they do not imply support for storing those types in buffers.
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `lanes` | `u32` | preferred subgroup size, 32 on wide devices that can request it, otherwise native |
+| `native_lanes` | `u32` | device subgroupSize, zero if unknown |
+| `min_subgroup` | `u32` | smallest required compute subgroup size, zero without control |
+| `max_subgroup` | `u32` | largest required compute subgroup size, zero without control |
+| `subgroup_size_control` | `u1` | required subgroup sizes enabled for compute |
+| `shader_float16` | `u1` | shaderFloat16 arithmetic |
+| `shader_int8` | `u1` | shaderInt8 arithmetic |
+| `storage_buffer_8bit` | `u1` | storageBuffer8BitAccess, independent of shaderInt8 |
+| `coop_half_16x16x16` | `u1` | half inputs with single accumulator and result |
+| `coop_bfloat_16x16x16` | `u1` | bfloat inputs with single accumulator and result |
+| `coop_int8_16x16x16` | `u1` | signed 8-bit inputs with signed 32-bit accumulator and result |
+
 ### Program
 
 ```mach
 pub rec Program {
-    code:      *u8;
-    bytes:     usize;
-    entry:     *u8;
-    bindings:  usize;
-    param_len: usize;
+    code:                   *u8;
+    bytes:                  usize;
+    entry:                  *u8;
+    bindings:               usize;
+    param_len:              usize;
+    required_subgroup_size: u32;
+    spec_map:               *vk.lib.vk.SpecializationMapEntry;
+    spec_count:             u32;
+    spec_data:              ptr;
+    spec_bytes:             usize;
 }
 ```
 
-compiled custom compute shader program description
+custom compute shader and optional pipeline settings, borrowed only through compile
 
-code must be 4-byte aligned (use #[align(4)] on embedded [_]u8), start with
-SPIR-V magic 0x07230203, and have a non-zero byte length that is a multiple of
-four. shaders must target Vulkan 1.1 with no optional device features,
-matching how the device is opened. bindings maps to consecutive STORAGE_BUFFER
-descriptors 0..bindings-1 in set 0, and param_len maps to a single COMPUTE_BIT
-push-constant range at offset 0.
+target Vulkan 1.1 for portability and check capabilities before using optional
+features. omit all four spec fields for shader defaults. otherwise provide
+unique constantIDs with nonempty byte ranges inside spec_data. the caller
+must match shader types and respect workgroup limits after specialization.
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `code` | `*u8` | 4-byte aligned SPIR-V bytecode bytes |
+| `code` | `*u8` | 4-byte aligned SPIR-V starting with 0x07230203, use #[align(4)] on embedded bytes |
 | `bytes` | `usize` | byte length of code, non-zero multiple of 4 |
 | `entry` | `*u8` | NUL-terminated compute entry point name |
-| `bindings` | `usize` | number of consecutive storage buffer bindings in descriptor set 0 |
-| `param_len` | `usize` | push-constant block length in bytes, multiple of 4 |
+| `bindings` | `usize` | number of consecutive storage buffer bindings from binding 0 in set 0 |
+| `param_len` | `usize` | push-constant byte length at offset 0, multiple of 4 |
+| `required_subgroup_size` | `u32` | zero for no request, otherwise a power of two in the enabled compute range |
+| `spec_map` | `*vk.lib.vk.SpecializationMapEntry` | array of Vulkan specialization map entries |
+| `spec_count` | `u32` | number of entries in spec_map |
+| `spec_data` | `ptr` | bytes addressed by the map entries |
+| `spec_bytes` | `usize` | byte length of spec_data |
 
 ## Functions
 
@@ -125,6 +172,19 @@ another backend, or one whose driver refused to create a pipeline cache.
 | `out` | byte vector receiving the cache envelope and payload |
 | **returns** | one when the serialized cache was appended, zero otherwise |
 
+### capabilities
+
+```mach
+pub fun capabilities(d: *smll.backend.Device) Capabilities
+```
+
+read the features enabled at open without querying the driver or borrowing device state
+
+| Parameter | |
+| :--- | :--- |
+| `d` | Vulkan device opened through driver or configured |
+| **returns** | snapshot by value, all zero for nil, closed or foreign devices |
+
 ### compile
 
 ```mach
@@ -139,7 +199,7 @@ releases the returned kernel. leaves @out untouched on error.
 | Parameter | |
 | :--- | :--- |
 | `d` | Vulkan device opened through driver or configured |
-| `program` | SPIR-V bytecode, entry point, binding count and push-constant length |
+| `program` | shader, layout and optional subgroup size and specialization constants |
 | `out` | receives the compiled kernel on success |
 | **returns** | one on success, zero otherwise |
 
