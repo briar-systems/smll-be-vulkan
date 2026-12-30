@@ -9,6 +9,16 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-29
+
+### Added
+
+- Custom kernels can query the opened device's subgroup stage and operation masks, maximum subgroups per compute workgroup and full-subgroup support. Set `Program.require_full_subgroups` independently of `required_subgroup_size`. The caller checks workgroup dimensions after specialization ([#120](https://github.com/briar-systems/smll-be-vulkan/issues/120)).
+
+### Changed
+
+- Small cooperative matrix products with aligned row-major inputs can prefetch the next tile into registers on 32-lane subgroups. The backend chooses the same kernels as before ([#103](https://github.com/briar-systems/smll-be-vulkan/issues/103)).
+
 ## [0.20.2] - 2026-12-29
 
 ### Fixed
