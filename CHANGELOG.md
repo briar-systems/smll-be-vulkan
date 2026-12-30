@@ -9,6 +9,16 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-30
+
+### Added
+
+- Vulkan now selects the largest value and its index with `argmax` or the top 1 to 256 pairs with `topk` for `single`, `half` and `bfloat`. Ties prefer the lower index and NaNs sort last. For 16 rows of 49,152 `half` scores, reading back the winners takes 96 bytes instead of 1,572,864. Unbounded top-p sampling still reads the full scores ([#50](https://github.com/briar-systems/smll-be-vulkan/issues/50)).
+
+### Changed
+
+- The backend now requires SMLL 0.21.x or 0.22.x for the selection commands. Projects on SMLL 0.18.x through 0.20.x can keep using smll-be-vulkan 0.21.2.
+
 ## [0.21.2] - 2026-12-30
 
 ### Fixed
