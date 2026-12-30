@@ -618,6 +618,7 @@ fun topk($code: u32, $is_merge: u1, $cap: u32) {
             i3 = offer_one(cap, v3, i3, thresh_v, thresh_i);
             barrier();
         }
+        barrier();
         wave = wave + 4 * L.THREADS;
     }
 

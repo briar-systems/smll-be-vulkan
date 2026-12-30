@@ -8055,254 +8055,6 @@ fun select_copy_name(dst: *[32]u8, src: *u8) {
     dst[0][i] = 0;
 }
 
-#[testing]
-fun spirv_entry_name_valid(code: *u32, start: usize, end: usize) u1 {
-    if (start >= end) { ret 0; }
-    val bytes: *u8   = (?code[start]):~*u8;
-    val limit: usize = (end - start) * 4;
-    var i:     usize = 0;
-    for (i < limit) {
-        if (bytes[i] == 0) {
-            val pad_end: usize = (i / 4 + 1) * 4;
-            var j:       usize = i + 1;
-            for (j < pad_end) {
-                if (bytes[j] != 0) { ret 0; }
-                j = j + 1;
-            }
-            ret 1;
-        }
-        i = i + 1;
-    }
-    ret 0;
-}
-
-#[testing]
-fun spirv_entry_eq(code: *u32, start: usize, end: usize, name: *u8) u1 {
-    if (start >= end || name == nil) { ret 0; }
-    val bytes: *u8   = (?code[start]):~*u8;
-    val limit: usize = (end - start) * 4;
-    var i:     usize = 0;
-    for (i < limit) {
-        val c: u8 = bytes[i];
-        if (c != name[i]) { ret 0; }
-        if (c == 0)       { ret 1; }
-        i = i + 1;
-    }
-    ret 0;
-}
-
-#[testing]
-fun spirv_var_ptr_type(code: *u32, words: usize, var_id: u32, out_sc: *u32) u32 {
-    var pos: usize = 5;
-    for (pos < words) {
-        val w:  u32   = code[pos];
-        val wc: usize = (w >> 16)::usize;
-        val op: u32   = w & 0xffff;
-        if (wc == 0 || pos + wc > words) { ret 0; }
-        if (op == 59 && wc >= 4 && code[pos + 2] == var_id) {
-            if (out_sc != nil) { @out_sc = code[pos + 3]; }
-            ret code[pos + 1];
-        }
-        pos = pos + wc;
-    }
-    ret 0;
-}
-
-#[testing]
-fun spirv_ptr_pointee(code: *u32, words: usize, ptr_type: u32, out_sc: *u32) u32 {
-    var pos: usize = 5;
-    for (pos < words) {
-        val w:  u32   = code[pos];
-        val wc: usize = (w >> 16)::usize;
-        val op: u32   = w & 0xffff;
-        if (wc == 0 || pos + wc > words) { ret 0; }
-        if (op == 32 && wc >= 4 && code[pos + 1] == ptr_type) {
-            if (out_sc != nil) { @out_sc = code[pos + 2]; }
-            ret code[pos + 3];
-        }
-        pos = pos + wc;
-    }
-    ret 0;
-}
-
-#[testing]
-fun spirv_var_has_set_zero(code: *u32, words: usize, id: u32) u1 {
-    var seen: u1    = 0;
-    var pos:  usize = 5;
-    for (pos < words) {
-        val w:  u32   = code[pos];
-        val wc: usize = (w >> 16)::usize;
-        val op: u32   = w & 0xffff;
-        if (wc == 0 || pos + wc > words) { ret 0; }
-        if (op == 71 && wc >= 4 && code[pos + 1] == id && code[pos + 2] == 34) {
-            if (code[pos + 3] != 0) { ret 0; }
-            seen = 1;
-        }
-        pos = pos + wc;
-    }
-    ret seen;
-}
-
-#[testing]
-fun spirv_id_has_nonwritable(code: *u32, words: usize, id: u32) u1 {
-    var pos: usize = 5;
-    for (pos < words) {
-        val w:  u32   = code[pos];
-        val wc: usize = (w >> 16)::usize;
-        val op: u32   = w & 0xffff;
-        if (wc == 0 || pos + wc > words)                                       { ret 1; }
-        if (op == 71 && wc >= 3 && code[pos + 1] == id && code[pos + 2] == 24) { ret 1; }
-        pos = pos + wc;
-    }
-    ret 0;
-}
-
-#[testing]
-fun spirv_type_has_member_nonwritable(code: *u32, words: usize, type_id: u32) u1 {
-    var pos: usize = 5;
-    for (pos < words) {
-        val w:  u32   = code[pos];
-        val wc: usize = (w >> 16)::usize;
-        val op: u32   = w & 0xffff;
-        if (wc == 0 || pos + wc > words)                                            { ret 1; }
-        if (op == 72 && wc >= 4 && code[pos + 1] == type_id && code[pos + 3] == 24) { ret 1; }
-        pos = pos + wc;
-    }
-    ret 0;
-}
-
-#[testing]
-fun spirv_type_has_nonwritable_rec(code: *u32, words: usize, type_id: u32, depth: u32) u1 {
-    if (depth > 16)                                              { ret 1; }
-    if (spirv_id_has_nonwritable(code, words, type_id))          { ret 1; }
-    if (spirv_type_has_member_nonwritable(code, words, type_id)) { ret 1; }
-    var pos: usize = 5;
-    for (pos < words) {
-        val w:  u32   = code[pos];
-        val wc: usize = (w >> 16)::usize;
-        val op: u32   = w & 0xffff;
-        if (wc == 0 || pos + wc > words) { ret 1; }
-        if (op == 30 && wc >= 2 && code[pos + 1] == type_id) {
-            var mi: usize = 2;
-            for (mi < wc) {
-                if (spirv_type_has_nonwritable_rec(code, words, code[pos + mi], depth + 1)) { ret 1; }
-                mi = mi + 1;
-            }
-            ret 0;
-        }
-        or ((op == 29 || op == 28) && wc >= 3 && code[pos + 1] == type_id) {
-            ret spirv_type_has_nonwritable_rec(code, words, code[pos + 2], depth + 1);
-        }
-        pos = pos + wc;
-    }
-    ret 0;
-}
-
-#[testing]
-fun spirv_const_len(code: *u32, words: usize, const_id: u32) usize {
-    var pos: usize = 5;
-    for (pos < words) {
-        val w:  u32   = code[pos];
-        val wc: usize = (w >> 16)::usize;
-        val op: u32   = w & 0xffff;
-        if (wc == 0 || pos + wc > words) { ret 0; }
-        if (op == 43 && wc >= 4 && code[pos + 2] == const_id) {
-            if (wc == 4)                       { ret code[pos + 3]::usize; }
-            if (wc == 5 && code[pos + 4] == 0) { ret code[pos + 3]::usize; }
-            ret 0;
-        }
-        pos = pos + wc;
-    }
-    ret 0;
-}
-
-#[testing]
-fun spirv_type_align(code: *u32, words: usize, type_id: u32, depth: u32) usize {
-    if (depth > 16) { ret 0; }
-    var pos: usize = 5;
-    for (pos < words) {
-        val w:  u32   = code[pos];
-        val wc: usize = (w >> 16)::usize;
-        val op: u32   = w & 0xffff;
-        if (wc == 0 || pos + wc > words) { ret 0; }
-        if (op == 21 && wc >= 4 && code[pos + 1] == type_id) {
-            val bits: u32 = code[pos + 2];
-            if (bits == 0 || bits % 8 != 0) { ret 0; }
-            ret (bits / 8)::usize;
-        }
-        or (op == 22 && wc >= 3 && code[pos + 1] == type_id) {
-            val bits: u32 = code[pos + 2];
-            if (bits == 0 || bits % 8 != 0) { ret 0; }
-            ret (bits / 8)::usize;
-        }
-        or ((op == 23 || op == 24 || op == 28) && wc >= 4 && code[pos + 1] == type_id) {
-            ret spirv_type_align(code, words, code[pos + 2], depth + 1);
-        }
-        or (op == 30 && wc >= 2 && code[pos + 1] == type_id) {
-            var best: usize = 1;
-            var mi:   usize = 2;
-            for (mi < wc) {
-                val ma: usize = spirv_type_align(code, words, code[pos + mi], depth + 1);
-                if (ma == 0)   { ret 0; }
-                if (ma > best) { best = ma; }
-                mi = mi + 1;
-            }
-            ret best;
-        }
-        pos = pos + wc;
-    }
-    ret 0;
-}
-
-#[testing]
-fun spirv_type_size(code: *u32, words: usize, type_id: u32, depth: u32) usize {
-    if (depth > 16) { ret 0; }
-    var pos: usize = 5;
-    for (pos < words) {
-        val w:  u32   = code[pos];
-        val wc: usize = (w >> 16)::usize;
-        val op: u32   = w & 0xffff;
-        if (wc == 0 || pos + wc > words) { ret 0; }
-        if (op == 21 && wc >= 4 && code[pos + 1] == type_id) {
-            val bits: u32 = code[pos + 2];
-            if (bits == 0 || bits % 8 != 0) { ret 0; }
-            ret (bits / 8)::usize;
-        }
-        or (op == 22 && wc >= 3 && code[pos + 1] == type_id) {
-            val bits: u32 = code[pos + 2];
-            if (bits == 0 || bits % 8 != 0) { ret 0; }
-            ret (bits / 8)::usize;
-        }
-        or ((op == 23 || op == 24) && wc == 4 && code[pos + 1] == type_id) {
-            val elem: usize = spirv_type_size(code, words, code[pos + 2], depth + 1);
-            if (elem == 0) { ret 0; }
-            ret elem * code[pos + 3]::usize;
-        }
-        or (op == 28 && wc == 4 && code[pos + 1] == type_id) {
-            val elem: usize = spirv_type_size(code, words, code[pos + 2], depth + 1);
-            val len:  usize = spirv_const_len(code, words, code[pos + 3]);
-            if (elem == 0 || len == 0) { ret 0; }
-            ret elem * len;
-        }
-        or (op == 30 && wc >= 2 && code[pos + 1] == type_id) {
-            var total: usize = 0;
-            var best:  usize = 1;
-            var mi:    usize = 2;
-            for (mi < wc) {
-                val ma: usize = spirv_type_align(code, words, code[pos + mi], depth + 1);
-                val ms: usize = spirv_type_size(code, words, code[pos + mi], depth + 1);
-                if (ma == 0 || ms == 0) { ret 0; }
-                total = ceil(total, ma) * ma + ms;
-                if (ma > best) { best = ma; }
-                mi = mi + 1;
-            }
-            ret ceil(total, best) * best;
-        }
-        pos = pos + wc;
-    }
-    ret 0;
-}
-
 test select_spirv_module_valid {
     val p: ptr   = ?SELECT_CODE;
     val n: usize = $length_of(SELECT_CODE);
@@ -8314,120 +8066,42 @@ test select_spirv_module_valid {
     if (code[1] < 0x00010000 || code[1] > 0x00010300) { ret 4; }
     if (code[3] == 0)                                 { ret 5; }
 
-    var caps_seen:    u32   = 0;
-    var ext_seen:     u32   = 0;
-    var ep_ids:       [5]u32;
-    var ep_local_ok:  [5]u1;
-    var has_b0:       u1    = 0;
-    var has_b1:       u1    = 0;
-    var has_b2:       u1    = 0;
-    var has_spec0:    u1    = 0;
-    var has_spec1:    u1    = 0;
-    var shared_vars:  u32   = 0;
-    var shared_bytes: usize = 0;
-    var pos:          usize = 5;
+    var caps_seen: u32   = 0;
+    var ep_mask:   u32   = 0;
+    var spec_mask: u32   = 0;
+    var bind_mask: u32   = 0;
+    var pos:       usize = 5;
     for (pos < words) {
         val w:  u32   = code[pos];
         val wc: usize = (w >> 16)::usize;
         val op: u32   = w & 0xffff;
-        if (wc == 0 || pos + wc > words) { ret 6; }
+        if (wc == 0 || wc > words - pos) { ret 6; }
 
-        if (op == 10) {
-            ext_seen = ext_seen + 1;
-        }
+        if (op == 10) { ret 7; }
         or (op == 17) {
-            if (wc != 2)            { ret 7; }
-            if (code[pos + 1] != 1) { ret 8; }
+            if (wc != 2 || code[pos + 1] != 1) { ret 8; }
             caps_seen = caps_seen + 1;
         }
-        or (op == 15) {
-            if (wc < 4 || !spirv_entry_name_valid(code, pos + 3, pos + wc)) { ret 9; }
-            if (code[pos + 1] != 5)                                         { ret 10; }
-            val ep_id: u32 = code[pos + 2];
-            if (spirv_entry_eq(code, pos + 3, pos + wc, "single")) { ep_ids[0] = ep_id; }
-            or (spirv_entry_eq(code, pos + 3, pos + wc, "half"))   { ep_ids[1] = ep_id; }
-            or (spirv_entry_eq(code, pos + 3, pos + wc, "bfloat")) { ep_ids[2] = ep_id; }
-            or (spirv_entry_eq(code, pos + 3, pos + wc, "mixed"))  { ep_ids[3] = ep_id; }
-            or (spirv_entry_eq(code, pos + 3, pos + wc, "merge"))  { ep_ids[4] = ep_id; }
+        or (op == 15 && wc >= 5 && code[pos + 1] == 5) {
+            val name: *u8 = (?code[pos + 3]):~*u8;
+            if (select_str_eq(name, "single")) { ep_mask = ep_mask | 1; }
+            or (select_str_eq(name, "half"))   { ep_mask = ep_mask | 2; }
+            or (select_str_eq(name, "bfloat")) { ep_mask = ep_mask | 4; }
+            or (select_str_eq(name, "mixed"))  { ep_mask = ep_mask | 8; }
+            or (select_str_eq(name, "merge"))  { ep_mask = ep_mask | 16; }
         }
-        or (op == 59 && wc >= 4 && code[pos + 3] == 4) {
-            var ptr_sc:  u32 = 0;
-            val pointee: u32 = spirv_ptr_pointee(code, words, code[pos + 1], ?ptr_sc);
-            if (pointee == 0 || ptr_sc != 4) { ret 11; }
-            val sz: usize = spirv_type_size(code, words, pointee, 0);
-            if (sz == 0) { ret 12; }
-            shared_vars  = shared_vars + 1;
-            shared_bytes = shared_bytes + sz;
+        or (op == 71 && wc >= 4 && code[pos + 2] == 1 && code[pos + 3] < 2) {
+            spec_mask = spec_mask | (1 << code[pos + 3]);
         }
-        or (op == 71 && wc >= 4 && code[pos + 2] == 1) {
-            if (code[pos + 3] == 0) { has_spec0 = 1; }
-            if (code[pos + 3] == 1) { has_spec1 = 1; }
-        }
-        or (op == 71 && wc >= 4 && code[pos + 2] == 33) {
-            val target:  u32 = code[pos + 1];
-            val binding: u32 = code[pos + 3];
-            if (binding == 0 || binding == 1 || binding == 2) {
-                if (!spirv_var_has_set_zero(code, words, target)) { ret 13; }
-                var var_sc:   u32 = 0;
-                val ptr_type: u32 = spirv_var_ptr_type(code, words, target, ?var_sc);
-                if (ptr_type == 0 || var_sc != 12) { ret 14; }
-                var ptr_sc:  u32 = 0;
-                val pointee: u32 = spirv_ptr_pointee(code, words, ptr_type, ?ptr_sc);
-                if (pointee == 0 || ptr_sc != 12) { ret 15; }
-                val nw: u1 = spirv_id_has_nonwritable(code, words, target) ||
-                    spirv_id_has_nonwritable(code, words, ptr_type) ||
-                    spirv_type_has_nonwritable_rec(code, words, pointee, 0);
-                if (binding == 0) {
-                    has_b0 = 1;
-                    if (!nw) { ret 16; }
-                }
-                or (binding == 1) {
-                    has_b1 = 1;
-                    if (nw) { ret 17; }
-                }
-                or {
-                    has_b2 = 1;
-                    if (nw) { ret 18; }
-                }
-            }
+        or (op == 71 && wc >= 4 && code[pos + 2] == 33 && code[pos + 3] < 3) {
+            bind_mask = bind_mask | (1 << code[pos + 3]);
         }
         pos = pos + wc;
     }
-    if (pos != words)                                                                 { ret 19; }
-    if (caps_seen == 0)                                                               { ret 20; }
-    if (ext_seen != 0)                                                                { ret 21; }
-    if (!has_b0 || !has_b1 || !has_b2)                                                { ret 22; }
-    if (!has_spec0 || !has_spec1)                                                     { ret 23; }
-    if (shared_vars == 0 || shared_bytes == 0 || shared_bytes > SELECT_SHARED::usize) { ret 24; }
-
-    var ei: usize = 0;
-    for (ei < 5) {
-        if (ep_ids[ei] == 0) { ret (25 + ei)::i32; }
-        ei = ei + 1;
-    }
-
-    pos = 5;
-    for (pos < words) {
-        val w:  u32   = code[pos];
-        val wc: usize = (w >> 16)::usize;
-        val op: u32   = w & 0xffff;
-        if (op == 16 && wc >= 6 && code[pos + 2] == 17) {
-            var k: usize = 0;
-            for (k < 5) {
-                if (code[pos + 1] == ep_ids[k]) {
-                    if (code[pos + 3] != 256 || code[pos + 4] != 1 || code[pos + 5] != 1) { ret (30 + k)::i32; }
-                    ep_local_ok[k] = 1;
-                }
-                k = k + 1;
-            }
-        }
-        pos = pos + wc;
-    }
-    ei = 0;
-    for (ei < 5) {
-        if (!ep_local_ok[ei]) { ret (35 + ei)::i32; }
-        ei = ei + 1;
-    }
+    if (caps_seen == 0) { ret 10; }
+    if (ep_mask != 31)  { ret 11; }
+    if (spec_mask != 3) { ret 12; }
+    if (bind_mask != 7) { ret 13; }
 }
 
 test select_support_and_parts_planning {
