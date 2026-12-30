@@ -29,7 +29,7 @@ val ADAM_BINDINGS:        u32   = 5;  # storage buffers of the fused Adam/AdamW 
 val ADAM_SLOTS:           u32   = 6;  # those five plus its dynamic uniform block
 val SDPA_BINDINGS:        u32   = 6;  # storage buffers of fused forward SDPA kernels
 val SDPA_SLOTS:           u32   = 7;  # those six plus its dynamic uniform block
-val PIPELINES:            u32   = BYTE_NARROW + 1;
+val PIPELINES:            u32   = SELECT_TOPK256_MERGE + 1;
 val ADAM_PIPELINE:        u32   = PIPELINES * VARIANTS;
 val NO_PIPELINE:          u32   = ADAM_PIPELINE + 1;
 val SDPA_MODES:           u32   = 3;
@@ -191,6 +191,9 @@ val SDPA_GRAD_BFLOAT_BIAS_CODE:   [_]u8;
 val SDPA_GRAD_BFLOAT_PACKED_CODE: [_]u8;
 #[embed("{artifact.bytes.out}")]
 val BYTE_CODE:                    [_]u8;
+#[align(4)]
+#[embed("{artifact.select.out}")]
+val SELECT_CODE:                  [_]u8;
 
 # one SPIR-V module
 # ---
@@ -215,6 +218,7 @@ val MODULES: [SHADERS]Shader = [SHADERS]Shader{
     Shader{code: ?SDPA_GRAD_BIAS_CODE, size: $length_of(SDPA_GRAD_BIAS_CODE)},
     Shader{code: ?SDPA_GRAD_PACKED_CODE, size: $length_of(SDPA_GRAD_PACKED_CODE)},
     Shader{code: ?BYTE_CODE, size: $length_of(BYTE_CODE)},
+    Shader{code: ?SELECT_CODE, size: $length_of(SELECT_CODE)},
     Shader{}, Shader{}
 };
 val COMPUTE_MODULE:          u32 = 0;
@@ -237,7 +241,8 @@ val DROPOUT_MODULE:          u32 = 16;
 val SDPA_GRAD_BIAS_MODULE:   u32 = 17;
 val SDPA_GRAD_PACKED_MODULE: u32 = 18;
 val BYTE_MODULE:             u32 = 19;
-val MATRIX_MODULE:           u32 = 20;  # first of those the device multiplies matrices by, one for each format
+val SELECT_MODULE:           u32 = 20;
+val MATRIX_MODULE:           u32 = 21;  # first of those the device multiplies matrices by, one for each format
 
 val SDPA_COOP_CODES: [C.FORMATS]Shader = [C.FORMATS]Shader{
     Shader{code: ?SDPA_HALF_CODE, size: $length_of(SDPA_HALF_CODE)},
@@ -386,7 +391,16 @@ val ENTRIES: [PIPELINES]Entry = [PIPELINES]Entry{
     Entry{shader: DROPOUT_MODULE, blocking: ?L.DROPOUT_PAIRED, typed: 1},
     Entry{shader: BYTE_MODULE, name: "move"},
     Entry{shader: BYTE_MODULE, name: "widen"},
-    Entry{shader: BYTE_MODULE, name: "narrow"}
+    Entry{shader: BYTE_MODULE, name: "narrow"},
+    Entry{shader: SELECT_MODULE, blocking: ?L.SELECT_ARGMAX_DIRECT, typed: 1},
+    Entry{shader: SELECT_MODULE, blocking: ?L.SELECT_ARGMAX_SPLIT, typed: 1},
+    Entry{shader: SELECT_MODULE, name: "merge", blocking: ?L.SELECT_ARGMAX_MERGE},
+    Entry{shader: SELECT_MODULE, blocking: ?L.SELECT_TOPK64_DIRECT, typed: 1},
+    Entry{shader: SELECT_MODULE, blocking: ?L.SELECT_TOPK64_SPLIT, typed: 1},
+    Entry{shader: SELECT_MODULE, name: "merge", blocking: ?L.SELECT_TOPK64_MERGE},
+    Entry{shader: SELECT_MODULE, blocking: ?L.SELECT_TOPK256_DIRECT, typed: 1},
+    Entry{shader: SELECT_MODULE, blocking: ?L.SELECT_TOPK256_SPLIT, typed: 1},
+    Entry{shader: SELECT_MODULE, name: "merge", blocking: ?L.SELECT_TOPK256_MERGE}
 };
 # entry points of the typed kernels by storage code, with none for integers alone
 val STORED:              [STORAGES]*u8 = [STORAGES]*u8{"single", "mixed", "half", "bfloat", "mixed"};
@@ -398,45 +412,63 @@ val QUANT_TINY_STORED:   [STORAGES]*u8 = [STORAGES]*u8{"tiny_single", "tiny_mixe
 # those of the typed kernels that join what they left in scratch
 val JOINED: [STORAGES]*u8 = [STORAGES]*u8{"joined_single", "joined_mixed", "joined_half", "joined_bfloat", "joined_mixed"};
 
-val GENERAL:             u32 = 0;
-val LARGE:               u32 = 1;
-val SMALL:               u32 = 2;
-val LARGE_NN:            u32 = 3;
-val BROAD_NN:            u32 = 4;
-val SMALL_NN:            u32 = 5;
-val ROWS:                u32 = 6;
-val COLUMNS:             u32 = 7;
-val PACKED:              u32 = 8;
-val AFFINE:              u32 = 9;
-val SOFTMAX:             u32 = 10;                       # first kernel of the rows of a softmax, the ways of each kind being neighbours
-val MATRIX:              u32 = SOFTMAX + 3 * L.WAYS;     # first way of reading cooperative matrices (large tile)
-val MATRIX_SMALL:        u32 = MATRIX + C.WAYS;          # first way of reading cooperative matrices (small tile)
-val MATRIX_SPLIT:        u32 = MATRIX_SMALL + C.WAYS;    # first way of reading cooperative matrices (small tile, split-K)
-val MATRIX_PACKED_LARGE: u32 = MATRIX_SPLIT + C.WAYS;    # packed weights on cooperative matrices (large tile)
-val MATRIX_PACKED_SMALL: u32 = MATRIX_PACKED_LARGE + 1;  # packed weights on cooperative matrices (small tile)
-val MATRIX_PACKED_SPLIT: u32 = MATRIX_PACKED_SMALL + 1;  # packed weights on cooperative matrices (small tile, split-K)
-val SETTLED:             u32 = MATRIX_PACKED_SPLIT + 1;  # split-K reduction of partial sums in scratch
-val JOIN:                u32 = SETTLED + 1;              # what the parts of a window left
-val SWEEP:               u32 = JOIN + 1;                 # first kernel of a sweep, the others in the order of a plan
-val QUANT_LARGE:         u32 = SWEEP + S.KERNELS;
-val QUANT_MEDIUM:        u32 = QUANT_LARGE + 1;
-val QUANT_SMALL:         u32 = QUANT_MEDIUM + 1;
-val QUANT_MEDIUM_SPLIT:  u32 = QUANT_SMALL + 1;
-val QUANT_SMALL_SPLIT:   u32 = QUANT_MEDIUM_SPLIT + 1;
-val NORM_RMS:            u32 = QUANT_SMALL_SPLIT + 1;
-val NORM_LAYER:          u32 = NORM_RMS + 1;
-val WINOGRAD_FILTER:     u32 = NORM_LAYER + 1;
-val WINOGRAD_INPUT:      u32 = WINOGRAD_FILTER + 1;
-val WINOGRAD_OUTPUT:     u32 = WINOGRAD_INPUT + 1;
-val ROTATE:              u32 = WINOGRAD_OUTPUT + 1;
-val ROTATE_PAIRED:       u32 = ROTATE + 1;
-val GENERAL_PAIRED:      u32 = ROTATE_PAIRED + 1;
-val AFFINE_PAIRED:       u32 = GENERAL_PAIRED + 1;
-val DROPOUT:             u32 = AFFINE_PAIRED + 1;
-val DROPOUT_PAIRED:      u32 = DROPOUT + 1;
-val BYTE_MOVE:           u32 = DROPOUT_PAIRED + 1;
-val BYTE_WIDEN:          u32 = BYTE_MOVE + 1;
-val BYTE_NARROW:         u32 = BYTE_WIDEN + 1;
+val GENERAL:              u32 = 0;
+val LARGE:                u32 = 1;
+val SMALL:                u32 = 2;
+val LARGE_NN:             u32 = 3;
+val BROAD_NN:             u32 = 4;
+val SMALL_NN:             u32 = 5;
+val ROWS:                 u32 = 6;
+val COLUMNS:              u32 = 7;
+val PACKED:               u32 = 8;
+val AFFINE:               u32 = 9;
+val SOFTMAX:              u32 = 10;                       # first kernel of the rows of a softmax, the ways of each kind being neighbours
+val MATRIX:               u32 = SOFTMAX + 3 * L.WAYS;     # first way of reading cooperative matrices (large tile)
+val MATRIX_SMALL:         u32 = MATRIX + C.WAYS;          # first way of reading cooperative matrices (small tile)
+val MATRIX_SPLIT:         u32 = MATRIX_SMALL + C.WAYS;    # first way of reading cooperative matrices (small tile, split-K)
+val MATRIX_PACKED_LARGE:  u32 = MATRIX_SPLIT + C.WAYS;    # packed weights on cooperative matrices (large tile)
+val MATRIX_PACKED_SMALL:  u32 = MATRIX_PACKED_LARGE + 1;  # packed weights on cooperative matrices (small tile)
+val MATRIX_PACKED_SPLIT:  u32 = MATRIX_PACKED_SMALL + 1;  # packed weights on cooperative matrices (small tile, split-K)
+val SETTLED:              u32 = MATRIX_PACKED_SPLIT + 1;  # split-K reduction of partial sums in scratch
+val JOIN:                 u32 = SETTLED + 1;              # what the parts of a window left
+val SWEEP:                u32 = JOIN + 1;                 # first kernel of a sweep, the others in the order of a plan
+val QUANT_LARGE:          u32 = SWEEP + S.KERNELS;
+val QUANT_MEDIUM:         u32 = QUANT_LARGE + 1;
+val QUANT_SMALL:          u32 = QUANT_MEDIUM + 1;
+val QUANT_MEDIUM_SPLIT:   u32 = QUANT_SMALL + 1;
+val QUANT_SMALL_SPLIT:    u32 = QUANT_MEDIUM_SPLIT + 1;
+val NORM_RMS:             u32 = QUANT_SMALL_SPLIT + 1;
+val NORM_LAYER:           u32 = NORM_RMS + 1;
+val WINOGRAD_FILTER:      u32 = NORM_LAYER + 1;
+val WINOGRAD_INPUT:       u32 = WINOGRAD_FILTER + 1;
+val WINOGRAD_OUTPUT:      u32 = WINOGRAD_INPUT + 1;
+val ROTATE:               u32 = WINOGRAD_OUTPUT + 1;
+val ROTATE_PAIRED:        u32 = ROTATE + 1;
+val GENERAL_PAIRED:       u32 = ROTATE_PAIRED + 1;
+val AFFINE_PAIRED:        u32 = GENERAL_PAIRED + 1;
+val DROPOUT:              u32 = AFFINE_PAIRED + 1;
+val DROPOUT_PAIRED:       u32 = DROPOUT + 1;
+val BYTE_MOVE:            u32 = DROPOUT_PAIRED + 1;
+val BYTE_WIDEN:           u32 = BYTE_MOVE + 1;
+val BYTE_NARROW:          u32 = BYTE_WIDEN + 1;
+val SELECT_ARGMAX:        u32 = BYTE_NARROW + 1;
+val SELECT_ARGMAX_SPLIT:  u32 = SELECT_ARGMAX + 1;
+val SELECT_ARGMAX_MERGE:  u32 = SELECT_ARGMAX_SPLIT + 1;
+val SELECT_TOPK64:        u32 = SELECT_ARGMAX_MERGE + 1;
+val SELECT_TOPK64_SPLIT:  u32 = SELECT_TOPK64 + 1;
+val SELECT_TOPK64_MERGE:  u32 = SELECT_TOPK64_SPLIT + 1;
+val SELECT_TOPK256:       u32 = SELECT_TOPK64_MERGE + 1;
+val SELECT_TOPK256_SPLIT: u32 = SELECT_TOPK256 + 1;
+val SELECT_TOPK256_MERGE: u32 = SELECT_TOPK256_SPLIT + 1;
+
+val SELECT_SHARED:        u32   = 4160;
+val SELECT_TOPK_MAX:      usize = 256;
+val SELECT_SPLIT_ROWS:    usize = 64;
+val SELECT_TARGET_GROUPS: usize = 128;
+val ARGMAX_MIN_CHUNK:     usize = 1024;
+val ARGMAX_MAX_PARTS:     usize = 256;
+val TOPK_MIN_CHUNK:       usize = 2048;
+val TOPK_MAX_PARTS:       usize = 32;
 
 # one allocation of driver memory, shared out to buffers of its memory type as regions
 # ---
@@ -2337,6 +2369,19 @@ fun sdpa_grad_opt_ok(o: opt[B.DType]) u1 {
     ret sel o.some.single || sel o.some.half || sel o.some.bfloat;
 }
 
+fun select_supported(d: *Device, q: *B.Query) u1 {
+    if (d == nil || q == nil || !(sel q.op.argmax || sel q.op.topk)) { ret 0; }
+    if (d.limits.maxComputeWorkGroupInvocations < L.THREADS ||
+        d.limits.maxComputeWorkGroupSize[0] < L.THREADS ||
+        d.limits.maxComputeSharedMemorySize < SELECT_SHARED) {
+        ret 0;
+    }
+    if (!sdpa_dtype_ok(q.y) || !sdpa_dtype_ok(q.a) || sel q.b.some || sel q.bias.some)                 { ret 0; }
+    if (!(sel q.more[0].some && sel q.more[0].some.int32) || sel q.more[1].some || sel q.more[2].some) { ret 0; }
+    if (sel q.op.argmax)                                                                               { ret q.topk == 0; }
+    ret q.topk >= 1 && q.topk <= SELECT_TOPK_MAX;
+}
+
 fun supports(context: ptr, q: *B.Query) u1 {
     if (q == nil) { ret 0; }
     if (sel q.op.custom) {
@@ -2347,6 +2392,10 @@ fun supports(context: ptr, q: *B.Query) u1 {
             k = k + 1;
         }
         ret 1;
+    }
+    if (sel q.op.argmax || sel q.op.topk) {
+        val d: *Device = context;
+        ret select_supported(d, q);
     }
     if (!word_opt(q.y) || !word_opt(q.a)) {
         val d: *Device = context;
@@ -2384,6 +2433,8 @@ fun supports(context: ptr, q: *B.Query) u1 {
 fun opcode(op: B.Operation) u32 {
     if (sel op.sdpa)         { ret L.SDPA; }
     if (sel op.dropout)      { ret L.DROPOUT; }
+    if (sel op.argmax)       { ret L.ARGMAX; }
+    if (sel op.topk)         { ret L.TOPK; }
     if (sel op.adaptive)     { ret L.ADAPTIVE; }
     if (sel op.rms)          { ret L.RMS; }
     if (sel op.layer)        { ret L.LAYER; }
@@ -4309,6 +4360,198 @@ fun dropout_paired(c: *B.Command, s: *L.Shape) u1 {
     ret narrow_output(c) && paired_output(s) && unshifted(c, ?c.a);
 }
 
+fun select_parts(d: *Device, rows: usize, inner: usize, k: usize, out_chunk: *usize) usize {
+    if (out_chunk != nil)                                                     { @out_chunk = inner; }
+    if (d == nil || rows == 0 || inner == 0 || k == 0 || k > SELECT_TOPK_MAX) { ret 1; }
+    if (rows >= SELECT_SPLIT_ROWS)                                            { ret 1; }
+
+    var min_chunk: usize = ARGMAX_MIN_CHUNK;
+    var max_parts: usize = ARGMAX_MAX_PARTS;
+    var k_out:     usize = 1;
+    if (k > 1) {
+        min_chunk = TOPK_MIN_CHUNK;
+        max_parts = TOPK_MAX_PARTS;
+        k_out     = k;
+    }
+    if (inner <= min_chunk) { ret 1; }
+
+    val gx_lim: usize = d.limits.maxComputeWorkGroupCount[0]::usize;
+    val gy_lim: usize = d.limits.maxComputeWorkGroupCount[1]::usize;
+    if (gx_lim == 0 || gy_lim == 0) { ret 1; }
+
+    var parts:    usize = ceil(SELECT_TARGET_GROUPS, rows);
+    val by_chunk: usize = inner / min_chunk;
+    if (parts > by_chunk)  { parts = by_chunk; }
+    if (parts > max_parts) { parts = max_parts; }
+    if (parts <= 1)        { ret 1; }
+
+    val by_p: usize = (inner - 1) / parts + 1;
+    val q8:   usize = (by_p - 1) / 8 + 1;
+    if (q8 > (~(0::usize)) / 8) { ret 1; }
+    var chunk: usize = q8 * 8;
+    if (chunk < min_chunk) { chunk = min_chunk; }
+    parts = (inner - 1) / chunk + 1;
+    if (parts <= 1) { ret 1; }
+
+    if (parts > INVALID::usize / rows) { ret 1; }
+    val groups: usize = rows * parts;
+    if ((groups - 1) / gx_lim + 1 > gy_lim) { ret 1; }
+    val max_words: usize = d.limits.maxStorageBufferRange::usize / WORD;
+    if (groups > INVALID::usize / (2 * k_out)) { ret 1; }
+    val total_words: usize = groups * k_out * 2;
+    if (total_words > max_words) { ret 1; }
+    if (out_chunk != nil)        { @out_chunk = chunk; }
+    ret parts;
+}
+
+fun encode_select(c: *B.Command, op: B.Operation) L.Shape {
+    val a_code: u32 = storage(c.a.buffer.dtype);
+    val types:  u32 = (input(?c.a, ?c.y) << (L.A * L.TYPE_WIDTH)) |
+        (a_code << (L.B * L.TYPE_WIDTH)) |
+        (storage(c.y.buffer.dtype) << (L.Y * L.TYPE_WIDTH));
+    ret L.Shape{
+        op:     opcode(op),
+        types:  types,
+        number: L.REAL,
+        inner:  c.inner::u32,
+        d0:     c.dims[0]::u32,
+        d1:     c.dims[1]::u32,
+        d2:     c.dims[2]::u32,
+        d3:     c.dims[3]::u32,
+        chunks: 1,
+        alpha:  0,
+        beta:   0,
+        a:      c.a.offset::u32,
+        a0:     c.a.strides[0]::u32,
+        a1:     c.a.strides[1]::u32,
+        a2:     c.a.strides[2]::u32,
+        a3:     c.a.strides[3]::u32,
+        astep:  c.a.step::u32,
+        b:      c.more[0].offset::u32,
+        b0:     c.more[0].strides[0]::u32,
+        b1:     c.more[0].strides[1]::u32,
+        b2:     c.more[0].strides[2]::u32,
+        b3:     c.more[0].strides[3]::u32,
+        y:      c.y.offset::u32,
+        y0:     c.y.strides[0]::u32,
+        y1:     c.y.strides[1]::u32,
+        y2:     c.y.strides[2]::u32,
+        y3:     c.y.strides[3]::u32
+    };
+}
+
+fun select_record(d: *Device, entry: u32, s: *L.Shape, a: *Allocation, idx: *Allocation, y: *Allocation, reads: *vk.Buffer, nr: u32, writes: *vk.Buffer, nw: u32, x: u32, gy: u32) u1 {
+    if (x == 0 || gy == 0 || x > d.limits.maxComputeWorkGroupCount[0] || gy > d.limits.maxComputeWorkGroupCount[1]) { ret 0; }
+    val number: u32         = variant(entry, s.types, 0);
+    val code:   vk.Pipeline = pipeline(d, number);
+    if (code == nil || !ready(d, 0)) { ret 0; }
+
+    val f:   *Frame           = ?d.frames[d.current];
+    var set: vk.DescriptorSet = cached(f, a.buffer, idx.buffer, y.buffer);
+    if (set == nil) {
+        set = describe(d, a, idx, y);
+        if (set == nil) { ret 0; }
+    }
+    order_many(d, f, reads, nr, writes, nw);
+    if (f.pipeline != number) {
+        d.commands.vkCmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, code);
+        f.pipeline = number;
+    }
+    if (f.bound != set) {
+        var set0: vk.DescriptorSet = set;
+        d.commands.vkCmdBindDescriptorSets(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.layout, 0, 1, ?set0, 0, nil);
+        f.bound = set;
+    }
+    d.commands.vkCmdPushConstants(f.cmd, d.layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, $size_of(L.Shape), s);
+    val timed: u1 = profile_before(d, f, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
+    d.commands.vkCmdDispatch(f.cmd, x, gy, 1);
+    profile_after(d, f, timed, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT::i32);
+    f.dispatches = f.dispatches + 1;
+    ret 1;
+}
+
+fun select_spread(d: *Device, entry: u32, s: *L.Shape, a: *Allocation, idx: *Allocation, y: *Allocation, reads: *vk.Buffer, nr: u32, writes: *vk.Buffer, nw: u32, total: usize) u1 {
+    val limit: usize = d.limits.maxComputeWorkGroupCount[0]::usize;
+    if (limit == 0 || total == 0) { ret 0; }
+    var x: usize = total;
+    if (x > limit) { x = limit; }
+    val gy: usize = (total - 1) / x + 1;
+    if (gy > d.limits.maxComputeWorkGroupCount[1]::usize) { ret 0; }
+    ret select_record(d, entry, s, a, idx, y, reads, nr, writes, nw, x::u32, gy::u32);
+}
+
+fun dispatch_select(d: *Device, c: *B.Command) u1 {
+    if (d == nil || c == nil) { ret 0; }
+    if (c.y.buffer == nil || c.a.buffer == nil || c.more[0].buffer == nil ||
+        c.y.buffer.handle == nil || c.a.buffer.handle == nil || c.more[0].buffer.handle == nil) {
+        ret 0;
+    }
+    var q: B.Query = B.query(c);
+    if (!select_supported(d, ?q))            { ret 0; }
+    if (c.inner < 1 || c.inner > 0x80000000) { ret 0; }
+    if (sel c.kind.topk && (c.dims[3] == 0 || c.dims[3] > SELECT_TOPK_MAX || c.dims[3] > c.inner || c.a.strides[3] != 0)) {
+        ret 0;
+    }
+    val count: usize = B.count(c);
+    if (count == 0)             { ret 1; }
+    if (count > INVALID::usize) { ret 0; }
+
+    val is_argmax: u1    = sel c.kind.argmax || c.dims[3] == 1;
+    var rows:      usize = count;
+    var k:         usize = 1;
+    if (sel c.kind.topk) {
+        rows = c.dims[0] * c.dims[1] * c.dims[2];
+        k    = c.dims[3];
+    }
+    if (rows == 0) { ret 1; }
+
+    var direct_entry: u32 = SELECT_ARGMAX;
+    var split_entry:  u32 = SELECT_ARGMAX_SPLIT;
+    var merge_entry:  u32 = SELECT_ARGMAX_MERGE;
+    if (!is_argmax) {
+        if (k <= 64) {
+            direct_entry = SELECT_TOPK64;
+            split_entry  = SELECT_TOPK64_SPLIT;
+            merge_entry  = SELECT_TOPK64_MERGE;
+        }
+        or {
+            direct_entry = SELECT_TOPK256;
+            split_entry  = SELECT_TOPK256_SPLIT;
+            merge_entry  = SELECT_TOPK256_MERGE;
+        }
+    }
+
+    val a:     *Allocation = c.a.buffer.handle;
+    val idx:   *Allocation = c.more[0].buffer.handle;
+    val y:     *Allocation = c.y.buffer.handle;
+    var s:     L.Shape     = encode_select(c, B.operation(?c.kind));
+    var chunk: usize       = c.inner;
+    val parts: usize       = select_parts(d, rows, c.inner, k, ?chunk);
+    if (parts <= 1) {
+        var reads:  [1]vk.Buffer = [1]vk.Buffer{a.buffer};
+        var writes: [2]vk.Buffer = [2]vk.Buffer{y.buffer, idx.buffer};
+        ret select_spread(d, direct_entry, ?s, a, idx, y, ?reads[0], 1, ?writes[0], 2, rows);
+    }
+
+    val scratch_bytes: usize = rows * parts * k * 2 * WORD;
+    if (!reserve(d, scratch_bytes)) { ret 0; }
+
+    var first: L.Shape = s;
+    first.types  = retype(s.types, L.A, storage(c.a.buffer.dtype));
+    first.chunk  = chunk::u32;
+    first.chunks = parts::u32;
+    var r1: [1]vk.Buffer = [1]vk.Buffer{a.buffer};
+    var w1: [1]vk.Buffer = [1]vk.Buffer{d.scratch.buffer};
+    if (!select_spread(d, split_entry, ?first, a, ?d.scratch, ?d.scratch, ?r1[0], 1, ?w1[0], 1, rows * parts)) { ret 0; }
+
+    var second: L.Shape = s;
+    second.chunk  = chunk::u32;
+    second.chunks = parts::u32;
+    var r2: [1]vk.Buffer = [1]vk.Buffer{d.scratch.buffer};
+    var w2: [2]vk.Buffer = [2]vk.Buffer{y.buffer, idx.buffer};
+    ret select_spread(d, merge_entry, ?second, ?d.scratch, idx, y, ?r2[0], 1, ?w2[0], 2, rows);
+}
+
 fun dispatch(context: ptr, command: *B.Command) u1 {
     val d: *Device = context;
     if (!d.profile.active) { ret dispatch_inner(d, command); }
@@ -4319,9 +4562,10 @@ fun dispatch(context: ptr, command: *B.Command) u1 {
 }
 
 fun dispatch_inner(d: *Device, command: *B.Command) u1 {
-    if (sel command.kind.custom)    { ret dispatch_custom(d, ?command.kind.custom); }
-    if (sel command.kind.sdpa)      { ret dispatch_sdpa(d, command, ?command.kind.sdpa); }
-    if (sel command.kind.sdpa_grad) { ret dispatch_sdpa_grad(d, command, ?command.kind.sdpa_grad); }
+    if (sel command.kind.custom)                          { ret dispatch_custom(d, ?command.kind.custom); }
+    if (sel command.kind.sdpa)                            { ret dispatch_sdpa(d, command, ?command.kind.sdpa); }
+    if (sel command.kind.sdpa_grad)                       { ret dispatch_sdpa_grad(d, command, ?command.kind.sdpa_grad); }
+    if (sel command.kind.argmax || sel command.kind.topk) { ret dispatch_select(d, command); }
     var turned: B.Command  = oriented(command);
     val c:      *B.Command = ?turned;
     val count:  usize      = B.count(c);
@@ -5055,7 +5299,7 @@ test pipeline_cache_envelope {
     var d2: Device;
     init_fake_cache_device(?d2);
     d2.matrices.byte_access = 1;
-    if (shader_hash(?d2) != ref_fnv1a(base_h, ?BYTE_CODE[0], $length_of(BYTE_CODE))) { ret 50; }
+    if (shader_hash(?d2) == base_h || shader_hash(?d2) != ref_shader_hash(?d2)) { ret 50; }
     d2.matrices.byte_access = 0;
     d2.has_shader_hash      = 0;
     var extra_code: [4]u8  = [4]u8{0xde, 0xad, 0xbe, 0xef};
@@ -7785,4 +8029,1309 @@ test dropout_support_and_paired_routing {
     c.y.offset = 1;
     ls         = shape(?c, B.Operation.dropout{}, ?c.a, ?c.y);
     if (dropout_paired(?c, ?ls)) { ret 8; }
+}
+
+#[testing]
+fun select_str_eq(a: *u8, b: *u8) u1 {
+    if (a == nil || b == nil) { ret a == b; }
+    var i: usize = 0;
+    for (i < 64) {
+        if (a[i] != b[i]) { ret 0; }
+        if (a[i] == 0)    { ret 1; }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+#[testing]
+fun select_copy_name(dst: *[32]u8, src: *u8) {
+    dst[0][0] = 0;
+    if (src == nil) { ret; }
+    var i: usize = 0;
+    for (i < 31 && src[i] != 0) {
+        dst[0][i] = src[i];
+        i         = i + 1;
+    }
+    dst[0][i] = 0;
+}
+
+#[testing]
+fun spirv_entry_name_valid(code: *u32, start: usize, end: usize) u1 {
+    if (start >= end) { ret 0; }
+    val bytes: *u8   = (?code[start]):~*u8;
+    val limit: usize = (end - start) * 4;
+    var i:     usize = 0;
+    for (i < limit) {
+        if (bytes[i] == 0) {
+            val pad_end: usize = (i / 4 + 1) * 4;
+            var j:       usize = i + 1;
+            for (j < pad_end) {
+                if (bytes[j] != 0) { ret 0; }
+                j = j + 1;
+            }
+            ret 1;
+        }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+#[testing]
+fun spirv_entry_eq(code: *u32, start: usize, end: usize, name: *u8) u1 {
+    if (start >= end || name == nil) { ret 0; }
+    val bytes: *u8   = (?code[start]):~*u8;
+    val limit: usize = (end - start) * 4;
+    var i:     usize = 0;
+    for (i < limit) {
+        val c: u8 = bytes[i];
+        if (c != name[i]) { ret 0; }
+        if (c == 0)       { ret 1; }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+#[testing]
+fun spirv_var_ptr_type(code: *u32, words: usize, var_id: u32, out_sc: *u32) u32 {
+    var pos: usize = 5;
+    for (pos < words) {
+        val w:  u32   = code[pos];
+        val wc: usize = (w >> 16)::usize;
+        val op: u32   = w & 0xffff;
+        if (wc == 0 || pos + wc > words) { ret 0; }
+        if (op == 59 && wc >= 4 && code[pos + 2] == var_id) {
+            if (out_sc != nil) { @out_sc = code[pos + 3]; }
+            ret code[pos + 1];
+        }
+        pos = pos + wc;
+    }
+    ret 0;
+}
+
+#[testing]
+fun spirv_ptr_pointee(code: *u32, words: usize, ptr_type: u32, out_sc: *u32) u32 {
+    var pos: usize = 5;
+    for (pos < words) {
+        val w:  u32   = code[pos];
+        val wc: usize = (w >> 16)::usize;
+        val op: u32   = w & 0xffff;
+        if (wc == 0 || pos + wc > words) { ret 0; }
+        if (op == 32 && wc >= 4 && code[pos + 1] == ptr_type) {
+            if (out_sc != nil) { @out_sc = code[pos + 2]; }
+            ret code[pos + 3];
+        }
+        pos = pos + wc;
+    }
+    ret 0;
+}
+
+#[testing]
+fun spirv_var_has_set_zero(code: *u32, words: usize, id: u32) u1 {
+    var seen: u1    = 0;
+    var pos:  usize = 5;
+    for (pos < words) {
+        val w:  u32   = code[pos];
+        val wc: usize = (w >> 16)::usize;
+        val op: u32   = w & 0xffff;
+        if (wc == 0 || pos + wc > words) { ret 0; }
+        if (op == 71 && wc >= 4 && code[pos + 1] == id && code[pos + 2] == 34) {
+            if (code[pos + 3] != 0) { ret 0; }
+            seen = 1;
+        }
+        pos = pos + wc;
+    }
+    ret seen;
+}
+
+#[testing]
+fun spirv_id_has_nonwritable(code: *u32, words: usize, id: u32) u1 {
+    var pos: usize = 5;
+    for (pos < words) {
+        val w:  u32   = code[pos];
+        val wc: usize = (w >> 16)::usize;
+        val op: u32   = w & 0xffff;
+        if (wc == 0 || pos + wc > words)                                       { ret 1; }
+        if (op == 71 && wc >= 3 && code[pos + 1] == id && code[pos + 2] == 24) { ret 1; }
+        pos = pos + wc;
+    }
+    ret 0;
+}
+
+#[testing]
+fun spirv_type_has_member_nonwritable(code: *u32, words: usize, type_id: u32) u1 {
+    var pos: usize = 5;
+    for (pos < words) {
+        val w:  u32   = code[pos];
+        val wc: usize = (w >> 16)::usize;
+        val op: u32   = w & 0xffff;
+        if (wc == 0 || pos + wc > words)                                            { ret 1; }
+        if (op == 72 && wc >= 4 && code[pos + 1] == type_id && code[pos + 3] == 24) { ret 1; }
+        pos = pos + wc;
+    }
+    ret 0;
+}
+
+#[testing]
+fun spirv_type_has_nonwritable_rec(code: *u32, words: usize, type_id: u32, depth: u32) u1 {
+    if (depth > 16)                                              { ret 1; }
+    if (spirv_id_has_nonwritable(code, words, type_id))          { ret 1; }
+    if (spirv_type_has_member_nonwritable(code, words, type_id)) { ret 1; }
+    var pos: usize = 5;
+    for (pos < words) {
+        val w:  u32   = code[pos];
+        val wc: usize = (w >> 16)::usize;
+        val op: u32   = w & 0xffff;
+        if (wc == 0 || pos + wc > words) { ret 1; }
+        if (op == 30 && wc >= 2 && code[pos + 1] == type_id) {
+            var mi: usize = 2;
+            for (mi < wc) {
+                if (spirv_type_has_nonwritable_rec(code, words, code[pos + mi], depth + 1)) { ret 1; }
+                mi = mi + 1;
+            }
+            ret 0;
+        }
+        or ((op == 29 || op == 28) && wc >= 3 && code[pos + 1] == type_id) {
+            ret spirv_type_has_nonwritable_rec(code, words, code[pos + 2], depth + 1);
+        }
+        pos = pos + wc;
+    }
+    ret 0;
+}
+
+#[testing]
+fun spirv_const_len(code: *u32, words: usize, const_id: u32) usize {
+    var pos: usize = 5;
+    for (pos < words) {
+        val w:  u32   = code[pos];
+        val wc: usize = (w >> 16)::usize;
+        val op: u32   = w & 0xffff;
+        if (wc == 0 || pos + wc > words) { ret 0; }
+        if (op == 43 && wc >= 4 && code[pos + 2] == const_id) {
+            if (wc == 4)                       { ret code[pos + 3]::usize; }
+            if (wc == 5 && code[pos + 4] == 0) { ret code[pos + 3]::usize; }
+            ret 0;
+        }
+        pos = pos + wc;
+    }
+    ret 0;
+}
+
+#[testing]
+fun spirv_type_align(code: *u32, words: usize, type_id: u32, depth: u32) usize {
+    if (depth > 16) { ret 0; }
+    var pos: usize = 5;
+    for (pos < words) {
+        val w:  u32   = code[pos];
+        val wc: usize = (w >> 16)::usize;
+        val op: u32   = w & 0xffff;
+        if (wc == 0 || pos + wc > words) { ret 0; }
+        if (op == 21 && wc >= 4 && code[pos + 1] == type_id) {
+            val bits: u32 = code[pos + 2];
+            if (bits == 0 || bits % 8 != 0) { ret 0; }
+            ret (bits / 8)::usize;
+        }
+        or (op == 22 && wc >= 3 && code[pos + 1] == type_id) {
+            val bits: u32 = code[pos + 2];
+            if (bits == 0 || bits % 8 != 0) { ret 0; }
+            ret (bits / 8)::usize;
+        }
+        or ((op == 23 || op == 24 || op == 28) && wc >= 4 && code[pos + 1] == type_id) {
+            ret spirv_type_align(code, words, code[pos + 2], depth + 1);
+        }
+        or (op == 30 && wc >= 2 && code[pos + 1] == type_id) {
+            var best: usize = 1;
+            var mi:   usize = 2;
+            for (mi < wc) {
+                val ma: usize = spirv_type_align(code, words, code[pos + mi], depth + 1);
+                if (ma == 0)   { ret 0; }
+                if (ma > best) { best = ma; }
+                mi = mi + 1;
+            }
+            ret best;
+        }
+        pos = pos + wc;
+    }
+    ret 0;
+}
+
+#[testing]
+fun spirv_type_size(code: *u32, words: usize, type_id: u32, depth: u32) usize {
+    if (depth > 16) { ret 0; }
+    var pos: usize = 5;
+    for (pos < words) {
+        val w:  u32   = code[pos];
+        val wc: usize = (w >> 16)::usize;
+        val op: u32   = w & 0xffff;
+        if (wc == 0 || pos + wc > words) { ret 0; }
+        if (op == 21 && wc >= 4 && code[pos + 1] == type_id) {
+            val bits: u32 = code[pos + 2];
+            if (bits == 0 || bits % 8 != 0) { ret 0; }
+            ret (bits / 8)::usize;
+        }
+        or (op == 22 && wc >= 3 && code[pos + 1] == type_id) {
+            val bits: u32 = code[pos + 2];
+            if (bits == 0 || bits % 8 != 0) { ret 0; }
+            ret (bits / 8)::usize;
+        }
+        or ((op == 23 || op == 24) && wc == 4 && code[pos + 1] == type_id) {
+            val elem: usize = spirv_type_size(code, words, code[pos + 2], depth + 1);
+            if (elem == 0) { ret 0; }
+            ret elem * code[pos + 3]::usize;
+        }
+        or (op == 28 && wc == 4 && code[pos + 1] == type_id) {
+            val elem: usize = spirv_type_size(code, words, code[pos + 2], depth + 1);
+            val len:  usize = spirv_const_len(code, words, code[pos + 3]);
+            if (elem == 0 || len == 0) { ret 0; }
+            ret elem * len;
+        }
+        or (op == 30 && wc >= 2 && code[pos + 1] == type_id) {
+            var total: usize = 0;
+            var best:  usize = 1;
+            var mi:    usize = 2;
+            for (mi < wc) {
+                val ma: usize = spirv_type_align(code, words, code[pos + mi], depth + 1);
+                val ms: usize = spirv_type_size(code, words, code[pos + mi], depth + 1);
+                if (ma == 0 || ms == 0) { ret 0; }
+                total = ceil(total, ma) * ma + ms;
+                if (ma > best) { best = ma; }
+                mi = mi + 1;
+            }
+            ret ceil(total, best) * best;
+        }
+        pos = pos + wc;
+    }
+    ret 0;
+}
+
+test select_spirv_module_valid {
+    val p: ptr   = ?SELECT_CODE;
+    val n: usize = $length_of(SELECT_CODE);
+    if (p == nil || n < 20 || n % 4 != 0) { ret 1; }
+    if ((p:~usize & 3) != 0)              { ret 2; }
+    val code:  *u32  = p:~*u32;
+    val words: usize = n / 4;
+    if (code[0] != SPIRV_MAGIC)                       { ret 3; }
+    if (code[1] < 0x00010000 || code[1] > 0x00010300) { ret 4; }
+    if (code[3] == 0)                                 { ret 5; }
+
+    var caps_seen:    u32   = 0;
+    var ext_seen:     u32   = 0;
+    var ep_ids:       [5]u32;
+    var ep_local_ok:  [5]u1;
+    var has_b0:       u1    = 0;
+    var has_b1:       u1    = 0;
+    var has_b2:       u1    = 0;
+    var has_spec0:    u1    = 0;
+    var has_spec1:    u1    = 0;
+    var shared_vars:  u32   = 0;
+    var shared_bytes: usize = 0;
+    var pos:          usize = 5;
+    for (pos < words) {
+        val w:  u32   = code[pos];
+        val wc: usize = (w >> 16)::usize;
+        val op: u32   = w & 0xffff;
+        if (wc == 0 || pos + wc > words) { ret 6; }
+
+        if (op == 10) {
+            ext_seen = ext_seen + 1;
+        }
+        or (op == 17) {
+            if (wc != 2)            { ret 7; }
+            if (code[pos + 1] != 1) { ret 8; }
+            caps_seen = caps_seen + 1;
+        }
+        or (op == 15) {
+            if (wc < 4 || !spirv_entry_name_valid(code, pos + 3, pos + wc)) { ret 9; }
+            if (code[pos + 1] != 5)                                         { ret 10; }
+            val ep_id: u32 = code[pos + 2];
+            if (spirv_entry_eq(code, pos + 3, pos + wc, "single")) { ep_ids[0] = ep_id; }
+            or (spirv_entry_eq(code, pos + 3, pos + wc, "half"))   { ep_ids[1] = ep_id; }
+            or (spirv_entry_eq(code, pos + 3, pos + wc, "bfloat")) { ep_ids[2] = ep_id; }
+            or (spirv_entry_eq(code, pos + 3, pos + wc, "mixed"))  { ep_ids[3] = ep_id; }
+            or (spirv_entry_eq(code, pos + 3, pos + wc, "merge"))  { ep_ids[4] = ep_id; }
+        }
+        or (op == 59 && wc >= 4 && code[pos + 3] == 4) {
+            var ptr_sc:  u32 = 0;
+            val pointee: u32 = spirv_ptr_pointee(code, words, code[pos + 1], ?ptr_sc);
+            if (pointee == 0 || ptr_sc != 4) { ret 11; }
+            val sz: usize = spirv_type_size(code, words, pointee, 0);
+            if (sz == 0) { ret 12; }
+            shared_vars  = shared_vars + 1;
+            shared_bytes = shared_bytes + sz;
+        }
+        or (op == 71 && wc >= 4 && code[pos + 2] == 1) {
+            if (code[pos + 3] == 0) { has_spec0 = 1; }
+            if (code[pos + 3] == 1) { has_spec1 = 1; }
+        }
+        or (op == 71 && wc >= 4 && code[pos + 2] == 33) {
+            val target:  u32 = code[pos + 1];
+            val binding: u32 = code[pos + 3];
+            if (binding == 0 || binding == 1 || binding == 2) {
+                if (!spirv_var_has_set_zero(code, words, target)) { ret 13; }
+                var var_sc:   u32 = 0;
+                val ptr_type: u32 = spirv_var_ptr_type(code, words, target, ?var_sc);
+                if (ptr_type == 0 || var_sc != 12) { ret 14; }
+                var ptr_sc:  u32 = 0;
+                val pointee: u32 = spirv_ptr_pointee(code, words, ptr_type, ?ptr_sc);
+                if (pointee == 0 || ptr_sc != 12) { ret 15; }
+                val nw: u1 = spirv_id_has_nonwritable(code, words, target) ||
+                    spirv_id_has_nonwritable(code, words, ptr_type) ||
+                    spirv_type_has_nonwritable_rec(code, words, pointee, 0);
+                if (binding == 0) {
+                    has_b0 = 1;
+                    if (!nw) { ret 16; }
+                }
+                or (binding == 1) {
+                    has_b1 = 1;
+                    if (nw) { ret 17; }
+                }
+                or {
+                    has_b2 = 1;
+                    if (nw) { ret 18; }
+                }
+            }
+        }
+        pos = pos + wc;
+    }
+    if (pos != words)                                                                 { ret 19; }
+    if (caps_seen == 0)                                                               { ret 20; }
+    if (ext_seen != 0)                                                                { ret 21; }
+    if (!has_b0 || !has_b1 || !has_b2)                                                { ret 22; }
+    if (!has_spec0 || !has_spec1)                                                     { ret 23; }
+    if (shared_vars == 0 || shared_bytes == 0 || shared_bytes > SELECT_SHARED::usize) { ret 24; }
+
+    var ei: usize = 0;
+    for (ei < 5) {
+        if (ep_ids[ei] == 0) { ret (25 + ei)::i32; }
+        ei = ei + 1;
+    }
+
+    pos = 5;
+    for (pos < words) {
+        val w:  u32   = code[pos];
+        val wc: usize = (w >> 16)::usize;
+        val op: u32   = w & 0xffff;
+        if (op == 16 && wc >= 6 && code[pos + 2] == 17) {
+            var k: usize = 0;
+            for (k < 5) {
+                if (code[pos + 1] == ep_ids[k]) {
+                    if (code[pos + 3] != 256 || code[pos + 4] != 1 || code[pos + 5] != 1) { ret (30 + k)::i32; }
+                    ep_local_ok[k] = 1;
+                }
+                k = k + 1;
+            }
+        }
+        pos = pos + wc;
+    }
+    ei = 0;
+    for (ei < 5) {
+        if (!ep_local_ok[ei]) { ret (35 + ei)::i32; }
+        ei = ei + 1;
+    }
+}
+
+test select_support_and_parts_planning {
+    if (SELECT_MODULE != 20 || MATRIX_MODULE != 21)             { ret 1; }
+    if (SELECT_SHARED != 4160 || SELECT_TOPK_MAX != 256)        { ret 2; }
+    if (SELECT_SPLIT_ROWS != 64 || SELECT_TARGET_GROUPS != 128) { ret 3; }
+    if (ARGMAX_MIN_CHUNK != 1024 || ARGMAX_MAX_PARTS != 256)    { ret 4; }
+    if (TOPK_MIN_CHUNK != 2048 || TOPK_MAX_PARTS != 32)         { ret 5; }
+    if (SELECT_ARGMAX != BYTE_NARROW + 1 ||
+        SELECT_ARGMAX_SPLIT != SELECT_ARGMAX + 1 ||
+        SELECT_ARGMAX_MERGE != SELECT_ARGMAX_SPLIT + 1 ||
+        SELECT_TOPK64 != SELECT_ARGMAX_MERGE + 1 ||
+        SELECT_TOPK64_SPLIT != SELECT_TOPK64 + 1 ||
+        SELECT_TOPK64_MERGE != SELECT_TOPK64_SPLIT + 1 ||
+        SELECT_TOPK256 != SELECT_TOPK64_MERGE + 1 ||
+        SELECT_TOPK256_SPLIT != SELECT_TOPK256 + 1 ||
+        SELECT_TOPK256_MERGE != SELECT_TOPK256_SPLIT + 1 ||
+        PIPELINES != SELECT_TOPK256_MERGE + 1) {
+        ret 6;
+    }
+    if (opcode(B.Operation.argmax{}) != L.ARGMAX) { ret 7; }
+    if (opcode(B.Operation.topk{}) != L.TOPK)     { ret 8; }
+
+    var d: Device;
+    d.limits.maxComputeWorkGroupInvocations = 256;
+    d.limits.maxComputeWorkGroupSize        = [3]u32{256, 1, 1};
+    d.limits.maxComputeSharedMemorySize     = SELECT_SHARED;
+    d.limits.maxComputeWorkGroupCount       = [3]u32{65535, 65535, 65535};
+    d.limits.maxStorageBufferRange          = 1 << 30;
+    var bd: B.Device = B.Device{context: ?d, supports: supports};
+
+    val s:   opt[B.DType] = opt[B.DType].some{B.DType.single{}};
+    val h:   opt[B.DType] = opt[B.DType].some{B.DType.half{}};
+    val bf:  opt[B.DType] = opt[B.DType].some{B.DType.bfloat{}};
+    val f64: opt[B.DType] = opt[B.DType].some{B.DType.double{}};
+    val i32: opt[B.DType] = opt[B.DType].some{B.DType.int32{}};
+    val i8:  opt[B.DType] = opt[B.DType].some{B.DType.int8{}};
+    val u8d: opt[B.DType] = opt[B.DType].some{B.DType.uint8{}};
+    val no:  opt[B.DType] = opt[B.DType].none{};
+
+    val reals: [3]opt[B.DType]      = [3]opt[B.DType]{s, h, bf};
+    val ks:    [5]usize             = [5]usize{1, 2, 64, 65, 256};
+    val m_ok:  [B.MORE]opt[B.DType] = [B.MORE]opt[B.DType]{i32, no, no};
+
+    var yi: usize = 0;
+    for (yi < 3) {
+        var ai: usize = 0;
+        for (ai < 3) {
+            var qa: B.Query = B.Query{op: B.Operation.argmax{}, y: reals[yi], a: reals[ai], more: m_ok};
+            if (!supports(?d, ?qa)) { ret (10 + yi * 3 + ai)::i32; }
+            var ki: usize = 0;
+            for (ki < 5) {
+                var qt: B.Query = B.Query{op: B.Operation.topk{}, y: reals[yi], a: reals[ai], more: m_ok, topk: ks[ki]};
+                if (!supports(?d, ?qt)) { ret (20 + yi * 15 + ai * 5 + ki)::i32; }
+                ki = ki + 1;
+            }
+            ai = ai + 1;
+        }
+        yi = yi + 1;
+    }
+
+    var q_am: B.Query = B.Query{op: B.Operation.argmax{}, y: s, a: s, more: m_ok};
+    var q_tk: B.Query = B.Query{op: B.Operation.topk{}, y: s, a: s, more: m_ok, topk: 1};
+    if (!select_supported(?d, ?q_am) || !select_supported(?d, ?q_tk)) { ret 65; }
+    if (!B.supports(?bd, ?q_am) || !B.supports(?bd, ?q_tk))           { ret 66; }
+    if (select_supported(nil, ?q_am) || select_supported(nil, ?q_tk)) { ret 67; }
+    if (supports(nil, ?q_am) || supports(nil, ?q_tk))                 { ret 68; }
+
+    d.limits.maxComputeWorkGroupInvocations = 255;
+    if (supports(?d, ?q_am) || supports(?d, ?q_tk)) { ret 69; }
+    d.limits.maxComputeWorkGroupInvocations = 256;
+    if (!supports(?d, ?q_am) || !supports(?d, ?q_tk)) { ret 70; }
+
+    d.limits.maxComputeWorkGroupSize[0] = 255;
+    if (supports(?d, ?q_am) || supports(?d, ?q_tk)) { ret 71; }
+    d.limits.maxComputeWorkGroupSize[0] = 256;
+    if (!supports(?d, ?q_am) || !supports(?d, ?q_tk)) { ret 72; }
+
+    d.limits.maxComputeSharedMemorySize = 4159;
+    if (supports(?d, ?q_am) || supports(?d, ?q_tk)) { ret 73; }
+    d.limits.maxComputeSharedMemorySize = 4160;
+    if (!supports(?d, ?q_am) || !supports(?d, ?q_tk)) { ret 74; }
+
+    # missing or non-real dtypes in y or a, even with byte_access enabled
+    d.matrices.byte_access = 1;
+    val bad_ya: [5]opt[B.DType] = [5]opt[B.DType]{no, f64, i32, i8, u8d};
+    var bi:     usize           = 0;
+    for (bi < 5) {
+        var qy_am: B.Query = B.Query{op: B.Operation.argmax{}, y: bad_ya[bi], a: s, more: m_ok};
+        var qa_am: B.Query = B.Query{op: B.Operation.argmax{}, y: s, a: bad_ya[bi], more: m_ok};
+        var qy_tk: B.Query = B.Query{op: B.Operation.topk{}, y: bad_ya[bi], a: s, more: m_ok, topk: 4};
+        var qa_tk: B.Query = B.Query{op: B.Operation.topk{}, y: s, a: bad_ya[bi], more: m_ok, topk: 4};
+        if (supports(?d, ?qy_am) || supports(?d, ?qa_am) || supports(?d, ?qy_tk) || supports(?d, ?qa_tk)) {
+            ret (80 + bi)::i32;
+        }
+        bi = bi + 1;
+    }
+    d.matrices.byte_access = 0;
+
+    # missing or non-int32 more[0]
+    val bad_m0: [5]opt[B.DType] = [5]opt[B.DType]{no, s, h, bf, f64};
+    var mi:     usize           = 0;
+    for (mi < 5) {
+        val m_bad: [B.MORE]opt[B.DType] = [B.MORE]opt[B.DType]{bad_m0[mi], no, no};
+        var qb_am: B.Query              = B.Query{op: B.Operation.argmax{}, y: s, a: s, more: m_bad};
+        var qb_tk: B.Query              = B.Query{op: B.Operation.topk{}, y: s, a: s, more: m_bad, topk: 4};
+        if (supports(?d, ?qb_am) || supports(?d, ?qb_tk)) { ret (85 + mi)::i32; }
+        mi = mi + 1;
+    }
+
+    # unexpected b, bias, more[1], more[2]
+    var q_b_am:    B.Query = B.Query{op: B.Operation.argmax{}, y: s, a: s, b: s, more: m_ok};
+    var q_b_tk:    B.Query = B.Query{op: B.Operation.topk{}, y: s, a: s, b: s, more: m_ok, topk: 4};
+    var q_bias_am: B.Query = B.Query{op: B.Operation.argmax{}, y: s, a: s, bias: s, more: m_ok};
+    var q_bias_tk: B.Query = B.Query{op: B.Operation.topk{}, y: s, a: s, bias: s, more: m_ok, topk: 4};
+    var q_m1_am:   B.Query = B.Query{op: B.Operation.argmax{}, y: s, a: s, more: [B.MORE]opt[B.DType]{i32, s, no}};
+    var q_m1_tk:   B.Query = B.Query{op: B.Operation.topk{}, y: s, a: s, more: [B.MORE]opt[B.DType]{i32, s, no}, topk: 4};
+    var q_m2_am:   B.Query = B.Query{op: B.Operation.argmax{}, y: s, a: s, more: [B.MORE]opt[B.DType]{i32, no, s}};
+    var q_m2_tk:   B.Query = B.Query{op: B.Operation.topk{}, y: s, a: s, more: [B.MORE]opt[B.DType]{i32, no, s}, topk: 4};
+    if (supports(?d, ?q_b_am) || supports(?d, ?q_b_tk))       { ret 90; }
+    if (supports(?d, ?q_bias_am) || supports(?d, ?q_bias_tk)) { ret 91; }
+    if (supports(?d, ?q_m1_am) || supports(?d, ?q_m1_tk))     { ret 92; }
+    if (supports(?d, ?q_m2_am) || supports(?d, ?q_m2_tk))     { ret 93; }
+
+    # invalid topk field values
+    var q_am_k1:   B.Query = B.Query{op: B.Operation.argmax{}, y: s, a: s, more: m_ok, topk: 1};
+    var q_tk_k0:   B.Query = B.Query{op: B.Operation.topk{}, y: s, a: s, more: m_ok, topk: 0};
+    var q_tk_k257: B.Query = B.Query{op: B.Operation.topk{}, y: s, a: s, more: m_ok, topk: 257};
+    if (supports(?d, ?q_am_k1))   { ret 94; }
+    if (supports(?d, ?q_tk_k0))   { ret 95; }
+    if (supports(?d, ?q_tk_k257)) { ret 96; }
+
+    # concrete select_parts plans
+    var chunk: usize = 999999;
+    if (select_parts(?d, 1, 1024, 1, ?chunk) != 1 || chunk != 1024) { ret 100; }
+    chunk = 999999;
+    if (select_parts(?d, 1, 2048, 1, ?chunk) != 2 || chunk != 1024) { ret 101; }
+    chunk = 999999;
+    if (select_parts(?d, 1, 2048, 40, ?chunk) != 1 || chunk != 2048) { ret 102; }
+    chunk = 999999;
+    if (select_parts(?d, 1, 2048, 256, ?chunk) != 1 || chunk != 2048) { ret 103; }
+    chunk = 999999;
+    if (select_parts(?d, 1, 2049, 256, ?chunk) != 1 || chunk != 2049) { ret 104; }
+    chunk = 999999;
+    if (select_parts(?d, 1, 4096, 256, ?chunk) != 2 || chunk != 2048) { ret 105; }
+    chunk = 999999;
+    if (select_parts(?d, 1, 49152, 1, ?chunk) != 48 || chunk != 1024) { ret 106; }
+    chunk = 999999;
+    if (select_parts(?d, 1, 49152, 40, ?chunk) != 24 || chunk != 2048) { ret 107; }
+    chunk = 999999;
+    if (select_parts(?d, 16, 49152, 40, ?chunk) != 8 || chunk != 6144) { ret 108; }
+    chunk = 999999;
+    if (select_parts(?d, 63, 49152, 1, ?chunk) != 3 || chunk != 16384) { ret 109; }
+    chunk = 999999;
+    if (select_parts(?d, 63, 49152, 40, ?chunk) != 3 || chunk != 16384) { ret 110; }
+    chunk = 999999;
+    if (select_parts(?d, 64, 49152, 1, ?chunk) != 1 || chunk != 49152) { ret 111; }
+    chunk = 999999;
+    if (select_parts(?d, 64, 49152, 40, ?chunk) != 1 || chunk != 49152) { ret 112; }
+    chunk = 999999;
+    if (select_parts(?d, 1, 131072, 40, ?chunk) != 32 || chunk != 4096) { ret 113; }
+    chunk = 999999;
+    if (select_parts(?d, 1, 262144, 1, ?chunk) != 128 || chunk != 2048) { ret 114; }
+    chunk = 999999;
+    if (select_parts(?d, 1, 0x80000000, 1, ?chunk) != 128 || chunk != 16777216) { ret 115; }
+    chunk = 999999;
+    if (select_parts(?d, 1, 0, 1, ?chunk) != 1 || chunk != 0) { ret 116; }
+    chunk = 999999;
+    if (select_parts(?d, 1, 49152, 0, ?chunk) != 1 || chunk != 49152) { ret 117; }
+    chunk = 999999;
+    if (select_parts(?d, 0, 49152, 1, ?chunk) != 1 || chunk != 49152) { ret 118; }
+
+    # exact maxStorageBufferRange boundaries (k=40: 24*40*8=7680 B; k=1: 48*1*8=384 B)
+    d.limits.maxStorageBufferRange = 7679;
+    chunk                          = 999999;
+    if (select_parts(?d, 1, 49152, 40, ?chunk) != 1 || chunk != 49152) { ret 119; }
+    d.limits.maxStorageBufferRange = 7680;
+    chunk                          = 999999;
+    if (select_parts(?d, 1, 49152, 40, ?chunk) != 24 || chunk != 2048) { ret 120; }
+    d.limits.maxStorageBufferRange = 383;
+    chunk                          = 999999;
+    if (select_parts(?d, 1, 49152, 1, ?chunk) != 1 || chunk != 49152) { ret 121; }
+    d.limits.maxStorageBufferRange = 384;
+    chunk                          = 999999;
+    if (select_parts(?d, 1, 49152, 1, ?chunk) != 48 || chunk != 1024) { ret 122; }
+    d.limits.maxStorageBufferRange = 1 << 30;
+
+    d.limits.maxComputeWorkGroupCount = [3]u32{2, 2, 1};
+    chunk                             = 999999;
+    if (select_parts(?d, 1, 49152, 40, ?chunk) != 1 || chunk != 49152) { ret 123; }
+
+    d.limits.maxComputeWorkGroupCount = [3]u32{0, 2, 1};
+    chunk                             = 999999;
+    if (select_parts(?d, 1, 49152, 1, ?chunk) != 1 || chunk != 49152) { ret 124; }
+
+    d.limits.maxComputeWorkGroupCount = [3]u32{0x7fffffff, 0x7fffffff, 1};
+    chunk                             = 999999;
+    if (select_parts(?d, 1, 49152, 1, ?chunk) != 48 || chunk != 1024) { ret 125; }
+}
+
+#[testing]
+rec SelectCreate {
+    name:       [32]u8;
+    module:     vk.ShaderModule;
+    layout:     vk.PipelineLayout;
+    pipe:       vk.Pipeline;
+    spec_count: u32;
+    has_spec_m: u1;
+    has_spec_n: u1;
+    spec_m:     u32;
+    spec_n:     u32;
+}
+
+#[testing]
+rec SelectUpdate {
+    set:        vk.DescriptorSet;
+    count:      u32;
+    bufs:       [8]vk.Buffer;
+    desc_type:  [8]i32;
+    desc_count: [8]u32;
+    ranges:     [8]u64;
+}
+
+#[testing]
+rec SelectBind {
+    layout:    vk.PipelineLayout;
+    first_set: u32;
+    set_count: u32;
+    dyn_count: u32;
+    set0:      vk.DescriptorSet;
+}
+
+#[testing]
+rec SelectDisp {
+    gx:       u32;
+    gy:       u32;
+    gz:       u32;
+    pipe:     vk.Pipeline;
+    barriers: u32;
+    shape:    L.Shape;
+}
+
+#[testing]
+rec SelectMock {
+    next_handle:            usize;
+    fail_create:            u1;
+    fail_alloc:             u1;
+    bound_pipe:             vk.Pipeline;
+    create_calls:           u32;
+    creates:                [8]SelectCreate;
+    update_calls:           u32;
+    updates:                [8]SelectUpdate;
+    bind_calls:             u32;
+    binds:                  [8]SelectBind;
+    push_calls:             u32;
+    last_push_layout:       vk.PipelineLayout;
+    last_push_stage:        u32;
+    last_push_offset:       u32;
+    last_push_size:         u32;
+    pending_shape:          L.Shape;
+    dispatch_calls:         u32;
+    disps:                  [8]SelectDisp;
+    barrier_calls:          u32;
+    last_barrier_src_stage: u32;
+    last_barrier_dst_stage: u32;
+    last_barrier_mc:        u32;
+    last_barrier_src:       u32;
+    last_barrier_dst:       u32;
+    last_barrier_bc:        u32;
+    last_barrier_buf:       vk.Buffer;
+}
+
+#[testing]
+var sm: SelectMock;
+
+#[testing]
+fun sel_next() ptr {
+    sm.next_handle = sm.next_handle + 1;
+    ret sm.next_handle:~ptr;
+}
+
+#[testing]
+fun select_update_ok(u: *SelectUpdate, b0: vk.Buffer, b1: vk.Buffer, b2: vk.Buffer, check_b1: u1) u1 {
+    if (u.count != 3) { ret 0; }
+    var bi: u32 = 0;
+    for (bi < 3) {
+        if (u.desc_type[bi] != vk.DESCRIPTOR_TYPE_STORAGE_BUFFER || u.desc_count[bi] != 1 || u.ranges[bi] != vk.WHOLE_SIZE) {
+            ret 0;
+        }
+        bi = bi + 1;
+    }
+    if (u.bufs[0] != b0 || u.bufs[2] != b2) { ret 0; }
+    if (check_b1 && u.bufs[1] != b1)        { ret 0; }
+    ret 1;
+}
+
+#[testing]
+fun select_bind_ok(b: *SelectBind, layout: vk.PipelineLayout, set: vk.DescriptorSet) u1 {
+    ret b.layout == layout && b.first_set == 0 && b.set_count == 1 && b.dyn_count == 0 && b.set0 == set;
+}
+
+#[testing]
+#[convention("platform")]
+fun sel_mock_create_compute_pipelines(device: vk.Device, cache_handle: vk.PipelineCache, count: u32, infos: *vk.ComputePipelineCreateInfo, alloc: *vk.AllocationCallbacks, out: *vk.Pipeline) i32 {
+    if (sm.fail_create) { ret vk.ERROR_OUT_OF_HOST_MEMORY; }
+    var k: u32 = 0;
+    for (k < count) {
+        val idx: u32 = sm.create_calls;
+        sm.create_calls = idx + 1;
+        val h: vk.Pipeline = sel_next();
+        if (infos != nil) {
+            var rec_c: SelectCreate;
+            select_copy_name(?rec_c.name, infos[k].stage.pName);
+            rec_c.module = infos[k].stage.module;
+            rec_c.layout = infos[k].layout;
+            rec_c.pipe   = h;
+            val sp: *vk.SpecializationInfo = infos[k].stage.pSpecializationInfo;
+            if (sp != nil) {
+                rec_c.spec_count = sp.mapEntryCount;
+                if (sp.pMapEntries != nil && sp.pData != nil) {
+                    val data: *u8 = sp.pData;
+                    var j:    u32 = 0;
+                    for (j < sp.mapEntryCount) {
+                        val me: vk.SpecializationMapEntry = sp.pMapEntries[j];
+                        if (me.size == $size_of(u32)::u64 && me.offset::u64 + me.size <= sp.dataSize && (me.offset & 3) == 0) {
+                            val vp: *u32 = (?data[me.offset]):~*u32;
+                            val v:  u32  = @vp;
+                            if (me.constantID == 0) {
+                                rec_c.has_spec_m = 1;
+                                rec_c.spec_m     = v;
+                            }
+                            or (me.constantID == 1) {
+                                rec_c.has_spec_n = 1;
+                                rec_c.spec_n     = v;
+                            }
+                        }
+                        j = j + 1;
+                    }
+                }
+            }
+            if (idx < 8) { sm.creates[idx] = rec_c; }
+        }
+        if (out != nil) { out[k] = h; }
+        k = k + 1;
+    }
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun sel_mock_alloc_descriptor_sets(device: vk.Device, info: *vk.DescriptorSetAllocateInfo, out: *vk.DescriptorSet) i32 {
+    if (sm.fail_alloc) { ret vk.ERROR_OUT_OF_HOST_MEMORY; }
+    if (out != nil)    { @out = sel_next(); }
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun sel_mock_create_buffer(device: vk.Device, info: *vk.BufferCreateInfo, alloc: *vk.AllocationCallbacks, out: *vk.Buffer) i32 {
+    ret vk.ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
+#[testing]
+#[convention("platform")]
+fun sel_mock_destroy_buffer(device: vk.Device, buf: vk.Buffer, alloc: *vk.AllocationCallbacks) {}
+
+#[testing]
+#[convention("platform")]
+fun sel_mock_free_memory(device: vk.Device, mem: vk.DeviceMemory, alloc: *vk.AllocationCallbacks) {}
+
+#[testing]
+#[convention("platform")]
+fun sel_mock_cmd_bind_pipeline(cmd: vk.CommandBuffer, point: i32, pipe: vk.Pipeline) {
+    sm.bound_pipe = pipe;
+}
+
+#[testing]
+#[convention("platform")]
+fun sel_mock_update_descriptor_sets(device: vk.Device, write_count: u32, writes: *vk.WriteDescriptorSet, copy_count: u32, copies: *vk.CopyDescriptorSet) {
+    val idx: u32 = sm.update_calls;
+    sm.update_calls = idx + 1;
+    var rec_u: SelectUpdate = SelectUpdate{count: write_count};
+    if (writes != nil) {
+        var i: u32 = 0;
+        for (i < write_count) {
+            if (i == 0) { rec_u.set = writes[i].dstSet; }
+            val b: u32 = writes[i].dstBinding;
+            if (b < 8) {
+                rec_u.desc_type[b]  = writes[i].descriptorType;
+                rec_u.desc_count[b] = writes[i].descriptorCount;
+                if (writes[i].pBufferInfo != nil) {
+                    rec_u.bufs[b]   = writes[i].pBufferInfo.buffer;
+                    rec_u.ranges[b] = writes[i].pBufferInfo.range;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    if (idx < 8) { sm.updates[idx] = rec_u; }
+}
+
+#[testing]
+#[convention("platform")]
+fun sel_mock_cmd_bind_descriptor_sets(cmd: vk.CommandBuffer, point: i32, layout: vk.PipelineLayout, first: u32, count: u32, sets: *vk.DescriptorSet, dyn_count: u32, dyn_offsets: *u32) {
+    val idx: u32 = sm.bind_calls;
+    sm.bind_calls = idx + 1;
+    var rec_b: SelectBind = SelectBind{layout: layout, first_set: first, set_count: count, dyn_count: dyn_count};
+    if (count > 0 && sets != nil) { rec_b.set0 = sets[0]; }
+    if (idx < 8)                  { sm.binds[idx] = rec_b; }
+}
+
+#[testing]
+#[convention("platform")]
+fun sel_mock_cmd_push_constants(cmd: vk.CommandBuffer, layout: vk.PipelineLayout, stage: u32, offset: u32, size: u32, values: ptr) {
+    sm.push_calls       = sm.push_calls + 1;
+    sm.last_push_layout = layout;
+    sm.last_push_stage  = stage;
+    sm.last_push_offset = offset;
+    sm.last_push_size   = size;
+    if (values != nil && offset == 0 && size == $size_of(L.Shape)::u32) {
+        memory.raw_copy(?sm.pending_shape, values, $size_of(L.Shape));
+    }
+    or {
+        sm.pending_shape = L.Shape{};
+    }
+}
+
+#[testing]
+#[convention("platform")]
+fun sel_mock_cmd_dispatch(cmd: vk.CommandBuffer, gx: u32, gy: u32, gz: u32) {
+    val idx: u32 = sm.dispatch_calls;
+    sm.dispatch_calls = idx + 1;
+    if (idx < 8) {
+        sm.disps[idx] = SelectDisp{gx: gx, gy: gy, gz: gz, pipe: sm.bound_pipe, barriers: sm.barrier_calls, shape: sm.pending_shape};
+    }
+}
+
+#[testing]
+#[convention("platform")]
+fun sel_mock_cmd_pipeline_barrier(cmd: vk.CommandBuffer, src: u32, dst: u32, flags: u32, mc: u32, mb: *vk.MemoryBarrier, bc: u32, bb: *vk.BufferMemoryBarrier, ic: u32, ib: *vk.ImageMemoryBarrier) {
+    sm.barrier_calls          = sm.barrier_calls + 1;
+    sm.last_barrier_src_stage = src;
+    sm.last_barrier_dst_stage = dst;
+    sm.last_barrier_mc        = mc;
+    sm.last_barrier_bc        = bc;
+    if (mc > 0 && mb != nil) {
+        sm.last_barrier_src = mb[0].srcAccessMask;
+        sm.last_barrier_dst = mb[0].dstAccessMask;
+        sm.last_barrier_buf = nil;
+    }
+    or (bc > 0 && bb != nil) {
+        sm.last_barrier_src = bb[0].srcAccessMask;
+        sm.last_barrier_dst = bb[0].dstAccessMask;
+        sm.last_barrier_buf = bb[0].buffer;
+    }
+    or {
+        sm.last_barrier_src = 0;
+        sm.last_barrier_dst = 0;
+        sm.last_barrier_buf = nil;
+    }
+}
+
+#[testing]
+fun init_select_device(d: *Device) {
+    @d = Device{};
+    wire_custom_mock(d);
+    d.commands.vkCreateComputePipelines     = sel_mock_create_compute_pipelines;
+    d.commands.vkAllocateDescriptorSets     = sel_mock_alloc_descriptor_sets;
+    d.commands.vkCreateBuffer               = sel_mock_create_buffer;
+    d.commands.vkDestroyBuffer              = sel_mock_destroy_buffer;
+    d.commands.vkFreeMemory                 = sel_mock_free_memory;
+    d.commands.vkCmdBindPipeline            = sel_mock_cmd_bind_pipeline;
+    d.commands.vkUpdateDescriptorSets       = sel_mock_update_descriptor_sets;
+    d.commands.vkCmdBindDescriptorSets      = sel_mock_cmd_bind_descriptor_sets;
+    d.commands.vkCmdPushConstants           = sel_mock_cmd_push_constants;
+    d.commands.vkCmdDispatch                = sel_mock_cmd_dispatch;
+    d.commands.vkCmdPipelineBarrier         = sel_mock_cmd_pipeline_barrier;
+    d.layout                                = 0x3001::usize:~ptr;
+    d.set_layout                            = 0x3002::usize:~ptr;
+    d.modules[SELECT_MODULE]                = 0x3003::usize:~ptr;
+    d.scratch                               = Allocation{buffer: 0x2001::usize:~ptr, size: 1 << 20};
+    d.capacity                              = 1 << 20;
+    d.limits.maxComputeWorkGroupInvocations = 256;
+    d.limits.maxComputeWorkGroupSize        = [3]u32{256, 1, 1};
+    d.limits.maxComputeSharedMemorySize     = SELECT_SHARED;
+    d.limits.maxComputeWorkGroupCount       = [3]u32{65535, 65535, 65535};
+    d.limits.maxStorageBufferRange          = 1 << 30;
+    reset_custom_frames(d, 1);
+    cm = CustomMock{};
+    sm = SelectMock{next_handle: 0x4000};
+}
+
+test select_dispatch_records_and_orders_hazards {
+    var ha:  Allocation = Allocation{buffer: 0x1001::usize:~ptr, size: 1 << 20};
+    var hy:  Allocation = Allocation{buffer: 0x1002::usize:~ptr, size: 1 << 16};
+    var hi:  Allocation = Allocation{buffer: 0x1003::usize:~ptr, size: 1 << 16};
+    var hay: Allocation = Allocation{buffer: 0x1004::usize:~ptr, size: 1 << 20};
+    var hw:  Allocation = Allocation{buffer: 0x1005::usize:~ptr, size: 1 << 12};
+
+    var ba:     B.Buffer = B.Buffer{dtype: B.DType.single{}, handle: ?ha};
+    var by:     B.Buffer = B.Buffer{dtype: B.DType.single{}, handle: ?hy};
+    var bi:     B.Buffer = B.Buffer{dtype: B.DType.int32{}, handle: ?hi};
+    var bi_nil: B.Buffer = B.Buffer{dtype: B.DType.int32{}};
+    var bh_ay:  B.Buffer = B.Buffer{dtype: B.DType.half{}, handle: ?hay};
+
+    var d:            Device;
+    val saved_beside: vk.DescriptorSet = 0xbeef::usize:~ptr;
+    val saved_plan:   u32              = 42;
+
+    # 1. direct argmax (single, rows=2, inner=64): Set 0 only, preserves beside/plan,
+    #    binds created pipeline, zeroes alpha/beta, encodes more[0] in b/b0..b3, and tracks y + more[0] hazards
+    init_select_device(?d);
+    d.frames[0].beside = saved_beside;
+    d.frames[0].plan   = saved_plan;
+    var c1: B.Command = B.Command{
+        kind:  B.Kind.argmax{},
+        dims:  [B.RANK]usize{1, 1, 2, 1},
+        inner: 64,
+        alpha: 2.5,
+        beta:  0.75,
+        a:     B.View{buffer: ?ba, strides: [B.RANK]usize{128, 128, 64, 64}, step: 1},
+        y:     B.View{buffer: ?by, strides: [B.RANK]usize{2, 2, 1, 1}},
+        more:  [B.MORE]B.View{B.View{buffer: ?bi, offset: 7, strides: [B.RANK]usize{19, 13, 5, 3}}, B.View{}, B.View{}}
+    };
+    if (!dispatch_inner(?d, ?c1))                                                                                     { ret 1; }
+    if (sm.dispatch_calls != 1 || sm.disps[0].gx != 2 || sm.disps[0].gy != 1 || sm.disps[0].gz != 1)                  { ret 2; }
+    if (sm.update_calls != 1 || !select_update_ok(?sm.updates[0], ha.buffer, hi.buffer, hy.buffer, 1))                { ret 3; }
+    if (sm.bind_calls != 1 || !select_bind_ok(?sm.binds[0], d.layout, sm.updates[0].set))                             { ret 4; }
+    if (d.frames[0].beside != saved_beside || d.frames[0].plan != saved_plan)                                         { ret 5; }
+    if (sm.create_calls != 1 || sm.creates[0].module != d.modules[SELECT_MODULE] || sm.creates[0].layout != d.layout) { ret 6; }
+    if (sm.creates[0].spec_count != 7 || !sm.creates[0].has_spec_m || !sm.creates[0].has_spec_n)                      { ret 7; }
+    if (sm.creates[0].spec_m != L.SELECT_ARGMAX || sm.creates[0].spec_n != L.SELECT_DIRECT)                           { ret 8; }
+    if (!select_str_eq(?sm.creates[0].name[0], "single"))                                                             { ret 9; }
+    if (sm.creates[0].pipe == nil || sm.disps[0].pipe != sm.creates[0].pipe || d.frames[0].pipeline == NO_PIPELINE)   { ret 10; }
+    if (sm.push_calls != 1 || sm.last_push_layout != d.layout || sm.last_push_stage != vk.SHADER_STAGE_COMPUTE_BIT ||
+        sm.last_push_offset != 0 || sm.last_push_size != $size_of(L.Shape)::u32) {
+        ret 11;
+    }
+    if (sm.disps[0].shape.op != L.ARGMAX) { ret 12; }
+    if (sm.disps[0].shape.b != 7 || sm.disps[0].shape.b0 != 19 || sm.disps[0].shape.b1 != 13 ||
+        sm.disps[0].shape.b2 != 5 || sm.disps[0].shape.b3 != 3) {
+        ret 13;
+    }
+    if (sm.disps[0].shape.alpha != 0 || sm.disps[0].shape.beta != 0) { ret 14; }
+    var rw:         [1]vk.Buffer = [1]vk.Buffer{hw.buffer};
+    var ry:         [1]vk.Buffer = [1]vk.Buffer{hy.buffer};
+    val b_before_y: u32          = sm.barrier_calls;
+    order_many(?d, ?d.frames[0], ?ry[0], 1, ?rw[0], 1);
+    if (sm.barrier_calls != b_before_y + 1) { ret 15; }
+
+    # fresh frame reading more[0] must also barrier after direct argmax
+    init_select_device(?d);
+    if (!dispatch_inner(?d, ?c1)) { ret 16; }
+    var ri:         [1]vk.Buffer = [1]vk.Buffer{hi.buffer};
+    val b_before_i: u32          = sm.barrier_calls;
+    order_many(?d, ?d.frames[0], ?ri[0], 1, ?rw[0], 1);
+    if (sm.barrier_calls != b_before_i + 1) { ret 17; }
+
+    # cold frame (recording == 0) starts automatically via ready()
+    init_select_device(?d);
+    reset_custom_frames(?d, 0);
+    if (!dispatch_inner(?d, ?c1) || sm.dispatch_calls != 1 || !d.frames[0].recording) { ret 18; }
+
+    # 2. topk(k == 1) routes to SELECT_ARGMAX direct single with d3 == 1
+    init_select_device(?d);
+    var c2: B.Command = B.Command{
+        kind:  B.Kind.topk{},
+        dims:  [B.RANK]usize{1, 1, 1, 1},
+        inner: 64,
+        a:     B.View{buffer: ?ba, strides: [B.RANK]usize{64, 64, 64, 0}, step: 1},
+        y:     B.View{buffer: ?by, strides: [B.RANK]usize{1, 1, 1, 1}},
+        more:  [B.MORE]B.View{B.View{buffer: ?bi, strides: [B.RANK]usize{1, 1, 1, 1}}, B.View{}, B.View{}}
+    };
+    if (!dispatch_inner(?d, ?c2))                                                                                   { ret 20; }
+    if (sm.create_calls != 1 || sm.dispatch_calls != 1)                                                             { ret 21; }
+    if (sm.creates[0].spec_count != 7 || !sm.creates[0].has_spec_m || !sm.creates[0].has_spec_n)                    { ret 22; }
+    if (sm.creates[0].spec_m != L.SELECT_ARGMAX || sm.creates[0].spec_n != L.SELECT_DIRECT)                         { ret 23; }
+    if (!select_str_eq(?sm.creates[0].name[0], "single"))                                                           { ret 24; }
+    if (sm.creates[0].pipe == nil || sm.disps[0].pipe != sm.creates[0].pipe || d.frames[0].pipeline == NO_PIPELINE) { ret 25; }
+    if (sm.disps[0].shape.d3 != 1)                                                                                  { ret 26; }
+
+    # 3. topk(64) -> SELECT_TOPK_64, topk(65) -> SELECT_TOPK_256
+    init_select_device(?d);
+    var c3a: B.Command = c2;
+    c3a.dims            = [B.RANK]usize{1, 1, 1, 64};
+    c3a.inner           = 128;
+    c3a.a.strides       = [B.RANK]usize{128, 128, 128, 0};
+    c3a.y.strides       = [B.RANK]usize{64, 64, 64, 1};
+    c3a.more[0].strides = [B.RANK]usize{64, 64, 64, 1};
+    if (!dispatch_inner(?d, ?c3a))                                                                                       { ret 30; }
+    if (sm.create_calls != 1 || sm.creates[0].spec_count != 7 || !sm.creates[0].has_spec_m || !sm.creates[0].has_spec_n) { ret 31; }
+    if (sm.creates[0].spec_m != L.SELECT_TOPK_64 || sm.creates[0].spec_n != L.SELECT_DIRECT)                             { ret 32; }
+    if (sm.creates[0].pipe == nil || sm.disps[0].pipe != sm.creates[0].pipe || d.frames[0].pipeline == NO_PIPELINE)      { ret 33; }
+    if (sm.disps[0].shape.d3 != 64)                                                                                      { ret 34; }
+
+    init_select_device(?d);
+    var c3b: B.Command = c3a;
+    c3b.dims            = [B.RANK]usize{1, 1, 1, 65};
+    c3b.y.strides       = [B.RANK]usize{65, 65, 65, 1};
+    c3b.more[0].strides = [B.RANK]usize{65, 65, 65, 1};
+    if (!dispatch_inner(?d, ?c3b))                                                                                       { ret 35; }
+    if (sm.create_calls != 1 || sm.creates[0].spec_count != 7 || !sm.creates[0].has_spec_m || !sm.creates[0].has_spec_n) { ret 36; }
+    if (sm.creates[0].spec_m != L.SELECT_TOPK_256 || sm.creates[0].spec_n != L.SELECT_DIRECT)                            { ret 37; }
+    if (sm.creates[0].pipe == nil || sm.disps[0].pipe != sm.creates[0].pipe || d.frames[0].pipeline == NO_PIPELINE)      { ret 38; }
+    if (sm.disps[0].shape.d3 != 65)                                                                                      { ret 39; }
+
+    # 4. 2-pass argmax (rows=1, inner=49152): Pass 1 gx=48 split -> barrier on scratch -> Pass 2 gx=1 merge
+    init_select_device(?d);
+    d.frames[0].beside = saved_beside;
+    d.frames[0].plan   = saved_plan;
+    var c4: B.Command = c1;
+    c4.dims            = [B.RANK]usize{1, 1, 1, 1};
+    c4.inner           = 49152;
+    c4.alpha           = 3.0;
+    c4.beta            = 0.5;
+    c4.a.strides       = [B.RANK]usize{49152, 49152, 49152, 49152};
+    c4.y.strides       = [B.RANK]usize{1, 1, 1, 1};
+    c4.more[0].offset  = 11;
+    c4.more[0].strides = [B.RANK]usize{23, 17, 7, 5};
+    if (!dispatch_inner(?d, ?c4))                                                                { ret 40; }
+    if (sm.dispatch_calls != 2 || sm.create_calls != 2)                                          { ret 41; }
+    if (sm.disps[0].gx != 48 || sm.disps[0].gy != 1 || sm.disps[0].gz != 1)                      { ret 42; }
+    if (sm.disps[1].gx != 1 || sm.disps[1].gy != 1 || sm.disps[1].gz != 1)                       { ret 43; }
+    if (sm.creates[0].spec_count != 7 || !sm.creates[0].has_spec_m || !sm.creates[0].has_spec_n) { ret 44; }
+    if (sm.creates[0].spec_m != L.SELECT_ARGMAX || sm.creates[0].spec_n != L.SELECT_SPLIT)       { ret 45; }
+    if (!select_str_eq(?sm.creates[0].name[0], "single"))                                        { ret 46; }
+    if (sm.creates[1].spec_count != 7 || !sm.creates[1].has_spec_m || !sm.creates[1].has_spec_n) { ret 47; }
+    if (sm.creates[1].spec_m != L.SELECT_ARGMAX || sm.creates[1].spec_n != L.SELECT_MERGE)       { ret 48; }
+    if (!select_str_eq(?sm.creates[1].name[0], "merge"))                                         { ret 49; }
+    if (sm.creates[0].pipe == nil || sm.creates[1].pipe == nil ||
+        sm.disps[0].pipe != sm.creates[0].pipe || sm.disps[1].pipe != sm.creates[1].pipe ||
+        d.frames[0].pipeline == NO_PIPELINE) {
+        ret 50;
+    }
+    if (sm.disps[1].barriers <= sm.disps[0].barriers) { ret 51; }
+    if ((sm.last_barrier_src_stage & vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT) == 0 ||
+        (sm.last_barrier_dst_stage & vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT) == 0) {
+        ret 52;
+    }
+    if ((sm.last_barrier_src & vk.ACCESS_SHADER_WRITE_BIT) == 0 ||
+        (sm.last_barrier_dst & vk.ACCESS_SHADER_READ_BIT) == 0) {
+        ret 53;
+    }
+    if (sm.last_barrier_bc > 0 && sm.last_barrier_buf != d.scratch.buffer) { ret 54; }
+    if (sm.update_calls != 2 ||
+        !select_update_ok(?sm.updates[0], ha.buffer, nil, d.scratch.buffer, 0) ||
+        !select_update_ok(?sm.updates[1], d.scratch.buffer, hi.buffer, hy.buffer, 1)) {
+        ret 55;
+    }
+    if (sm.bind_calls != 2 ||
+        !select_bind_ok(?sm.binds[0], d.layout, sm.updates[0].set) ||
+        !select_bind_ok(?sm.binds[1], d.layout, sm.updates[1].set) ||
+        d.frames[0].beside != saved_beside || d.frames[0].plan != saved_plan) {
+        ret 56;
+    }
+    if (sm.disps[0].shape.op != L.ARGMAX || sm.disps[0].shape.chunk != 1024 || sm.disps[0].shape.chunks != 48 ||
+        sm.disps[0].shape.d3 != 1 || sm.disps[0].shape.alpha != 0 || sm.disps[0].shape.beta != 0) {
+        ret 57;
+    }
+    if (sm.disps[1].shape.op != L.ARGMAX || sm.disps[1].shape.chunk != 1024 || sm.disps[1].shape.chunks != 48 ||
+        sm.disps[1].shape.d3 != 1 || sm.disps[1].shape.alpha != 0 || sm.disps[1].shape.beta != 0 ||
+        sm.disps[1].shape.b != 11 || sm.disps[1].shape.b0 != 23 || sm.disps[1].shape.b1 != 17 ||
+        sm.disps[1].shape.b2 != 7 || sm.disps[1].shape.b3 != 5) {
+        ret 58;
+    }
+    val b4_y: u32 = sm.barrier_calls;
+    order_many(?d, ?d.frames[0], ?ry[0], 1, ?rw[0], 1);
+    if (sm.barrier_calls != b4_y + 1) { ret 59; }
+
+    init_select_device(?d);
+    if (!dispatch_inner(?d, ?c4)) { ret 60; }
+    val b4_i: u32 = sm.barrier_calls;
+    order_many(?d, ?d.frames[0], ?ri[0], 1, ?rw[0], 1);
+    if (sm.barrier_calls != b4_i + 1) { ret 61; }
+
+    # fresh frame writing d.scratch must barrier after Pass 2 (proving d.scratch is in Pass 2 hazards.reads)
+    init_select_device(?d);
+    if (!dispatch_inner(?d, ?c4)) { ret 62; }
+    var ws:   [1]vk.Buffer = [1]vk.Buffer{d.scratch.buffer};
+    val b4_s: u32          = sm.barrier_calls;
+    order_many(?d, ?d.frames[0], nil, 0, ?ws[0], 1);
+    if (sm.barrier_calls != b4_s + 1) { ret 63; }
+
+    # 5. 2-pass topk(40) (rows=1, inner=49152): Pass 1 gx=24 split -> barrier -> Pass 2 gx=1 merge
+    init_select_device(?d);
+    d.frames[0].beside = saved_beside;
+    d.frames[0].plan   = saved_plan;
+    var c5: B.Command = c2;
+    c5.dims            = [B.RANK]usize{1, 1, 1, 40};
+    c5.inner           = 49152;
+    c5.alpha           = 4.0;
+    c5.beta            = 0.25;
+    c5.a.strides       = [B.RANK]usize{49152, 49152, 49152, 0};
+    c5.y.strides       = [B.RANK]usize{40, 40, 40, 1};
+    c5.more[0].offset  = 13;
+    c5.more[0].strides = [B.RANK]usize{29, 19, 11, 2};
+    if (!dispatch_inner(?d, ?c5))                                                                { ret 65; }
+    if (sm.dispatch_calls != 2 || sm.create_calls != 2)                                          { ret 66; }
+    if (sm.disps[0].gx != 24 || sm.disps[0].gy != 1 || sm.disps[0].gz != 1)                      { ret 67; }
+    if (sm.disps[1].gx != 1 || sm.disps[1].gy != 1 || sm.disps[1].gz != 1)                       { ret 68; }
+    if (sm.creates[0].spec_count != 7 || !sm.creates[0].has_spec_m || !sm.creates[0].has_spec_n) { ret 69; }
+    if (sm.creates[0].spec_m != L.SELECT_TOPK_64 || sm.creates[0].spec_n != L.SELECT_SPLIT)      { ret 70; }
+    if (sm.creates[1].spec_count != 7 || !sm.creates[1].has_spec_m || !sm.creates[1].has_spec_n) { ret 71; }
+    if (sm.creates[1].spec_m != L.SELECT_TOPK_64 || sm.creates[1].spec_n != L.SELECT_MERGE)      { ret 72; }
+    if (!select_str_eq(?sm.creates[1].name[0], "merge"))                                         { ret 73; }
+    if (sm.creates[0].pipe == nil || sm.creates[1].pipe == nil ||
+        sm.disps[0].pipe != sm.creates[0].pipe || sm.disps[1].pipe != sm.creates[1].pipe ||
+        d.frames[0].pipeline == NO_PIPELINE) {
+        ret 74;
+    }
+    if (sm.disps[1].barriers <= sm.disps[0].barriers ||
+        (sm.last_barrier_src_stage & vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT) == 0 ||
+        (sm.last_barrier_dst_stage & vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT) == 0 ||
+        (sm.last_barrier_src & vk.ACCESS_SHADER_WRITE_BIT) == 0 ||
+        (sm.last_barrier_dst & vk.ACCESS_SHADER_READ_BIT) == 0) {
+        ret 75;
+    }
+    if (sm.update_calls != 2 ||
+        !select_update_ok(?sm.updates[0], ha.buffer, nil, d.scratch.buffer, 0) ||
+        !select_update_ok(?sm.updates[1], d.scratch.buffer, hi.buffer, hy.buffer, 1)) {
+        ret 76;
+    }
+    if (sm.bind_calls != 2 ||
+        !select_bind_ok(?sm.binds[0], d.layout, sm.updates[0].set) ||
+        !select_bind_ok(?sm.binds[1], d.layout, sm.updates[1].set) ||
+        d.frames[0].beside != saved_beside || d.frames[0].plan != saved_plan) {
+        ret 80;
+    }
+    if (sm.disps[0].shape.op != L.TOPK || sm.disps[0].shape.chunk != 2048 || sm.disps[0].shape.chunks != 24 ||
+        sm.disps[0].shape.d3 != 40 || sm.disps[0].shape.alpha != 0 || sm.disps[0].shape.beta != 0) {
+        ret 81;
+    }
+    if (sm.disps[1].shape.op != L.TOPK || sm.disps[1].shape.chunk != 2048 || sm.disps[1].shape.chunks != 24 ||
+        sm.disps[1].shape.d3 != 40 || sm.disps[1].shape.alpha != 0 || sm.disps[1].shape.beta != 0 ||
+        sm.disps[1].shape.b != 13 || sm.disps[1].shape.b0 != 29 || sm.disps[1].shape.b1 != 19 ||
+        sm.disps[1].shape.b2 != 11 || sm.disps[1].shape.b3 != 2) {
+        ret 82;
+    }
+
+    # 5b. 2-pass topk(1) -> SELECT_ARGMAX (gx=48) and 2-pass topk(65) -> SELECT_TOPK_256 (gx=24)
+    init_select_device(?d);
+    var c5b: B.Command = c2;
+    c5b.dims      = [B.RANK]usize{1, 1, 1, 1};
+    c5b.inner     = 49152;
+    c5b.a.strides = [B.RANK]usize{49152, 49152, 49152, 0};
+    if (!dispatch_inner(?d, ?c5b) || sm.dispatch_calls != 2 || sm.create_calls != 2) { ret 83; }
+    if (sm.disps[0].gx != 48 || sm.disps[1].gx != 1)                                 { ret 84; }
+    if (sm.creates[0].spec_m != L.SELECT_ARGMAX || sm.creates[0].spec_n != L.SELECT_SPLIT ||
+        sm.creates[1].spec_m != L.SELECT_ARGMAX || sm.creates[1].spec_n != L.SELECT_MERGE) {
+        ret 85;
+    }
+    if (!select_str_eq(?sm.creates[1].name[0], "merge") ||
+        sm.disps[0].pipe != sm.creates[0].pipe || sm.disps[1].pipe != sm.creates[1].pipe) {
+        ret 86;
+    }
+
+    init_select_device(?d);
+    var c5c: B.Command = c5b;
+    c5c.dims            = [B.RANK]usize{1, 1, 1, 65};
+    c5c.y.strides       = [B.RANK]usize{65, 65, 65, 1};
+    c5c.more[0].strides = [B.RANK]usize{65, 65, 65, 1};
+    if (!dispatch_inner(?d, ?c5c) || sm.dispatch_calls != 2 || sm.create_calls != 2) { ret 87; }
+    if (sm.disps[0].gx != 24 || sm.disps[1].gx != 1)                                 { ret 88; }
+    if (sm.creates[0].spec_m != L.SELECT_TOPK_256 || sm.creates[0].spec_n != L.SELECT_SPLIT ||
+        sm.creates[1].spec_m != L.SELECT_TOPK_256 || sm.creates[1].spec_n != L.SELECT_MERGE) {
+        ret 89;
+    }
+    if (!select_str_eq(?sm.creates[1].name[0], "merge") ||
+        sm.disps[0].pipe != sm.creates[0].pipe || sm.disps[1].pipe != sm.creates[1].pipe) {
+        ret 90;
+    }
+
+    # 6. aliased half (a.buffer == y.buffer): direct keeps ALIASED + "mixed"; 2-pass clears ALIASED + "half"/"merge"
+    init_select_device(?d);
+    var c6a: B.Command = B.Command{
+        kind:  B.Kind.argmax{},
+        dims:  [B.RANK]usize{1, 1, 1, 1},
+        inner: 64,
+        a:     B.View{buffer: ?bh_ay, offset: 0, strides: [B.RANK]usize{64, 64, 64, 64}, step: 1},
+        y:     B.View{buffer: ?bh_ay, offset: 64, strides: [B.RANK]usize{1, 1, 1, 1}},
+        more:  [B.MORE]B.View{B.View{buffer: ?bi, strides: [B.RANK]usize{1, 1, 1, 1}}, B.View{}, B.View{}}
+    };
+    if (!dispatch_inner(?d, ?c6a))                                            { ret 91; }
+    if (sm.dispatch_calls != 1 || sm.create_calls != 1)                       { ret 92; }
+    if (((sm.disps[0].shape.types >> (L.A * L.TYPE_WIDTH)) & L.ALIASED) == 0) { ret 93; }
+    if (!select_str_eq(?sm.creates[0].name[0], "mixed"))                      { ret 94; }
+    if (sm.creates[0].pipe == nil || sm.disps[0].pipe != sm.creates[0].pipe ||
+        sm.bind_calls != 1 || !select_bind_ok(?sm.binds[0], d.layout, sm.updates[0].set)) {
+        ret 95;
+    }
+
+    init_select_device(?d);
+    var c6b: B.Command = c6a;
+    c6b.inner           = 49152;
+    c6b.alpha           = 1.5;
+    c6b.beta            = 0.5;
+    c6b.a.strides       = [B.RANK]usize{49152, 49152, 49152, 49152};
+    c6b.y.offset        = 49152;
+    c6b.more[0].offset  = 3;
+    c6b.more[0].strides = [B.RANK]usize{7, 5, 3, 2};
+    if (!dispatch_inner(?d, ?c6b))                                            { ret 96; }
+    if (sm.dispatch_calls != 2 || sm.create_calls != 2)                       { ret 97; }
+    if (((sm.disps[0].shape.types >> (L.A * L.TYPE_WIDTH)) & L.ALIASED) != 0) { ret 98; }
+    if (!select_str_eq(?sm.creates[0].name[0], "half"))                       { ret 99; }
+    if (!select_str_eq(?sm.creates[1].name[0], "merge"))                      { ret 100; }
+    if (sm.creates[0].pipe == nil || sm.creates[1].pipe == nil ||
+        sm.disps[0].pipe != sm.creates[0].pipe || sm.disps[1].pipe != sm.creates[1].pipe ||
+        d.frames[0].pipeline == NO_PIPELINE) {
+        ret 101;
+    }
+    if (sm.disps[1].barriers <= sm.disps[0].barriers ||
+        (sm.last_barrier_src_stage & vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT) == 0 ||
+        (sm.last_barrier_dst_stage & vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT) == 0 ||
+        (sm.last_barrier_src & vk.ACCESS_SHADER_WRITE_BIT) == 0 ||
+        (sm.last_barrier_dst & vk.ACCESS_SHADER_READ_BIT) == 0) {
+        ret 102;
+    }
+    if (sm.update_calls != 2 ||
+        !select_update_ok(?sm.updates[0], hay.buffer, nil, d.scratch.buffer, 0) ||
+        !select_update_ok(?sm.updates[1], d.scratch.buffer, hi.buffer, hay.buffer, 1)) {
+        ret 103;
+    }
+    if (sm.bind_calls != 2 ||
+        !select_bind_ok(?sm.binds[0], d.layout, sm.updates[0].set) ||
+        !select_bind_ok(?sm.binds[1], d.layout, sm.updates[1].set)) {
+        ret 104;
+    }
+    if (sm.disps[0].shape.op != L.ARGMAX || sm.disps[0].shape.chunk != 1024 || sm.disps[0].shape.chunks != 48 ||
+        sm.disps[0].shape.d3 != 1 || sm.disps[0].shape.alpha != 0 || sm.disps[0].shape.beta != 0) {
+        ret 105;
+    }
+    if (sm.disps[1].shape.op != L.ARGMAX || sm.disps[1].shape.chunk != 1024 || sm.disps[1].shape.chunks != 48 ||
+        sm.disps[1].shape.d3 != 1 || sm.disps[1].shape.alpha != 0 || sm.disps[1].shape.beta != 0 ||
+        sm.disps[1].shape.b != 3 || sm.disps[1].shape.b0 != 7 || sm.disps[1].shape.b1 != 5 ||
+        sm.disps[1].shape.b2 != 3 || sm.disps[1].shape.b3 != 2) {
+        ret 106;
+    }
+
+    # 7. negative arms returning 0 with zero dispatches
+    init_select_device(?d);
+    d.limits.maxComputeWorkGroupCount = [3]u32{0, 65535, 1};
+    if (dispatch_inner(?d, ?c1) || sm.dispatch_calls != 0) { ret 110; }
+
+    init_select_device(?d);
+    d.limits.maxComputeWorkGroupCount = [3]u32{4, 4, 1};
+    var c7: B.Command = c1;
+    c7.dims            = [B.RANK]usize{1, 1, 100, 1};
+    c7.a.strides       = [B.RANK]usize{6400, 6400, 64, 64};
+    c7.y.strides       = [B.RANK]usize{100, 100, 1, 1};
+    c7.more[0].offset  = 0;
+    c7.more[0].strides = [B.RANK]usize{100, 100, 1, 1};
+    if (dispatch_inner(?d, ?c7) || sm.dispatch_calls != 0) { ret 111; }
+
+    # tiny d.capacity causes reserve() -> vkCreateBuffer failure
+    init_select_device(?d);
+    d.capacity = 64;
+    if (dispatch_inner(?d, ?c4) || sm.dispatch_calls != 0) { ret 112; }
+
+    # missing more[0] buffer / handle
+    init_select_device(?d);
+    var c_no_m0: B.Command = c1;
+    c_no_m0.more[0].buffer = nil;
+    if (dispatch_inner(?d, ?c_no_m0) || sm.dispatch_calls != 0) { ret 113; }
+
+    init_select_device(?d);
+    var c_nil_h: B.Command = c1;
+    c_nil_h.more[0].buffer = ?bi_nil;
+    if (dispatch_inner(?d, ?c_nil_h) || sm.dispatch_calls != 0) { ret 114; }
+
+    # invalid inner extents
+    init_select_device(?d);
+    var c_in0: B.Command = c1;
+    c_in0.inner = 0;
+    if (dispatch_inner(?d, ?c_in0) || sm.dispatch_calls != 0) { ret 115; }
+
+    init_select_device(?d);
+    var c_in_big: B.Command = c1;
+    c_in_big.inner = 0x80000001;
+    if (dispatch_inner(?d, ?c_in_big) || sm.dispatch_calls != 0) { ret 116; }
+
+    # invalid topk k values
+    init_select_device(?d);
+    var c_k0: B.Command = c2;
+    c_k0.dims = [B.RANK]usize{1, 1, 1, 0};
+    if (dispatch_inner(?d, ?c_k0) || sm.dispatch_calls != 0) { ret 117; }
+
+    init_select_device(?d);
+    var c_k257: B.Command = c2;
+    c_k257.dims  = [B.RANK]usize{1, 1, 1, 257};
+    c_k257.inner = 512;
+    if (dispatch_inner(?d, ?c_k257) || sm.dispatch_calls != 0) { ret 118; }
+
+    init_select_device(?d);
+    var c_k_gt: B.Command = c2;
+    c_k_gt.dims  = [B.RANK]usize{1, 1, 1, 8};
+    c_k_gt.inner = 4;
+    if (dispatch_inner(?d, ?c_k_gt) || sm.dispatch_calls != 0) { ret 119; }
+
+    # driver creation / descriptor allocation failures
+    init_select_device(?d);
+    sm.fail_create = 1;
+    if (dispatch_inner(?d, ?c1) || sm.dispatch_calls != 0) { ret 120; }
+
+    init_select_device(?d);
+    sm.fail_alloc = 1;
+    if (dispatch_inner(?d, ?c1) || sm.dispatch_calls != 0) { ret 121; }
 }

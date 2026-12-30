@@ -126,6 +126,27 @@ pub val WINDOW_MEASURED: Blocking = Blocking{m: MEASURED};
 pub val WINDOW_JOINED:   Blocking = Blocking{m: JOINED};
 pub val WINDOW_GIVEN:    Blocking = Blocking{m: GIVEN};
 
+# what the selection kernels compute
+pub val SELECT_ARGMAX:   u32 = 0;  # single greatest value and its lowest index per row
+pub val SELECT_TOPK_64:  u32 = 1;  # top k values and indices per row, buffer width 64
+pub val SELECT_TOPK_256: u32 = 2;  # top k values and indices per row, buffer width 256
+
+# how the selection kernels partition a row
+pub val SELECT_DIRECT: u32 = 0;  # one workgroup scans the row and writes outputs
+pub val SELECT_SPLIT:  u32 = 1;  # several workgroups each write a part's pairs to scratch
+pub val SELECT_MERGE:  u32 = 2;  # one workgroup reduces the parts' pairs from scratch
+
+# specializations of the selection kernels, kind in m and way in n, which use no other field
+pub val SELECT_ARGMAX_DIRECT:  Blocking = Blocking{m: SELECT_ARGMAX, n: SELECT_DIRECT};
+pub val SELECT_ARGMAX_SPLIT:   Blocking = Blocking{m: SELECT_ARGMAX, n: SELECT_SPLIT};
+pub val SELECT_ARGMAX_MERGE:   Blocking = Blocking{m: SELECT_ARGMAX, n: SELECT_MERGE};
+pub val SELECT_TOPK64_DIRECT:  Blocking = Blocking{m: SELECT_TOPK_64, n: SELECT_DIRECT};
+pub val SELECT_TOPK64_SPLIT:   Blocking = Blocking{m: SELECT_TOPK_64, n: SELECT_SPLIT};
+pub val SELECT_TOPK64_MERGE:   Blocking = Blocking{m: SELECT_TOPK_64, n: SELECT_MERGE};
+pub val SELECT_TOPK256_DIRECT: Blocking = Blocking{m: SELECT_TOPK_256, n: SELECT_DIRECT};
+pub val SELECT_TOPK256_SPLIT:  Blocking = Blocking{m: SELECT_TOPK_256, n: SELECT_SPLIT};
+pub val SELECT_TOPK256_MERGE:  Blocking = Blocking{m: SELECT_TOPK_256, n: SELECT_MERGE};
+
 # specializations of the products by cooperative matrices, by whether elements of the first operand and of the second lie
 # side by side along the contraction. the device gives the invocations of a subgroup in k, and rows = 1 selects split-K
 pub val MATRIX_OUTER_OUTER:       Blocking = Blocking{m: 0, n: 0};
@@ -198,6 +219,9 @@ pub val ROTATE: u32 = 42;  # paired rotary turn of each element and its partner 
 pub val SDPA: u32 = 43;  # fused scaled dot-product attention
 
 pub val DROPOUT: u32 = 44;  # deterministic Philox4x32-10 dropout mask over logical row-major coordinates
+
+pub val ARGMAX: u32 = 45;  # greatest value and lowest index along the inner axis
+pub val TOPK:   u32 = 46;  # k greatest values and indices along the inner axis
 
 # forward specialization 1 and backward shader module order
 pub val SDPA_PLAIN:    u32 = 0;  # prefix visibility only
