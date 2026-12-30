@@ -20,6 +20,7 @@ Version 0.21.2.
 | `paged_attention` | `module` | [`smll_be_vk.paged_attention`](paged_attention.md) |
 | `rotate` | `module` | [`smll_be_vk.rotate`](rotate.md) |
 | `dropout` | `module` | [`smll_be_vk.dropout`](dropout.md) |
+| `select` | `module` | [`smll_be_vk.select`](select.md) |
 | `sdpa` | `module` | [`smll_be_vk.sdpa`](sdpa.md) |
 | `sdpa_tile64` | `module` | [`smll_be_vk.sdpa_tile64`](sdpa_tile64.md) |
 | `sdpa_grad` | `module` | [`smll_be_vk.sdpa_grad`](sdpa_grad.md) |
@@ -73,6 +74,7 @@ Version 0.21.2.
 | [`sdpa_grad_packed`](sdpa_grad_packed.md) | Vulkan 1.1 packed causal backward SDPA compute shaders for head depths up to 64 |
 | [`sdpa_grad_tile`](sdpa_grad_tile.md) | shared 64x32 register-tiled backward SDPA helpers and kernels for head depths up to 64 |
 | [`sdpa_tile64`](sdpa_tile64.md) | Vulkan 1.1 FlashAttention-2 tiled SDPA for head depths up to 64 (40 KiB SMEM, vectorized LDS.128) |
+| [`select`](select.md) | rowwise argmax and top-k selection with one workgroup of 256 invocations per row or split part |
 | [`settle`](settle.md) | reduce split-K partial sums left in scratch in single and store the outputs |
 | [`softmax`](softmax.md) | rows of probabilities and their gradient |
 | [`sweep`](sweep.md) | lower convolution and pooling commands to sweeps of filters over a source |

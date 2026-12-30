@@ -1,0 +1,677 @@
+# rowwise argmax and top-k selection with one workgroup of 256 invocations per row or split part
+#
+# uses strictly Vulkan 1.1 core features (no optional extensions): defines its own bindings so binding 1 stays writable
+# for indices without pulling operand's readonly right buffer, order_key places all NaN bit patterns equal at the lowest
+# key (last in descending argmax/topk selection) and maps -0.0 and +0.0 equally, and pair_before breaks all ties (equal
+# values, signed zeros, and NaNs) by lower index. Ignores s.alpha and s.beta. Preserves original value bits in single
+# outputs except on the unaliased half fast path where operand.raise (OpFSub - 0.0) may quiet or canonicalize half
+# signaling NaN payloads; for matching 16-bit outputs (half -> half, bfloat -> bfloat), preserves -0.0, +0.0,
+# subnormals, and +-inf while operand.half and operand.bfloat quiet signaling NaNs.
+
+use shader.atomic;
+use shader.sync;
+use L: smll_be_vk.layout;
+use smll_be_vk.operand.HALF_BITS;
+use smll_be_vk.operand.HALF_MASK;
+use smll_be_vk.operand.barrier;
+use to_bfloat: smll_be_vk.operand.bfloat;
+use smll_be_vk.operand.four;
+use to_half: smll_be_vk.operand.half;
+use smll_be_vk.operand.raise;
+use smll_be_vk.operand.widen;
+
+val RADIX: u32 = 16;          # partial results reduced together (16 * 16 = L.THREADS)
+val EMPTY: u32 = 0xffffffff;  # sentinel index outside 0..0x7fffffff
+
+rec Words {
+    values: []u32;
+}
+
+rec Quads {
+    values: []u32x4;
+}
+
+rec Span {
+    start: u32;
+    len:   u32;
+}
+
+#[gpu.storage(0, 0, "readonly")]
+var src:     Words;
+#[gpu.storage(0, 0, "readonly")]
+var src_q:   Quads;
+#[gpu.storage(0, 1)]
+var idx_out: Words;
+#[gpu.storage(0, 2)]
+var val_out: Words;
+#[gpu.push]
+var s:       L.Shape;
+#[gpu.builtin("workgroup_id")]
+var group:   u32x3;
+#[gpu.builtin("num_workgroups")]
+var groups:  u32x3;
+#[gpu.builtin("local_invocation_index")]
+var lane:    u32;
+
+# L.SELECT_ARGMAX, L.SELECT_TOPK_64 or L.SELECT_TOPK_256
+#[gpu.spec(0)]
+var kind: u32 = 0;
+# L.SELECT_DIRECT, L.SELECT_SPLIT or L.SELECT_MERGE
+#[gpu.spec(1)]
+var way: u32 = 0;
+
+#[gpu.shared]
+var s_val:   [512]u32;
+#[gpu.shared]
+var s_idx:   [512]u32;
+#[gpu.shared]
+var s_count: u32;
+
+# total order key for binary32 bits: NaN lowest (0), -inf.. -subnorm, -0.0 == +0.0 (0x80000000), +subnorm.. +inf
+fun order_key(bits: u32) u32 {
+    val mag: u32 = bits & 0x7fffffff;
+    if (mag > 0x7f800000)         { ret 0; }
+    if (mag == 0)                 { ret 0x80000000; }
+    if ((bits & 0x80000000) != 0) { ret ~bits; }
+    ret bits | 0x80000000;
+}
+
+# whether (va, ia) precedes (vb, ib) in descending value order with ties broken by lower index
+fun pair_before(va: u32, ia: u32, vb: u32, ib: u32) u1 {
+    if (ia == EMPTY) { ret 0; }
+    if (ib == EMPTY) { ret 1; }
+    val ka: u32 = order_key(va);
+    val kb: u32 = order_key(vb);
+    ret ka > kb || (ka == kb && ia < ib);
+}
+
+fun input_code() u32 {
+    ret (s.types >> (L.A * L.TYPE_WIDTH)) & L.TYPE_MASK;
+}
+
+fun input_aliased() u1 {
+    ret ((s.types >> (L.A * L.TYPE_WIDTH)) & L.ALIASED) != 0;
+}
+
+fun output_code() u32 {
+    ret (s.types >> (L.Y * L.TYPE_WIDTH)) & L.TYPE_MASK;
+}
+
+fun load_word_a(wi: u32, aliased: u1) u32 {
+    if (aliased) { ret atomic.atomic_load_u32(?src.values[wi], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED); }
+    ret src.values[wi];
+}
+
+fun load_src($code: u32, i: u32) u32 {
+    $if (code == L.SINGLE) {
+        ret src.values[i];
+    }
+    $or (code == L.HALF) {
+        ret widen((src.values[i >> 1] >> ((i & 1) * HALF_BITS)) & HALF_MASK):~u32;
+    }
+    $or (code == L.BFLOAT) {
+        ret (src.values[i >> 1] << ((~i & 1) * HALF_BITS)) & ~HALF_MASK;
+    }
+    $or {
+        val ca:      u32 = input_code();
+        val aliased: u1  = input_aliased();
+        if (ca == L.SINGLE) { ret load_word_a(i, aliased); }
+        val w: u32 = load_word_a(i >> 1, aliased);
+        if (ca == L.HALF) { ret widen((w >> ((i & 1) * HALF_BITS)) & HALF_MASK):~u32; }
+        ret (w << ((~i & 1) * HALF_BITS)) & ~HALF_MASK;
+    }
+}
+
+fun unpack_lo($code: u32, w: u32x4) u32x4 {
+    val lo: u32x4 = u32x4{w[0] << HALF_BITS, w[0], w[1] << HALF_BITS, w[1]};
+    $if (code == L.HALF) { ret raise(lo):~u32x4; }
+    $or                  { ret lo & four(~HALF_MASK); }
+}
+
+fun unpack_hi($code: u32, w: u32x4) u32x4 {
+    val hi: u32x4 = u32x4{w[2] << HALF_BITS, w[2], w[3] << HALF_BITS, w[3]};
+    $if (code == L.HALF) { ret raise(hi):~u32x4; }
+    $or                  { ret hi & four(~HALF_MASK); }
+}
+
+fun put_half(yi: u32, h: u32) {
+    val shift: u32 = (yi & 1) * HALF_BITS;
+    atomic.atomic_and_u32(?val_out.values[yi >> 1], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED, ~(HALF_MASK << shift));
+    atomic.atomic_or_u32(?val_out.values[yi >> 1], sync.SCOPE_DEVICE, sync.SEMANTICS_RELAXED, h << shift);
+}
+
+# store selected value bits directly, ignoring s.alpha and s.beta
+fun store_value(yi: u32, val_bits: u32) {
+    val yc: u32 = output_code();
+    if (yc == L.SINGLE) {
+        val_out.values[yi] = val_bits;
+        ret;
+    }
+    var h: u32 = 0;
+    if (yc == L.HALF) { h = to_half(val_bits:~f32); }
+    or                { h = to_bfloat(val_bits:~f32); }
+    put_half(yi, h);
+}
+
+fun split_span(part: u32) Span {
+    if (s.chunk == 0) { ret Span{}; }
+    val parts: u32 = s.inner / s.chunk + (s.inner % s.chunk != 0)::u32;
+    if (part >= parts) { ret Span{}; }
+    val start: u32 = part * s.chunk;
+    val rem:   u32 = s.inner - start;
+    if (rem < s.chunk) { ret Span{start: start, len: rem}; }
+    ret Span{start: start, len: s.chunk};
+}
+
+fun argmax($code: u32, $is_merge: u1) {
+    val total_rows: u32 = s.d0 * s.d1 * s.d2 * s.d3;
+    val g:          u32 = group[1] * groups[0] + group[0];
+    var row:        u32 = g;
+    var part_start: u32 = 0;
+    var part_len:   u32 = s.inner;
+
+    if (way == L.SELECT_SPLIT) {
+        if (g >= total_rows * s.chunks) { ret; }
+        row = g / s.chunks;
+        val span: Span = split_span(g % s.chunks);
+        part_start = span.start;
+        part_len   = span.len;
+    }
+    or {
+        if (g >= total_rows) { ret; }
+    }
+
+    var r:  u32 = row;
+    val i3: u32 = r % s.d3;
+    r = r / s.d3;
+    val i2: u32 = r % s.d2;
+    r = r / s.d2;
+    val i1: u32 = r % s.d1;
+    val i0: u32 = r / s.d1;
+
+    val a_base: u32 = s.a + i0 * s.a0 + i1 * s.a1 + i2 * s.a2 + i3 * s.a3;
+    val i_base: u32 = s.b + i0 * s.b0 + i1 * s.b1 + i2 * s.b2 + i3 * s.b3;
+    val y_base: u32 = s.y + i0 * s.y0 + i1 * s.y1 + i2 * s.y2 + i3 * s.y3;
+
+    var best_v: u32 = 0;
+    var best_i: u32 = EMPTY;
+
+    $if (is_merge) {
+        var p: u32 = lane;
+        for (p < s.chunks) {
+            val at: u32 = 2 * (row * s.chunks + p);
+            val cv: u32 = src.values[at];
+            val ci: u32 = src.values[at + 1];
+            if (pair_before(cv, ci, best_v, best_i)) {
+                best_v = cv;
+                best_i = ci;
+            }
+            p = p + L.THREADS;
+        }
+    }
+    $or {
+        val base: u32 = a_base + part_start;
+        var fast: u1  = 0;
+        $if (code == L.SINGLE) {
+            if (s.astep == 1 && (base & 3) == 0) {
+                fast = 1;
+                var pos: u32 = lane * 4;
+                for (pos < part_len && part_len - pos >= 4) {
+                    val w:   u32x4 = src_q.values[(base + pos) >> 2];
+                    val idx: u32   = part_start + pos;
+                    if (pair_before(w[0], idx, best_v, best_i)) {
+                        best_v = w[0];
+                        best_i = idx;
+                    }
+                    if (pair_before(w[1], idx + 1, best_v, best_i)) {
+                        best_v = w[1];
+                        best_i = idx + 1;
+                    }
+                    if (pair_before(w[2], idx + 2, best_v, best_i)) {
+                        best_v = w[2];
+                        best_i = idx + 2;
+                    }
+                    if (pair_before(w[3], idx + 3, best_v, best_i)) {
+                        best_v = w[3];
+                        best_i = idx + 3;
+                    }
+                    pos = pos + 4 * L.THREADS;
+                }
+                val tail: u32 = (part_len & ~3) + lane;
+                if (tail < part_len) {
+                    val idx: u32 = part_start + tail;
+                    val v:   u32 = load_src(code, base + tail);
+                    if (pair_before(v, idx, best_v, best_i)) {
+                        best_v = v;
+                        best_i = idx;
+                    }
+                }
+            }
+        }
+        $or (code == L.HALF || code == L.BFLOAT) {
+            if (s.astep == 1 && (base & 7) == 0) {
+                fast = 1;
+                var pos: u32 = lane * 8;
+                for (pos < part_len && part_len - pos >= 8) {
+                    val w:   u32x4 = src_q.values[(base + pos) >> 3];
+                    val lo:  u32x4 = unpack_lo(code, w);
+                    val hi:  u32x4 = unpack_hi(code, w);
+                    val idx: u32   = part_start + pos;
+                    if (pair_before(lo[0], idx, best_v, best_i)) {
+                        best_v = lo[0];
+                        best_i = idx;
+                    }
+                    if (pair_before(lo[1], idx + 1, best_v, best_i)) {
+                        best_v = lo[1];
+                        best_i = idx + 1;
+                    }
+                    if (pair_before(lo[2], idx + 2, best_v, best_i)) {
+                        best_v = lo[2];
+                        best_i = idx + 2;
+                    }
+                    if (pair_before(lo[3], idx + 3, best_v, best_i)) {
+                        best_v = lo[3];
+                        best_i = idx + 3;
+                    }
+                    if (pair_before(hi[0], idx + 4, best_v, best_i)) {
+                        best_v = hi[0];
+                        best_i = idx + 4;
+                    }
+                    if (pair_before(hi[1], idx + 5, best_v, best_i)) {
+                        best_v = hi[1];
+                        best_i = idx + 5;
+                    }
+                    if (pair_before(hi[2], idx + 6, best_v, best_i)) {
+                        best_v = hi[2];
+                        best_i = idx + 6;
+                    }
+                    if (pair_before(hi[3], idx + 7, best_v, best_i)) {
+                        best_v = hi[3];
+                        best_i = idx + 7;
+                    }
+                    pos = pos + 8 * L.THREADS;
+                }
+                val tail: u32 = (part_len & ~7) + lane;
+                if (tail < part_len) {
+                    val idx: u32 = part_start + tail;
+                    val v:   u32 = load_src(code, base + tail);
+                    if (pair_before(v, idx, best_v, best_i)) {
+                        best_v = v;
+                        best_i = idx;
+                    }
+                }
+            }
+        }
+        if (!fast) {
+            var j: u32 = lane;
+            for (j < part_len) {
+                val idx: u32 = part_start + j;
+                val v:   u32 = load_src(code, a_base + idx * s.astep);
+                if (pair_before(v, idx, best_v, best_i)) {
+                    best_v = v;
+                    best_i = idx;
+                }
+                j = j + L.THREADS;
+            }
+        }
+    }
+
+    s_val[lane] = best_v;
+    s_idx[lane] = best_i;
+    barrier();
+
+    if (lane < RADIX) {
+        var rv: u32 = best_v;
+        var ri: u32 = best_i;
+        var q:  u32 = 1;
+        for (q < RADIX) {
+            val at: u32 = lane + q * RADIX;
+            val cv: u32 = s_val[at];
+            val ci: u32 = s_idx[at];
+            if (pair_before(cv, ci, rv, ri)) {
+                rv = cv;
+                ri = ci;
+            }
+            q = q + 1;
+        }
+        s_val[lane] = rv;
+        s_idx[lane] = ri;
+    }
+    barrier();
+
+    if (lane == 0) {
+        var fv: u32 = s_val[0];
+        var fi: u32 = s_idx[0];
+        var q:  u32 = 1;
+        for (q < RADIX) {
+            val cv: u32 = s_val[q];
+            val ci: u32 = s_idx[q];
+            if (pair_before(cv, ci, fv, fi)) {
+                fv = cv;
+                fi = ci;
+            }
+            q = q + 1;
+        }
+        if (way == L.SELECT_SPLIT) {
+            val at: u32 = 2 * g;
+            val_out.values[at]     = fv;
+            val_out.values[at + 1] = fi;
+        }
+        or {
+            store_value(y_base, fv);
+            idx_out.values[i_base] = fi;
+        }
+    }
+}
+
+# bitonic sort over s_val/s_idx[off .. off + cap - 1]; dir comes from 0-based lo before adding off
+fun bitonic_sort($off: u32, $cap: u32, $desc: u1) {
+    var size: u32 = 2;
+    for (size <= cap) {
+        var stride: u32 = size >> 1;
+        for (stride > 0) {
+            if (lane < (cap >> 1)) {
+                val lo:           u32 = ((lane & ~(stride - 1)) << 1) | (lane & (stride - 1));
+                val hi:           u32 = lo + stride;
+                val dir:          u1  = (lo & size) == 0;
+                val better_first: u1  = dir == desc;
+                val vlo:          u32 = s_val[off + lo];
+                val ilo:          u32 = s_idx[off + lo];
+                val vhi:          u32 = s_val[off + hi];
+                val ihi:          u32 = s_idx[off + hi];
+                var swap:         u1  = 0;
+                if (better_first) { swap = pair_before(vhi, ihi, vlo, ilo); }
+                or                { swap = pair_before(vlo, ilo, vhi, ihi); }
+                if (swap) {
+                    s_val[off + lo] = vhi;
+                    s_idx[off + lo] = ihi;
+                    s_val[off + hi] = vlo;
+                    s_idx[off + hi] = ilo;
+                }
+            }
+            barrier();
+            stride = stride >> 1;
+        }
+        size = size << 1;
+    }
+}
+
+# merge count candidates at [cap .. cap + count - 1] into sorted descending [0 .. cap - 1]
+fun merge_candidates($cap: u32, count: u32) {
+    if (lane >= count && lane < cap) {
+        s_val[cap + lane] = 0;
+        s_idx[cap + lane] = EMPTY;
+    }
+    barrier();
+
+    bitonic_sort(cap, cap, 0);
+
+    if (lane < cap) {
+        val cv: u32 = s_val[cap + lane];
+        val ci: u32 = s_idx[cap + lane];
+        val mv: u32 = s_val[lane];
+        val mi: u32 = s_idx[lane];
+        if (pair_before(cv, ci, mv, mi)) {
+            s_val[lane] = cv;
+            s_idx[lane] = ci;
+        }
+    }
+    barrier();
+
+    var stride: u32 = cap >> 1;
+    for (stride > 0) {
+        if (lane < (cap >> 1)) {
+            val lo:  u32 = ((lane & ~(stride - 1)) << 1) | (lane & (stride - 1));
+            val hi:  u32 = lo + stride;
+            val vlo: u32 = s_val[lo];
+            val ilo: u32 = s_idx[lo];
+            val vhi: u32 = s_val[hi];
+            val ihi: u32 = s_idx[hi];
+            if (pair_before(vhi, ihi, vlo, ilo)) {
+                s_val[lo] = vhi;
+                s_idx[lo] = ihi;
+                s_val[hi] = vlo;
+                s_idx[hi] = ilo;
+            }
+        }
+        barrier();
+        stride = stride >> 1;
+    }
+}
+
+# append candidate if it beats the current k-th threshold; return idx unchanged only when the buffer is full
+fun offer_one($cap: u32, v: u32, idx: u32, thresh_v: u32, thresh_i: u32) u32 {
+    if (idx == EMPTY)                             { ret EMPTY; }
+    if (!pair_before(v, idx, thresh_v, thresh_i)) { ret EMPTY; }
+    val pos: u32 = atomic.atomic_add_u32(?s_count, sync.SCOPE_WORKGROUP, sync.SEMANTICS_RELAXED, 1);
+    if (pos >= cap) { ret idx; }
+    s_val[cap + pos] = v;
+    s_idx[cap + pos] = idx;
+    ret EMPTY;
+}
+
+fun topk($code: u32, $is_merge: u1, $cap: u32) {
+    val total_rows: u32 = s.d0 * s.d1 * s.d2;
+    val k:          u32 = s.d3;
+    if (k == 0 || k > cap) { ret; }
+
+    val g:          u32 = group[1] * groups[0] + group[0];
+    var row:        u32 = g;
+    var part_start: u32 = 0;
+    var part_len:   u32 = s.inner;
+
+    if (way == L.SELECT_SPLIT) {
+        if (g >= total_rows * s.chunks) { ret; }
+        row = g / s.chunks;
+        val span: Span = split_span(g % s.chunks);
+        part_start = span.start;
+        part_len   = span.len;
+    }
+    or {
+        if (g >= total_rows) { ret; }
+        $if (is_merge) {
+            part_len = s.chunks * k;
+        }
+    }
+
+    var r:  u32 = row;
+    val i2: u32 = r % s.d2;
+    r = r / s.d2;
+    val i1: u32 = r % s.d1;
+    val i0: u32 = r / s.d1;
+
+    val a_base: u32 = s.a + i0 * s.a0 + i1 * s.a1 + i2 * s.a2;
+    val i_base: u32 = s.b + i0 * s.b0 + i1 * s.b1 + i2 * s.b2;
+    val y_base: u32 = s.y + i0 * s.y0 + i1 * s.y1 + i2 * s.y2;
+
+    if (lane < cap) {
+        var iv: u32 = 0;
+        var ii: u32 = EMPTY;
+        if (lane < part_len) {
+            $if (is_merge) {
+                val at: u32 = 2 * (row * part_len + lane);
+                iv = src.values[at];
+                ii = src.values[at + 1];
+            }
+            $or {
+                ii = part_start + lane;
+                iv = load_src(code, a_base + ii * s.astep);
+            }
+        }
+        s_val[lane] = iv;
+        s_idx[lane] = ii;
+    }
+    if (lane == 0) {
+        s_count = 0;
+    }
+    barrier();
+
+    bitonic_sort(0, cap, 1);
+    var thresh_v: u32 = s_val[k - 1];
+    var thresh_i: u32 = s_idx[k - 1];
+
+    var wave: u32 = cap;
+    for (wave < part_len) {
+        val pos: u32 = wave + lane * 4;
+        var v0:  u32 = 0;
+        var v1:  u32 = 0;
+        var v2:  u32 = 0;
+        var v3:  u32 = 0;
+        var i0:  u32 = EMPTY;
+        var i1:  u32 = EMPTY;
+        var i2:  u32 = EMPTY;
+        var i3:  u32 = EMPTY;
+
+        $if (is_merge) {
+            if (pos < part_len) {
+                val a0: u32 = 2 * (row * part_len + pos);
+                v0 = src.values[a0];
+                i0 = src.values[a0 + 1];
+            }
+            if (pos < part_len && part_len - pos > 1) {
+                val a1: u32 = 2 * (row * part_len + pos + 1);
+                v1 = src.values[a1];
+                i1 = src.values[a1 + 1];
+            }
+            if (pos < part_len && part_len - pos > 2) {
+                val a2: u32 = 2 * (row * part_len + pos + 2);
+                v2 = src.values[a2];
+                i2 = src.values[a2 + 1];
+            }
+            if (pos < part_len && part_len - pos > 3) {
+                val a3: u32 = 2 * (row * part_len + pos + 3);
+                v3 = src.values[a3];
+                i3 = src.values[a3 + 1];
+            }
+        }
+        $or {
+            val has4:   u1 = pos < part_len && part_len - pos >= 4;
+            var loaded: u1 = 0;
+            $if (code == L.SINGLE) {
+                if (s.astep == 1 && ((a_base + part_start) & 3) == 0 && has4) {
+                    val w: u32x4 = src_q.values[(a_base + part_start + pos) >> 2];
+                    v0     = w[0];
+                    v1     = w[1];
+                    v2     = w[2];
+                    v3     = w[3];
+                    i0     = part_start + pos;
+                    i1     = i0 + 1;
+                    i2     = i0 + 2;
+                    i3     = i0 + 3;
+                    loaded = 1;
+                }
+            }
+            $or (code == L.HALF || code == L.BFLOAT) {
+                if (s.astep == 1 && ((a_base + part_start) & 1) == 0 && has4) {
+                    val wi: u32   = (a_base + part_start + pos) >> 1;
+                    val w0: u32   = src.values[wi];
+                    val w1: u32   = src.values[wi + 1];
+                    val u:  u32x4 = unpack_lo(code, u32x4{w0, w1, 0, 0});
+                    v0     = u[0];
+                    v1     = u[1];
+                    v2     = u[2];
+                    v3     = u[3];
+                    i0     = part_start + pos;
+                    i1     = i0 + 1;
+                    i2     = i0 + 2;
+                    i3     = i0 + 3;
+                    loaded = 1;
+                }
+            }
+            if (!loaded) {
+                if (pos < part_len) {
+                    i0 = part_start + pos;
+                    v0 = load_src(code, a_base + i0 * s.astep);
+                }
+                if (pos < part_len && part_len - pos > 1) {
+                    i1 = part_start + pos + 1;
+                    v1 = load_src(code, a_base + i1 * s.astep);
+                }
+                if (pos < part_len && part_len - pos > 2) {
+                    i2 = part_start + pos + 2;
+                    v2 = load_src(code, a_base + i2 * s.astep);
+                }
+                if (pos < part_len && part_len - pos > 3) {
+                    i3 = part_start + pos + 3;
+                    v3 = load_src(code, a_base + i3 * s.astep);
+                }
+            }
+        }
+
+        i0 = offer_one(cap, v0, i0, thresh_v, thresh_i);
+        i1 = offer_one(cap, v1, i1, thresh_v, thresh_i);
+        i2 = offer_one(cap, v2, i2, thresh_v, thresh_i);
+        i3 = offer_one(cap, v3, i3, thresh_v, thresh_i);
+        barrier();
+
+        for (s_count >= cap) {
+            merge_candidates(cap, cap);
+            thresh_v = s_val[k - 1];
+            thresh_i = s_idx[k - 1];
+            if (lane == 0) {
+                s_count = 0;
+            }
+            barrier();
+            i0 = offer_one(cap, v0, i0, thresh_v, thresh_i);
+            i1 = offer_one(cap, v1, i1, thresh_v, thresh_i);
+            i2 = offer_one(cap, v2, i2, thresh_v, thresh_i);
+            i3 = offer_one(cap, v3, i3, thresh_v, thresh_i);
+            barrier();
+        }
+        barrier();
+        wave = wave + 4 * L.THREADS;
+    }
+
+    val rem: u32 = s_count;
+    if (rem > 0) {
+        merge_candidates(cap, rem);
+    }
+
+    if (lane < k) {
+        if (way == L.SELECT_SPLIT) {
+            val out_at: u32 = 2 * (g * k + lane);
+            val_out.values[out_at]     = s_val[lane];
+            val_out.values[out_at + 1] = s_idx[lane];
+        }
+        or {
+            store_value(y_base + lane * s.y3, s_val[lane]);
+            idx_out.values[i_base + lane * s.b3] = s_idx[lane];
+        }
+    }
+}
+
+fun select($code: u32, $is_merge: u1) {
+    if (kind == L.SELECT_ARGMAX)  { argmax(code, is_merge); }
+    or (kind == L.SELECT_TOPK_64) { topk(code, is_merge, 64); }
+    or                            { topk(code, is_merge, 256); }
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun single() {
+    select(L.SINGLE, 0);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun half() {
+    select(L.HALF, 0);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun bfloat() {
+    select(L.BFLOAT, 0);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun mixed() {
+    select(L.MIXED, 0);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun merge() {
+    select(L.SINGLE, 1);
+}

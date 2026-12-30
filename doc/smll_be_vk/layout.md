@@ -99,6 +99,21 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `WINDOW_MEASURED` | `Blocking` | `Blocking{...}` |  |
 | `WINDOW_JOINED` | `Blocking` | `Blocking{...}` |  |
 | `WINDOW_GIVEN` | `Blocking` | `Blocking{...}` |  |
+| `SELECT_ARGMAX` | `u32` | `0` | what the selection kernels compute |
+| `SELECT_TOPK_64` | `u32` | `1` | top k values and indices per row, buffer width 64 |
+| `SELECT_TOPK_256` | `u32` | `2` | top k values and indices per row, buffer width 256 |
+| `SELECT_DIRECT` | `u32` | `0` | how the selection kernels partition a row |
+| `SELECT_SPLIT` | `u32` | `1` | several workgroups each write a part's pairs to scratch |
+| `SELECT_MERGE` | `u32` | `2` | one workgroup reduces the parts' pairs from scratch |
+| `SELECT_ARGMAX_DIRECT` | `Blocking` | `Blocking{...}` | specializations of the selection kernels, kind in m and way in n, which use no other field |
+| `SELECT_ARGMAX_SPLIT` | `Blocking` | `Blocking{...}` |  |
+| `SELECT_ARGMAX_MERGE` | `Blocking` | `Blocking{...}` |  |
+| `SELECT_TOPK64_DIRECT` | `Blocking` | `Blocking{...}` |  |
+| `SELECT_TOPK64_SPLIT` | `Blocking` | `Blocking{...}` |  |
+| `SELECT_TOPK64_MERGE` | `Blocking` | `Blocking{...}` |  |
+| `SELECT_TOPK256_DIRECT` | `Blocking` | `Blocking{...}` |  |
+| `SELECT_TOPK256_SPLIT` | `Blocking` | `Blocking{...}` |  |
+| `SELECT_TOPK256_MERGE` | `Blocking` | `Blocking{...}` |  |
 | `MATRIX_OUTER_OUTER` | `Blocking` | `Blocking{...}` | specializations of the products by cooperative matrices, by whether elements of the first operand and of the second lie side by side along the contraction |
 | `MATRIX_OUTER_INNER` | `Blocking` | `Blocking{...}` |  |
 | `MATRIX_INNER_OUTER` | `Blocking` | `Blocking{...}` |  |
@@ -153,6 +168,8 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `ROTATE` | `u32` | `42` | paired rotary turn of each element and its partner a step away |
 | `SDPA` | `u32` | `43` | fused scaled dot-product attention |
 | `DROPOUT` | `u32` | `44` | deterministic Philox4x32-10 dropout mask over logical row-major coordinates |
+| `ARGMAX` | `u32` | `45` | greatest value and lowest index along the inner axis |
+| `TOPK` | `u32` | `46` | k greatest values and indices along the inner axis |
 | `SDPA_PLAIN` | `u32` | `0` | forward specialization 1 and backward shader module order |
 | `SDPA_ADDITIVE` | `u32` | `1` | additive score bias |
 | `SDPA_PACKED` | `u32` | `2` | causal attention within each document |
