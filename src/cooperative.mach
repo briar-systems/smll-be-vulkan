@@ -65,33 +65,41 @@ val SIZES: [_]Size = [_]Size{
 
 # optional compute features to enable, with built-in shader choices kept separate
 # ---
-# sizes:                matrices it multiplies fastest in each format among those with a module, nil where it has none
-# lanes:                requested subgroup size, 32 where supported for wide native subgroups
-# native:               the device's native subgroupSize
-# groups:               most subgroups of a built-in cooperative workgroup
-# version:              physical device API version
-# min_subgroup:         smallest required compute subgroup, zero without size control
-# max_subgroup:         largest required compute subgroup, zero without size control
-# byte_access:          storageBuffer8BitAccess
-# shader_float16:       shaderFloat16 arithmetic
-# shader_int8:          shaderInt8 arithmetic
-# coop_half_16x16x16:   subgroup half product with single sums
-# coop_bfloat_16x16x16: subgroup bfloat product with single sums
-# coop_int8_16x16x16:   subgroup signed byte product with signed 32-bit sums
+# sizes:                         matrices it multiplies fastest in each format among those with a module, nil where it has none
+# lanes:                         requested subgroup size, 32 where supported for wide native subgroups
+# native:                        the device's native subgroupSize
+# groups:                        most subgroups of a built-in cooperative workgroup
+# version:                       physical device API version
+# min_subgroup:                  smallest required compute subgroup, zero without size control
+# max_subgroup:                  largest required compute subgroup, zero without size control
+# max_workgroup_subgroups:       most subgroups in a compute workgroup on Vulkan 1.3 or with compute subgroup control enabled, zero otherwise
+# subgroup_supported_stages:     shader stages supporting subgroup operations, zero if properties were unavailable
+# subgroup_supported_operations: subgroup operation bits supported by the device, zero if properties were unavailable
+# compute_full_subgroups:        computeFullSubgroups enabled independently of subgroup size control
+# byte_access:                   storageBuffer8BitAccess
+# shader_float16:                shaderFloat16 arithmetic
+# shader_int8:                   shaderInt8 arithmetic
+# coop_half_16x16x16:            subgroup half product with single sums
+# coop_bfloat_16x16x16:          subgroup bfloat product with single sums
+# coop_int8_16x16x16:            subgroup signed byte product with signed 32-bit sums
 pub rec Offer {
-    sizes:                [FORMATS]*Size;
-    lanes:                u32;
-    native:               u32;
-    groups:               u32;
-    version:              u32;
-    min_subgroup:         u32;
-    max_subgroup:         u32;
-    byte_access:          u1;
-    shader_float16:       u1;
-    shader_int8:          u1;
-    coop_half_16x16x16:   u1;
-    coop_bfloat_16x16x16: u1;
-    coop_int8_16x16x16:   u1;
+    sizes:                         [FORMATS]*Size;
+    lanes:                         u32;
+    native:                        u32;
+    groups:                        u32;
+    version:                       u32;
+    min_subgroup:                  u32;
+    max_subgroup:                  u32;
+    max_workgroup_subgroups:       u32;
+    subgroup_supported_stages:     u32;
+    subgroup_supported_operations: u32;
+    compute_full_subgroups:        u1;
+    byte_access:                   u1;
+    shader_float16:                u1;
+    shader_int8:                   u1;
+    coop_half_16x16x16:            u1;
+    coop_bfloat_16x16x16:          u1;
+    coop_int8_16x16x16:            u1;
 }
 
 # whether a built-in matrix module can run
@@ -112,7 +120,7 @@ fun enabled(o: *Offer) Paths {
     val bfloat: u1 = o.sizes[BFLOAT] != nil || o.coop_bfloat_16x16x16;
     ret Paths{
         bytes:   o.byte_access, arithmetic: o.shader_int8 || o.shader_float16 || o.sizes[HALF] != nil,
-        control: o.min_subgroup != 0 || offered(o), bfloat: bfloat,
+        control: o.min_subgroup != 0 || o.compute_full_subgroups || offered(o), bfloat: bfloat,
         matrix:  bfloat || o.sizes[HALF] != nil || o.coop_half_16x16x16 || o.coop_int8_16x16x16
     };
 }
@@ -204,11 +212,14 @@ fun complete(f: *Features, format: u32) u1 {
 # ret: head of the device feature chain
 pub fun request(o: *Offer, f: *Features) ptr {
     @f = Features{};
-    val paths: Paths = enabled(o);
+    val paths:          Paths = enabled(o);
+    val size_control:   u1    = o.min_subgroup != 0 || offered(o);
+    val full_subgroups: u1    = o.compute_full_subgroups || offered(o);
     f.matrix.cooperativeMatrix               = paths.matrix::u32;
     f.bfloat.shaderBFloat16Type              = paths.bfloat::u32;
     f.bfloat.shaderBFloat16CooperativeMatrix = paths.bfloat::u32;
-    f.newest.subgroupSizeControl             = paths.control::u32;
+    f.newest.subgroupSizeControl             = size_control::u32;
+    f.newest.computeFullSubgroups            = full_subgroups::u32;
     f.newer.storageBuffer8BitAccess          = o.byte_access::u32;
     f.newer.shaderFloat16                    = (o.shader_float16 || o.sizes[HALF] != nil)::u32;
     f.newer.shaderInt8                       = o.shader_int8::u32;
@@ -216,7 +227,6 @@ pub fun request(o: *Offer, f: *Features) ptr {
     # with the Vulkan memory model on, the other shaders' atomics need device scope
     f.newer.vulkanMemoryModelDeviceScope = paths.matrix::u32;
     if (offered(o)) {
-        f.newest.computeFullSubgroups                = 1;
         f.newest.maintenance4                        = 1;
         f.newest.shaderZeroInitializeWorkgroupMemory = 1;
         f.older.storageBuffer16BitAccess             = 1;
@@ -225,6 +235,7 @@ pub fun request(o: *Offer, f: *Features) ptr {
     f.arithmetic.shaderFloat16           = f.newer.shaderFloat16;
     f.arithmetic.shaderInt8              = f.newer.shaderInt8;
     f.control.subgroupSizeControl        = f.newest.subgroupSizeControl;
+    f.control.computeFullSubgroups       = f.newest.computeFullSubgroups;
     f.model.vulkanMemoryModel            = f.newer.vulkanMemoryModel;
     f.model.vulkanMemoryModelDeviceScope = f.newer.vulkanMemoryModelDeviceScope;
     ret chain(f, o.version, paths);
@@ -352,18 +363,31 @@ fun query(api: *vk.InstanceDispatch, physical: vk.PhysicalDevice, version: u32, 
         has.newer.vulkanMemoryModel            = has.model.vulkanMemoryModel;
         has.newer.vulkanMemoryModelDeviceScope = has.model.vulkanMemoryModelDeviceScope;
     }
-    if (version < CORE_13) { has.newest.subgroupSizeControl = has.control.subgroupSizeControl; }
+    if (version < CORE_13) {
+        has.newest.subgroupSizeControl  = has.control.subgroupSizeControl;
+        has.newest.computeFullSubgroups = has.control.computeFullSubgroups;
+    }
 }
 
 # required subgroup size is optional even with subgroupSizeControl, and is stage specific
-fun subgroups(o: *Offer, has: *Features, native: u32, control: *vk.PhysicalDeviceSubgroupSizeControlProperties) {
-    o.native = native;
+fun subgroups(o: *Offer, has: *Features, props: *vk.PhysicalDeviceSubgroupProperties,
+    control: *vk.PhysicalDeviceSubgroupSizeControlProperties) {
+    o.native                        = props.subgroupSize;
+    o.subgroup_supported_stages     = props.supportedStages;
+    o.subgroup_supported_operations = props.supportedOperations;
+    o.min_subgroup                  = 0;
+    o.max_subgroup                  = 0;
+    o.max_workgroup_subgroups       = 0;
+    o.compute_full_subgroups        = has.newest.computeFullSubgroups != 0;
     if (has.newest.subgroupSizeControl != 0 && (control.requiredSubgroupSizeStages & vk.SHADER_STAGE_COMPUTE_BIT) != 0 &&
         control.minSubgroupSize != 0 && control.maxSubgroupSize >= control.minSubgroupSize) {
         o.min_subgroup = control.minSubgroupSize;
         o.max_subgroup = control.maxSubgroupSize;
     }
-    o.lanes = choose_lanes(native, o.min_subgroup, o.max_subgroup);
+    if (o.version >= CORE_13 || o.min_subgroup != 0 || o.compute_full_subgroups) {
+        o.max_workgroup_subgroups = control.maxComputeWorkgroupSubgroups;
+    }
+    o.lanes = choose_lanes(o.native, o.min_subgroup, o.max_subgroup);
 }
 
 # exact custom-kernel shapes are independent of built-in tile choices and workgroup limits
@@ -421,13 +445,13 @@ pub fun offer(api: *vk.InstanceDispatch, physical: vk.PhysicalDevice, version: u
         sType: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES
     };
     if (has.matrix.cooperativeMatrix != 0) { subgroup.pNext = ?matrix; }
-    if (has.newest.subgroupSizeControl != 0) {
+    if (paths.control) {
         control.pNext  = subgroup.pNext;
         subgroup.pNext = ?control;
     }
     var properties: vk.PhysicalDeviceProperties2 = vk.PhysicalDeviceProperties2{sType: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, pNext: ?subgroup};
     api.vkGetPhysicalDeviceProperties2(physical, ?properties);
-    subgroups(?out, ?has, subgroup.subgroupSize, ?control);
+    subgroups(?out, ?has, ?subgroup, ?control);
 
     # SPV_KHR_cooperative_matrix requires VulkanMemoryModel, including device scope for our other shaders
     if ((matrix.cooperativeMatrixSupportedStages & vk.SHADER_STAGE_COMPUTE_BIT) == 0 || has.newer.vulkanMemoryModel == 0 ||
@@ -684,39 +708,444 @@ test custom_features__extension_and_core_paths {
     val core: Paths = available(CORE_13, nil, 0);
     if (!core.bytes || !core.arithmetic || !core.control || core.matrix) { ret 4; }
 
-    var f:       Features;
-    var info:    vk.DeviceCreateInfo;
-    var o:       Offer                                          = Offer{version: core11, shader_int8: 1};
+    var f:     Features;
+    var info:  vk.DeviceCreateInfo;
+    var o:     Offer                               = Offer{version: core11, shader_int8: 1};
+    var props: vk.PhysicalDeviceSubgroupProperties = vk.PhysicalDeviceSubgroupProperties{
+        subgroupSize:        64,
+        supportedStages:     vk.SHADER_STAGE_COMPUTE_BIT | vk.SHADER_STAGE_VERTEX_BIT,
+        supportedOperations: vk.SUBGROUP_FEATURE_BASIC_BIT | vk.SUBGROUP_FEATURE_BALLOT_BIT | vk.SUBGROUP_FEATURE_ARITHMETIC_BIT
+    };
     var control: vk.PhysicalDeviceSubgroupSizeControlProperties = vk.PhysicalDeviceSubgroupSizeControlProperties{
-        minSubgroupSize: 32, maxSubgroupSize: 64
+        minSubgroupSize: 32, maxSubgroupSize: 64, maxComputeWorkgroupSubgroups: 16
     };
     f.newest.subgroupSizeControl = 1;
-    subgroups(?o, ?f, 64, ?control);
-    if (o.min_subgroup != 0 || o.lanes != 64) { ret 5; }
+    subgroups(?o, ?f, ?props, ?control);
+    if (o.min_subgroup != 0 || o.max_subgroup != 0 || o.native != 64 || o.lanes != 64 ||
+        o.subgroup_supported_stages != props.supportedStages ||
+        o.subgroup_supported_operations != props.supportedOperations ||
+        o.max_workgroup_subgroups != 0 || o.compute_full_subgroups) { ret 5; }
     control.requiredSubgroupSizeStages = vk.SHADER_STAGE_COMPUTE_BIT;
     f.newest.subgroupSizeControl       = 0;
-    subgroups(?o, ?f, 64, ?control);
-    if (o.min_subgroup != 0 || o.lanes != 64) { ret 6; }
+    subgroups(?o, ?f, ?props, ?control);
+    if (o.min_subgroup != 0 || o.max_subgroup != 0 || o.native != 64 || o.lanes != 64 ||
+        o.subgroup_supported_stages != props.supportedStages ||
+        o.subgroup_supported_operations != props.supportedOperations ||
+        o.max_workgroup_subgroups != 0 || o.compute_full_subgroups) { ret 6; }
     f.newest.subgroupSizeControl = 1;
-    subgroups(?o, ?f, 64, ?control);
-    if (o.min_subgroup != 32 || o.max_subgroup != 64 || o.native != 64 || o.lanes != 32) { ret 7; }
+    subgroups(?o, ?f, ?props, ?control);
+    if (o.min_subgroup != 32 || o.max_subgroup != 64 || o.native != 64 || o.lanes != 32 ||
+        o.subgroup_supported_stages != props.supportedStages ||
+        o.subgroup_supported_operations != props.supportedOperations ||
+        o.max_workgroup_subgroups != 16 || o.compute_full_subgroups) { ret 7; }
 
     # arithmetic and control without byte storage or any cooperative extension
     configure(?o, ?f, ?info);
     if (info.enabledExtensionCount != 2 || !str_equals(f.names[0], ARITHMETIC) || !str_equals(f.names[1], SUBGROUP_CONTROL)) { ret 8; }
     if (info.pNext != ?f.arithmetic || f.arithmetic.shaderInt8 != 1 || f.arithmetic.pNext != ?f.control ||
-        f.control.subgroupSizeControl != 1 || f.control.pNext != nil) { ret 9; }
+        f.control.subgroupSizeControl != 1 || f.control.computeFullSubgroups != 0 || f.control.pNext != nil) { ret 9; }
     o.version     = CORE_12;
     o.shader_int8 = 0;
     o.byte_access = 1;
     configure(?o, ?f, ?info);
     if (info.enabledExtensionCount != 1 || !str_equals(f.names[0], SUBGROUP_CONTROL) || info.pNext != ?f.newer ||
-        f.newer.storageBuffer8BitAccess != 1 || f.newer.shaderInt8 != 0 || f.newer.pNext != ?f.control) { ret 10; }
+        f.newer.storageBuffer8BitAccess != 1 || f.newer.shaderInt8 != 0 || f.newer.pNext != ?f.control ||
+        f.control.subgroupSizeControl != 1 || f.control.computeFullSubgroups != 0) { ret 10; }
     o.version        = CORE_13;
     o.shader_float16 = 1;
     configure(?o, ?f, ?info);
     if (info.enabledExtensionCount != 0 || info.pNext != ?f.newer || f.newer.shaderFloat16 != 1 ||
         f.newer.pNext != ?f.newest || f.newest.subgroupSizeControl != 1 || f.newest.computeFullSubgroups != 0) { ret 11; }
+}
+
+#[testing]
+fun has_stype(head: ptr, kind: i32) u1 {
+    var cur: *vk.BaseOutStructure = head;
+    for (cur != nil) {
+        if (cur.sType == kind) { ret 1; }
+        cur = cur.pNext;
+    }
+    ret 0;
+}
+
+#[testing]
+rec OfferMock {
+    exts:                 [4]vk.ExtensionProperties;
+    ext_count:            u32;
+    size_control:         u1;
+    full_subgroups:       u1;
+    subgroup_props:       vk.PhysicalDeviceSubgroupProperties;
+    control_props:        vk.PhysicalDeviceSubgroupSizeControlProperties;
+    features_calls:       u32;
+    props_calls:          u32;
+    saw_control_features: u1;
+    saw_core13_features:  u1;
+    saw_subgroup_props:   u1;
+    saw_control_props:    u1;
+}
+
+#[testing]
+var om: OfferMock;
+
+#[testing]
+#[convention("platform")]
+fun mock_enum_device_exts(physical: vk.PhysicalDevice, layer: *u8, count: *u32, out: *vk.ExtensionProperties) i32 {
+    if (count == nil) { ret vk.SUCCESS; }
+    if (out == nil) {
+        @count = om.ext_count;
+        ret vk.SUCCESS;
+    }
+    var limit: u32 = om.ext_count;
+    if (@count < limit) { limit = @count; }
+    var i: u32 = 0;
+    for (i < limit) {
+        out[i] = om.exts[i];
+        i      = i + 1;
+    }
+    @count = limit;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mock_get_physical_features2(physical: vk.PhysicalDevice, out: *vk.PhysicalDeviceFeatures2) {
+    om.features_calls = om.features_calls + 1;
+    if (out == nil) { ret; }
+    var cur: *vk.BaseOutStructure = out.pNext;
+    for (cur != nil) {
+        val raw: ptr = cur;
+        if (cur.sType == vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES) {
+            om.saw_control_features = 1;
+            val ctl: *vk.PhysicalDeviceSubgroupSizeControlFeatures = raw;
+            ctl.subgroupSizeControl  = om.size_control::u32;
+            ctl.computeFullSubgroups = om.full_subgroups::u32;
+        }
+        or (cur.sType == vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+            om.saw_core13_features = 1;
+            val v13: *vk.PhysicalDeviceVulkan13Features = raw;
+            v13.subgroupSizeControl  = om.size_control::u32;
+            v13.computeFullSubgroups = om.full_subgroups::u32;
+        }
+        cur = cur.pNext;
+    }
+}
+
+#[testing]
+#[convention("platform")]
+fun mock_get_physical_props2(physical: vk.PhysicalDevice, out: *vk.PhysicalDeviceProperties2) {
+    om.props_calls = om.props_calls + 1;
+    if (out == nil) { ret; }
+    var cur: *vk.BaseOutStructure = out.pNext;
+    for (cur != nil) {
+        val raw: ptr = cur;
+        if (cur.sType == vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES) {
+            om.saw_subgroup_props = 1;
+            val sg: *vk.PhysicalDeviceSubgroupProperties = raw;
+            sg.subgroupSize        = om.subgroup_props.subgroupSize;
+            sg.supportedStages     = om.subgroup_props.supportedStages;
+            sg.supportedOperations = om.subgroup_props.supportedOperations;
+        }
+        or (cur.sType == vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES) {
+            om.saw_control_props = 1;
+            val ctl: *vk.PhysicalDeviceSubgroupSizeControlProperties = raw;
+            ctl.minSubgroupSize              = om.control_props.minSubgroupSize;
+            ctl.maxSubgroupSize              = om.control_props.maxSubgroupSize;
+            ctl.maxComputeWorkgroupSubgroups = om.control_props.maxComputeWorkgroupSubgroups;
+            ctl.requiredSubgroupSizeStages   = om.control_props.requiredSubgroupSizeStages;
+        }
+        cur = cur.pNext;
+    }
+}
+
+test custom_features__independent_subgroup_controls {
+    val core11:   u32                                 = (1u32 << 22) | (1u32 << 12);
+    val versions: [2]u32                              = [2]u32{core11, CORE_13};
+    var props:    vk.PhysicalDeviceSubgroupProperties = vk.PhysicalDeviceSubgroupProperties{
+        subgroupSize:        64,
+        supportedStages:     vk.SHADER_STAGE_COMPUTE_BIT | vk.SHADER_STAGE_FRAGMENT_BIT,
+        supportedOperations: vk.SUBGROUP_FEATURE_BASIC_BIT | vk.SUBGROUP_FEATURE_SHUFFLE_BIT | vk.SUBGROUP_FEATURE_ARITHMETIC_BIT
+    };
+    var control: vk.PhysicalDeviceSubgroupSizeControlProperties = vk.PhysicalDeviceSubgroupSizeControlProperties{
+        minSubgroupSize:            32, maxSubgroupSize: 64, maxComputeWorkgroupSubgroups: 24,
+        requiredSubgroupSizeStages: vk.SHADER_STAGE_COMPUTE_BIT
+    };
+    var no_comp: vk.PhysicalDeviceSubgroupSizeControlProperties = control;
+    no_comp.requiredSubgroupSizeStages = 0;
+
+    var vi: usize = 0;
+    for (vi < $length_of(versions)) {
+        val ver:  u32 = versions[vi];
+        val is13: u1  = ver >= CORE_13;
+        val base: i32 = (vi * 50)::i32;
+
+        # (0, 0): clears stale subgroup limits/controls; max_workgroup_subgroups kept only on 1.3
+        var has:  Features;
+        var f:    Features;
+        var info: vk.DeviceCreateInfo;
+        var o:    Offer = Offer{
+            version:                 ver, min_subgroup: 16, max_subgroup: 64,
+            max_workgroup_subgroups: 9, compute_full_subgroups: 1
+        };
+        subgroups(?o, ?has, ?props, ?control);
+        var want_wg: u32 = 0;
+        if (is13) { want_wg = 24; }
+        if (o.native != 64 || o.lanes != 64 || o.min_subgroup != 0 || o.max_subgroup != 0 ||
+            o.subgroup_supported_stages != props.supportedStages ||
+            o.subgroup_supported_operations != props.supportedOperations ||
+            o.max_workgroup_subgroups != want_wg || o.compute_full_subgroups ||
+            enabled(?o).control || enabled(?o).matrix || offered(?o)) { ret base + 1; }
+        configure(?o, ?f, ?info);
+        if (info.enabledExtensionCount != 0 || info.ppEnabledExtensionNames != nil || info.pNext != nil ||
+            has_stype(info.pNext, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES) ||
+            has_stype(info.pNext, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) ||
+            has_stype(info.pNext, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) ||
+            f.control.subgroupSizeControl != 0 || f.control.computeFullSubgroups != 0 ||
+            f.newest.subgroupSizeControl != 0 || f.newest.computeFullSubgroups != 0 ||
+            f.newest.maintenance4 != 0 || f.newest.shaderZeroInitializeWorkgroupMemory != 0 ||
+            f.older.storageBuffer16BitAccess != 0) { ret base + 2; }
+
+        # (1, 0): requests subgroupSizeControl only
+        has                            = Features{};
+        has.newest.subgroupSizeControl = 1;
+        o                              = Offer{version: ver};
+        subgroups(?o, ?has, ?props, ?control);
+        if (o.native != 64 || o.lanes != 32 || o.min_subgroup != 32 || o.max_subgroup != 64 ||
+            o.subgroup_supported_stages != props.supportedStages ||
+            o.subgroup_supported_operations != props.supportedOperations ||
+            o.max_workgroup_subgroups != 24 || o.compute_full_subgroups ||
+            !enabled(?o).control || enabled(?o).matrix || offered(?o)) { ret base + 3; }
+        configure(?o, ?f, ?info);
+        if (is13) {
+            if (info.enabledExtensionCount != 0 || info.ppEnabledExtensionNames != nil || info.pNext != ?f.newest ||
+                f.newest.pNext != nil || f.newest.subgroupSizeControl != 1 || f.newest.computeFullSubgroups != 0 ||
+                has_stype(info.pNext, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES)) { ret base + 4; }
+        }
+        or {
+            if (info.enabledExtensionCount != 1 || !str_equals(f.names[0], SUBGROUP_CONTROL) ||
+                info.pNext != ?f.control || f.control.pNext != nil ||
+                f.control.subgroupSizeControl != 1 || f.control.computeFullSubgroups != 0 ||
+                has_stype(info.pNext, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)) { ret base + 5; }
+        }
+        if (f.newest.maintenance4 != 0 || f.newest.shaderZeroInitializeWorkgroupMemory != 0 ||
+            f.older.storageBuffer16BitAccess != 0 ||
+            has_stype(info.pNext, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES)) { ret base + 6; }
+
+        # (0, 1) with subgroupSizeControl == 0
+        has                             = Features{};
+        has.newest.computeFullSubgroups = 1;
+        o                               = Offer{version: ver};
+        subgroups(?o, ?has, ?props, ?control);
+        if (o.native != 64 || o.lanes != 64 || o.min_subgroup != 0 || o.max_subgroup != 0 ||
+            o.subgroup_supported_stages != props.supportedStages ||
+            o.subgroup_supported_operations != props.supportedOperations ||
+            o.max_workgroup_subgroups != 24 || !o.compute_full_subgroups ||
+            !enabled(?o).control || enabled(?o).matrix || offered(?o)) { ret base + 7; }
+        configure(?o, ?f, ?info);
+        if (is13) {
+            if (info.enabledExtensionCount != 0 || info.ppEnabledExtensionNames != nil || info.pNext != ?f.newest ||
+                f.newest.pNext != nil || f.newest.subgroupSizeControl != 0 || f.newest.computeFullSubgroups != 1 ||
+                has_stype(info.pNext, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES)) { ret base + 8; }
+        }
+        or {
+            if (info.enabledExtensionCount != 1 || !str_equals(f.names[0], SUBGROUP_CONTROL) ||
+                info.pNext != ?f.control || f.control.pNext != nil ||
+                f.control.subgroupSizeControl != 0 || f.control.computeFullSubgroups != 1 ||
+                f.newest.subgroupSizeControl != 0 || f.newest.computeFullSubgroups != 1 ||
+                has_stype(info.pNext, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)) { ret base + 9; }
+        }
+        if (f.newest.maintenance4 != 0 || f.newest.shaderZeroInitializeWorkgroupMemory != 0 ||
+            f.older.storageBuffer16BitAccess != 0 ||
+            has_stype(info.pNext, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES)) { ret base + 10; }
+
+        # (0, 1) with subgroupSizeControl == 1 lacking SHADER_STAGE_COMPUTE_BIT
+        has                             = Features{};
+        has.newest.subgroupSizeControl  = 1;
+        has.newest.computeFullSubgroups = 1;
+        o                               = Offer{version: ver};
+        subgroups(?o, ?has, ?props, ?no_comp);
+        if (o.native != 64 || o.lanes != 64 || o.min_subgroup != 0 || o.max_subgroup != 0 ||
+            o.subgroup_supported_stages != props.supportedStages ||
+            o.subgroup_supported_operations != props.supportedOperations ||
+            o.max_workgroup_subgroups != 24 || !o.compute_full_subgroups ||
+            !enabled(?o).control || enabled(?o).matrix || offered(?o)) { ret base + 11; }
+        configure(?o, ?f, ?info);
+        if (is13) {
+            if (info.enabledExtensionCount != 0 || info.ppEnabledExtensionNames != nil || info.pNext != ?f.newest ||
+                f.newest.pNext != nil || f.newest.subgroupSizeControl != 0 || f.newest.computeFullSubgroups != 1 ||
+                has_stype(info.pNext, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES)) { ret base + 12; }
+        }
+        or {
+            if (info.enabledExtensionCount != 1 || !str_equals(f.names[0], SUBGROUP_CONTROL) ||
+                info.pNext != ?f.control || f.control.pNext != nil ||
+                f.control.subgroupSizeControl != 0 || f.control.computeFullSubgroups != 1 ||
+                f.newest.subgroupSizeControl != 0 || f.newest.computeFullSubgroups != 1 ||
+                has_stype(info.pNext, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)) { ret base + 13; }
+        }
+        if (f.newest.maintenance4 != 0 || f.newest.shaderZeroInitializeWorkgroupMemory != 0 ||
+            f.older.storageBuffer16BitAccess != 0 ||
+            has_stype(info.pNext, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES)) { ret base + 14; }
+
+        # (1, 1) without cooperative matrices: keeps maintenance4, zero-init, and Vulkan11Features off
+        has                             = Features{};
+        has.newest.subgroupSizeControl  = 1;
+        has.newest.computeFullSubgroups = 1;
+        o                               = Offer{version: ver};
+        subgroups(?o, ?has, ?props, ?control);
+        if (o.native != 64 || o.lanes != 32 || o.min_subgroup != 32 || o.max_subgroup != 64 ||
+            o.subgroup_supported_stages != props.supportedStages ||
+            o.subgroup_supported_operations != props.supportedOperations ||
+            o.max_workgroup_subgroups != 24 || !o.compute_full_subgroups ||
+            !enabled(?o).control || enabled(?o).matrix || offered(?o)) { ret base + 15; }
+        configure(?o, ?f, ?info);
+        if (is13) {
+            if (info.enabledExtensionCount != 0 || info.ppEnabledExtensionNames != nil || info.pNext != ?f.newest ||
+                f.newest.pNext != nil || f.newest.subgroupSizeControl != 1 || f.newest.computeFullSubgroups != 1 ||
+                has_stype(info.pNext, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES)) { ret base + 16; }
+        }
+        or {
+            if (info.enabledExtensionCount != 1 || !str_equals(f.names[0], SUBGROUP_CONTROL) ||
+                info.pNext != ?f.control || f.control.pNext != nil ||
+                f.control.subgroupSizeControl != 1 || f.control.computeFullSubgroups != 1 ||
+                has_stype(info.pNext, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)) { ret base + 17; }
+        }
+        if (f.newest.maintenance4 != 0 || f.newest.shaderZeroInitializeWorkgroupMemory != 0 ||
+            f.older.storageBuffer16BitAccess != 0 ||
+            has_stype(info.pNext, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES)) { ret base + 18; }
+
+        vi = vi + 1;
+    }
+    ret 0;
+}
+
+test offer__subgroup_extension_core_and_absent_paths {
+    var scratch: T.Tape;
+    if (!T.init(?scratch, 0)) { ret 1; }
+    fin { T.dnit(?scratch); }
+
+    val core11:   u32                                 = (1u32 << 22) | (1u32 << 12);
+    val physical: vk.PhysicalDevice                   = 0x1::usize:~ptr;
+    val sg:       vk.PhysicalDeviceSubgroupProperties = vk.PhysicalDeviceSubgroupProperties{
+        subgroupSize:        64,
+        supportedStages:     vk.SHADER_STAGE_COMPUTE_BIT | vk.SHADER_STAGE_VERTEX_BIT,
+        supportedOperations: vk.SUBGROUP_FEATURE_BASIC_BIT | vk.SUBGROUP_FEATURE_BALLOT_BIT | vk.SUBGROUP_FEATURE_ARITHMETIC_BIT
+    };
+    val ctrl: vk.PhysicalDeviceSubgroupSizeControlProperties = vk.PhysicalDeviceSubgroupSizeControlProperties{
+        minSubgroupSize:            32, maxSubgroupSize: 64, maxComputeWorkgroupSubgroups: 16,
+        requiredSubgroupSizeStages: vk.SHADER_STAGE_COMPUTE_BIT
+    };
+    var api: vk.InstanceDispatch = vk.InstanceDispatch{
+        vkEnumerateDeviceExtensionProperties: mock_enum_device_exts,
+        vkGetPhysicalDeviceFeatures2:         mock_get_physical_features2,
+        vkGetPhysicalDeviceProperties2:       mock_get_physical_props2
+    };
+    var f:    Features;
+    var info: vk.DeviceCreateInfo;
+
+    # Vulkan 1.1 with no extensions: does not chain control props
+    om = OfferMock{size_control: 1, full_subgroups: 1, subgroup_props: sg, control_props: ctrl};
+    var o: Offer = offer(?api, physical, core11, ?scratch);
+    if (om.saw_control_features || om.saw_core13_features || om.props_calls != 1 ||
+        !om.saw_subgroup_props || om.saw_control_props) { ret 10; }
+    if (o.native != 64 || o.lanes != 64 ||
+        o.subgroup_supported_stages != sg.supportedStages ||
+        o.subgroup_supported_operations != sg.supportedOperations ||
+        o.min_subgroup != 0 || o.max_subgroup != 0 || o.max_workgroup_subgroups != 0 ||
+        o.compute_full_subgroups || enabled(?o).control || offered(?o)) { ret 11; }
+
+    # Vulkan 1.1 with VK_EXT_subgroup_size_control rev 1: treated as absent
+    om         = OfferMock{ext_count: 1, size_control: 1, full_subgroups: 1, subgroup_props: sg, control_props: ctrl};
+    om.exts[0] = extension(SUBGROUP_CONTROL, 1);
+    o          = offer(?api, physical, core11, ?scratch);
+    if (om.saw_control_features || om.saw_core13_features || om.props_calls != 1 ||
+        !om.saw_subgroup_props || om.saw_control_props) { ret 20; }
+    if (o.native != 64 || o.lanes != 64 ||
+        o.subgroup_supported_stages != sg.supportedStages ||
+        o.subgroup_supported_operations != sg.supportedOperations ||
+        o.min_subgroup != 0 || o.max_subgroup != 0 || o.max_workgroup_subgroups != 0 ||
+        o.compute_full_subgroups || enabled(?o).control || offered(?o)) { ret 21; }
+
+    # Vulkan 1.1 and 1.2 with VK_EXT_subgroup_size_control rev 2
+    val ext_versions: [2]u32 = [2]u32{core11, CORE_12};
+    var ei:           usize  = 0;
+    for (ei < $length_of(ext_versions)) {
+        val ver:  u32 = ext_versions[ei];
+        val base: i32 = (30 + ei * 10)::i32;
+
+        # computeFullSubgroups == 1, subgroupSizeControl == 0
+        om         = OfferMock{ext_count: 1, size_control: 0, full_subgroups: 1, subgroup_props: sg, control_props: ctrl};
+        om.exts[0] = extension(SUBGROUP_CONTROL, 2);
+        o          = offer(?api, physical, ver, ?scratch);
+        if (om.features_calls != 1 || !om.saw_control_features || om.saw_core13_features ||
+            om.props_calls != 1 || !om.saw_subgroup_props || !om.saw_control_props) { ret base; }
+        if (o.native != 64 || o.lanes != 64 ||
+            o.subgroup_supported_stages != sg.supportedStages ||
+            o.subgroup_supported_operations != sg.supportedOperations ||
+            o.min_subgroup != 0 || o.max_subgroup != 0 || o.max_workgroup_subgroups != 16 ||
+            !o.compute_full_subgroups || !enabled(?o).control || offered(?o)) { ret base + 1; }
+        configure(?o, ?f, ?info);
+        if (info.enabledExtensionCount != 1 || !str_equals(f.names[0], SUBGROUP_CONTROL) ||
+            info.pNext != ?f.control || f.control.pNext != nil ||
+            f.control.subgroupSizeControl != 0 || f.control.computeFullSubgroups != 1) { ret base + 2; }
+
+        # Both features 0: extension discovered and control props chained, but not enabled
+        om         = OfferMock{ext_count: 1, size_control: 0, full_subgroups: 0, subgroup_props: sg, control_props: ctrl};
+        om.exts[0] = extension(SUBGROUP_CONTROL, 2);
+        o          = offer(?api, physical, ver, ?scratch);
+        if (om.features_calls != 1 || !om.saw_control_features || om.saw_core13_features ||
+            om.props_calls != 1 || !om.saw_subgroup_props || !om.saw_control_props) { ret base + 3; }
+        if (o.native != 64 || o.lanes != 64 ||
+            o.subgroup_supported_stages != sg.supportedStages ||
+            o.subgroup_supported_operations != sg.supportedOperations ||
+            o.min_subgroup != 0 || o.max_subgroup != 0 || o.max_workgroup_subgroups != 0 ||
+            o.compute_full_subgroups || enabled(?o).control || offered(?o)) { ret base + 4; }
+        configure(?o, ?f, ?info);
+        if (info.enabledExtensionCount != 0 || info.ppEnabledExtensionNames != nil || info.pNext != nil) { ret base + 5; }
+
+        ei = ei + 1;
+    }
+
+    # Vulkan 1.3 without VK_KHR_cooperative_matrix: (a) computeFullSubgroups only
+    om = OfferMock{size_control: 0, full_subgroups: 1, subgroup_props: sg, control_props: ctrl};
+    o  = offer(?api, physical, CORE_13, ?scratch);
+    if (om.features_calls != 1 || om.saw_control_features || !om.saw_core13_features ||
+        om.props_calls != 1 || !om.saw_subgroup_props || !om.saw_control_props) { ret 60; }
+    if (o.native != 64 || o.lanes != 64 ||
+        o.subgroup_supported_stages != sg.supportedStages ||
+        o.subgroup_supported_operations != sg.supportedOperations ||
+        o.min_subgroup != 0 || o.max_subgroup != 0 || o.max_workgroup_subgroups != 16 ||
+        !o.compute_full_subgroups || offered(?o)) { ret 61; }
+    configure(?o, ?f, ?info);
+    if (info.enabledExtensionCount != 0 || info.ppEnabledExtensionNames != nil || info.pNext != ?f.newest ||
+        f.newest.pNext != nil || f.newest.subgroupSizeControl != 0 || f.newest.computeFullSubgroups != 1 ||
+        f.newest.maintenance4 != 0 || f.newest.shaderZeroInitializeWorkgroupMemory != 0 ||
+        has_stype(info.pNext, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES)) { ret 62; }
+
+    # Vulkan 1.3 without VK_KHR_cooperative_matrix: (b) both features enabled
+    om = OfferMock{size_control: 1, full_subgroups: 1, subgroup_props: sg, control_props: ctrl};
+    o  = offer(?api, physical, CORE_13, ?scratch);
+    if (om.features_calls != 1 || om.saw_control_features || !om.saw_core13_features ||
+        om.props_calls != 1 || !om.saw_subgroup_props || !om.saw_control_props) { ret 63; }
+    if (o.native != 64 || o.lanes != 32 ||
+        o.subgroup_supported_stages != sg.supportedStages ||
+        o.subgroup_supported_operations != sg.supportedOperations ||
+        o.min_subgroup != 32 || o.max_subgroup != 64 || o.max_workgroup_subgroups != 16 ||
+        !o.compute_full_subgroups || offered(?o)) { ret 64; }
+    configure(?o, ?f, ?info);
+    if (info.enabledExtensionCount != 0 || info.ppEnabledExtensionNames != nil || info.pNext != ?f.newest ||
+        f.newest.pNext != nil || f.newest.subgroupSizeControl != 1 || f.newest.computeFullSubgroups != 1 ||
+        f.newest.maintenance4 != 0 || f.newest.shaderZeroInitializeWorkgroupMemory != 0 ||
+        has_stype(info.pNext, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES)) { ret 65; }
+
+    # vkGetPhysicalDeviceProperties2 == nil: all subgroup masks, limits, native, lanes, and controls stay 0
+    api.vkGetPhysicalDeviceProperties2 = nil;
+    om                                 = OfferMock{size_control: 1, full_subgroups: 1, subgroup_props: sg, control_props: ctrl};
+    o                                  = offer(?api, physical, CORE_13, ?scratch);
+    if (om.props_calls != 0 || o.native != 0 || o.lanes != 0 || o.min_subgroup != 0 || o.max_subgroup != 0 ||
+        o.max_workgroup_subgroups != 0 || o.subgroup_supported_stages != 0 || o.subgroup_supported_operations != 0 ||
+        o.compute_full_subgroups || enabled(?o).control || offered(?o)) { ret 70; }
+    configure(?o, ?f, ?info);
+    if (info.enabledExtensionCount != 0 || info.ppEnabledExtensionNames != nil || info.pNext != nil) { ret 71; }
+    ret 0;
 }
 
 test custom_features__exact_products_without_builtin_modules {

@@ -1341,29 +1341,37 @@ pub fun cache(d: *B.Device, out: *Vector[u8]) u1 {
 # matrix flags describe non-saturating subgroup operations with equal input types.
 # they do not imply support for storing those types in buffers.
 # ---
-# lanes:                 preferred subgroup size, 32 on wide devices that can request it, otherwise native
-# native_lanes:          device subgroupSize, zero if unknown
-# min_subgroup:          smallest required compute subgroup size, zero without control
-# max_subgroup:          largest required compute subgroup size, zero without control
-# subgroup_size_control: required subgroup sizes enabled for compute
-# shader_float16:        shaderFloat16 arithmetic
-# shader_int8:           shaderInt8 arithmetic
-# storage_buffer_8bit:   storageBuffer8BitAccess, independent of shaderInt8
-# coop_half_16x16x16:    half inputs with single accumulator and result
-# coop_bfloat_16x16x16:  bfloat inputs with single accumulator and result
-# coop_int8_16x16x16:    signed 8-bit inputs with signed 32-bit accumulator and result
+# lanes:                         preferred subgroup size, 32 on wide devices that can request it, otherwise native
+# native_lanes:                  device subgroupSize, zero if unknown
+# min_subgroup:                  smallest required compute subgroup size, zero without control
+# max_subgroup:                  largest required compute subgroup size, zero without control
+# max_workgroup_subgroups:       most subgroups in a compute workgroup on Vulkan 1.3 or with compute subgroup control enabled, zero otherwise
+# subgroup_supported_stages:     shader stage bits supporting subgroup operations, zero if unavailable
+# subgroup_supported_operations: subgroup operation feature bits supported by the device, zero if unavailable
+# subgroup_size_control:         required subgroup sizes enabled for compute
+# compute_full_subgroups:        computeFullSubgroups enabled, independent of subgroup_size_control
+# shader_float16:                shaderFloat16 arithmetic
+# shader_int8:                   shaderInt8 arithmetic
+# storage_buffer_8bit:           storageBuffer8BitAccess, independent of shaderInt8
+# coop_half_16x16x16:            half inputs with single accumulator and result
+# coop_bfloat_16x16x16:          bfloat inputs with single accumulator and result
+# coop_int8_16x16x16:            signed 8-bit inputs with signed 32-bit accumulator and result
 pub rec Capabilities {
-    lanes:                 u32;
-    native_lanes:          u32;
-    min_subgroup:          u32;
-    max_subgroup:          u32;
-    subgroup_size_control: u1;
-    shader_float16:        u1;
-    shader_int8:           u1;
-    storage_buffer_8bit:   u1;
-    coop_half_16x16x16:    u1;
-    coop_bfloat_16x16x16:  u1;
-    coop_int8_16x16x16:    u1;
+    lanes:                         u32;
+    native_lanes:                  u32;
+    min_subgroup:                  u32;
+    max_subgroup:                  u32;
+    max_workgroup_subgroups:       u32;
+    subgroup_supported_stages:     u32;
+    subgroup_supported_operations: u32;
+    subgroup_size_control:         u1;
+    compute_full_subgroups:        u1;
+    shader_float16:                u1;
+    shader_int8:                   u1;
+    storage_buffer_8bit:           u1;
+    coop_half_16x16x16:            u1;
+    coop_bfloat_16x16x16:          u1;
+    coop_int8_16x16x16:            u1;
 }
 
 # read the features enabled at open without querying the driver or borrowing device state
@@ -1376,10 +1384,14 @@ pub fun capabilities(d: *B.Device) Capabilities {
     if (dev.device == nil) { ret Capabilities{}; }
     val o: *C.Offer = ?dev.matrices;
     ret Capabilities{
-        lanes:                 o.lanes, native_lanes: o.native, min_subgroup: o.min_subgroup, max_subgroup: o.max_subgroup,
-        subgroup_size_control: o.min_subgroup != 0, shader_float16: o.shader_float16, shader_int8: o.shader_int8,
-        storage_buffer_8bit:   o.byte_access, coop_half_16x16x16: o.coop_half_16x16x16,
-        coop_bfloat_16x16x16:  o.coop_bfloat_16x16x16, coop_int8_16x16x16: o.coop_int8_16x16x16
+        lanes:                         o.lanes, native_lanes: o.native, min_subgroup: o.min_subgroup, max_subgroup: o.max_subgroup,
+        max_workgroup_subgroups:       o.max_workgroup_subgroups,
+        subgroup_supported_stages:     o.subgroup_supported_stages,
+        subgroup_supported_operations: o.subgroup_supported_operations,
+        subgroup_size_control:         o.min_subgroup != 0, compute_full_subgroups: o.compute_full_subgroups,
+        shader_float16:                o.shader_float16, shader_int8: o.shader_int8,
+        storage_buffer_8bit:           o.byte_access, coop_half_16x16x16: o.coop_half_16x16x16,
+        coop_bfloat_16x16x16:          o.coop_bfloat_16x16x16, coop_int8_16x16x16: o.coop_int8_16x16x16
     };
 }
 
@@ -1387,8 +1399,19 @@ pub fun capabilities(d: *B.Device) Capabilities {
 #
 # target Vulkan 1.1 for portability and check capabilities before using optional
 # features. omit all four spec fields for shader defaults. otherwise provide
-# unique constantIDs with nonempty byte ranges inside spec_data. the caller
-# must match shader types and respect workgroup limits after specialization.
+# unique constantIDs with nonempty byte ranges inside spec_data.
+#
+# compile performs no SPIR-V reflection. the caller must match shader types and
+# verify subgroup_supported_stages (including VK_SHADER_STAGE_COMPUTE_BIT) and
+# subgroup_supported_operations before compiling SPIR-V that uses optional
+# subgroup operations. after specialization, with require_full_subgroups set,
+# the local workgroup X dimension must be a multiple of required_subgroup_size
+# when nonzero (VUID-VkPipelineShaderStageCreateInfo-pNext-02757), or of
+# native_lanes when zero (VUID-VkPipelineShaderStageCreateInfo-flags-02759).
+# with required_subgroup_size nonzero, the total local workgroup size
+# (X * Y * Z) must be <= required_subgroup_size * max_workgroup_subgroups
+# (VUID-VkPipelineShaderStageCreateInfo-pNext-02756), in addition to normal
+# compute workgroup limits.
 # ---
 # code:                   4-byte aligned SPIR-V starting with 0x07230203, use #[align(4)] on embedded bytes
 # bytes:                  byte length of code, non-zero multiple of 4
@@ -1396,6 +1419,7 @@ pub fun capabilities(d: *B.Device) Capabilities {
 # bindings:               number of consecutive storage buffer bindings from binding 0 in set 0
 # param_len:              push-constant byte length at offset 0, multiple of 4
 # required_subgroup_size: zero for no request, otherwise a power of two in the enabled compute range
+# require_full_subgroups: zero for default behavior, nonzero sets VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT (requires compute_full_subgroups, independent of subgroup_size_control and required_subgroup_size)
 # spec_map:               array of Vulkan specialization map entries
 # spec_count:             number of entries in spec_map
 # spec_data:              bytes addressed by the map entries
@@ -1407,6 +1431,7 @@ pub rec Program {
     bindings:               usize;
     param_len:              usize;
     required_subgroup_size: u32;
+    require_full_subgroups: u1;
     spec_map:               *vk.SpecializationMapEntry;
     spec_count:             u32;
     spec_data:              ptr;
@@ -1460,6 +1485,7 @@ fun valid_program(d: *Device, program: *Program) u1 {
     val size: u32 = program.required_subgroup_size;
     if (size != 0 && ((size & (size - 1)) != 0 || d.matrices.min_subgroup == 0 ||
         size < d.matrices.min_subgroup || size > d.matrices.max_subgroup)) { ret 0; }
+    if (program.require_full_subgroups && !d.matrices.compute_full_subgroups) { ret 0; }
     ret valid_specialization(program);
 }
 
@@ -1514,7 +1540,7 @@ fun make_custom_layout(d: *Device, set_layout: vk.DescriptorSetLayout, param_len
 # releases the returned kernel. leaves @out untouched on error.
 # ---
 # d:       Vulkan device opened through driver or configured
-# program: shader, layout and optional subgroup size and specialization constants
+# program: shader, layout and optional subgroup size, full subgroups and specialization constants
 # out:     receives the compiled kernel on success
 # ret:     one on success, zero otherwise
 pub fun compile(d: *B.Device, program: *Program, out: *B.Kernel) u1 {
@@ -1551,6 +1577,9 @@ pub fun compile(d: *B.Device, program: *Program, out: *B.Kernel) u1 {
     var special: vk.SpecializationInfo = vk.SpecializationInfo{
         mapEntryCount: program.spec_count, pMapEntries: program.spec_map, dataSize: program.spec_bytes, pData: program.spec_data
     };
+    if (program.require_full_subgroups) {
+        pipe_info.stage.flags = pipe_info.stage.flags | vk.PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+    }
     if (program.required_subgroup_size != 0) { pipe_info.stage.pNext = ?subgroup; }
     if (program.spec_count != 0)             { pipe_info.stage.pSpecializationInfo = ?special; }
     val created: i32 = dev.commands.vkCreateComputePipelines(dev.device, dev.cache, 1, ?pipe_info, nil, ?ck.pipeline);
@@ -5517,7 +5546,9 @@ fun mock_create_compute_pipelines(device: vk.Device, cache_handle: vk.PipelineCa
         val subgroup: *vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo = infos.stage.pNext;
         cm.subgroup = @subgroup;
     }
+    or                                          { cm.subgroup = vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo{}; }
     if (infos.stage.pSpecializationInfo != nil) { cm.special = @infos.stage.pSpecializationInfo; }
+    or                                          { cm.special = vk.SpecializationInfo{}; }
     if (cm.fail_at == 4) {
         cm.fail_hit = 1;
         ret vk.ERROR_OUT_OF_HOST_MEMORY;
@@ -5885,12 +5916,27 @@ test custom_compile__stage_options_and_capabilities {
     cm = CustomMock{};
     if (compile(?bd, ?p, ?k)) { ret 2; }
 
-    d.matrices = C.Offer{native: 64, lanes: 32, min_subgroup: 32, max_subgroup: 64, shader_int8: 1, coop_int8_16x16x16: 1};
+    d.matrices = C.Offer{
+        native:                        64, lanes: 32, min_subgroup: 32, max_subgroup: 64, max_workgroup_subgroups: 16,
+        subgroup_supported_stages:     vk.SHADER_STAGE_COMPUTE_BIT | vk.SHADER_STAGE_VERTEX_BIT,
+        subgroup_supported_operations: vk.SUBGROUP_FEATURE_BASIC_BIT | vk.SUBGROUP_FEATURE_ARITHMETIC_BIT,
+        compute_full_subgroups:        1,
+        shader_int8:                   1, coop_int8_16x16x16: 1
+    };
     val caps: Capabilities = capabilities(?bd);
     if (!caps.subgroup_size_control || caps.min_subgroup != 32 || caps.max_subgroup != 64 ||
+        caps.max_workgroup_subgroups != 16 ||
+        caps.subgroup_supported_stages != d.matrices.subgroup_supported_stages ||
+        caps.subgroup_supported_operations != d.matrices.subgroup_supported_operations ||
+        !caps.compute_full_subgroups ||
         caps.lanes != 32 || caps.native_lanes != 64 || !caps.shader_int8 || caps.storage_buffer_8bit || !caps.coop_int8_16x16x16) { ret 3; }
-    var foreign: B.Device = B.Device{context: ?d, close: cm_foreign_close};
-    if (capabilities(?foreign).shader_int8 || capabilities(nil).native_lanes != 0) { ret 4; }
+    var foreign: B.Device     = B.Device{context: ?d, close: cm_foreign_close};
+    val fcaps:   Capabilities = capabilities(?foreign);
+    val ncaps:   Capabilities = capabilities(nil);
+    if (fcaps.shader_int8 || fcaps.native_lanes != 0 || fcaps.max_workgroup_subgroups != 0 ||
+        fcaps.subgroup_supported_stages != 0 || fcaps.subgroup_supported_operations != 0 || fcaps.compute_full_subgroups ||
+        ncaps.shader_int8 || ncaps.native_lanes != 0 || ncaps.max_workgroup_subgroups != 0 ||
+        ncaps.subgroup_supported_stages != 0 || ncaps.subgroup_supported_operations != 0 || ncaps.compute_full_subgroups) { ret 4; }
     p.required_subgroup_size = 16;
     if (compile(?bd, ?p, ?k)) { ret 5; }
     p.required_subgroup_size = 48;
@@ -5935,6 +5981,143 @@ test custom_compile__stage_options_and_capabilities {
         cm.subgroup.requiredSubgroupSize != 32 || cm.subgroup.pNext != nil) { ret 19; }
     if (cm.special.pMapEntries != p.spec_map || cm.special.mapEntryCount != 2 || cm.special.pData != p.spec_data ||
         cm.special.dataSize != 8 || !cm_no_leaks() || bd.users != 0) { ret 20; }
+}
+
+#[testing]
+fun caps_all_zero(c: *Capabilities) u1 {
+    ret c.lanes == 0 && c.native_lanes == 0 && c.min_subgroup == 0 && c.max_subgroup == 0 &&
+        c.max_workgroup_subgroups == 0 && c.subgroup_supported_stages == 0 &&
+        c.subgroup_supported_operations == 0 && !c.subgroup_size_control && !c.compute_full_subgroups &&
+        !c.shader_float16 && !c.shader_int8 && !c.storage_buffer_8bit &&
+        !c.coop_half_16x16x16 && !c.coop_bfloat_16x16x16 && !c.coop_int8_16x16x16;
+}
+
+test custom_compile__full_subgroups_and_independent_controls {
+    var d:     Device;
+    val ready: err[A.Error] = page.make(?d.allocator);
+    if (sel ready.err) { ret 1; }
+    wire_custom_mock(?d);
+    var bd:       B.Device = B.Device{context: ?d, close: close};
+    var foreign:  B.Device = B.Device{context: ?d, close: cm_foreign_close};
+    var code:     u32      = SPIRV_MAGIC;
+    val bytes:    *u8      = (?code):~*u8;
+    var sentinel: B.Kernel = B.Kernel{device: ?bd, handle: 0xbeef::usize:~ptr, release: cm_foreign_release, bindings: 99, param_len: 88};
+    var k:        B.Kernel = sentinel;
+
+    # capabilities() forwards all fields and returns all zeros for nil, closed, and foreign devices
+    d.matrices = C.Offer{
+        native:                        64, lanes: 32, min_subgroup: 32, max_subgroup: 64, max_workgroup_subgroups: 24,
+        subgroup_supported_stages:     vk.SHADER_STAGE_COMPUTE_BIT | vk.SHADER_STAGE_FRAGMENT_BIT,
+        subgroup_supported_operations: vk.SUBGROUP_FEATURE_BASIC_BIT | vk.SUBGROUP_FEATURE_SHUFFLE_BIT | vk.SUBGROUP_FEATURE_ARITHMETIC_BIT,
+        compute_full_subgroups:        1,
+        byte_access:                   1, shader_float16: 1, shader_int8: 1,
+        coop_half_16x16x16:            1, coop_bfloat_16x16x16: 1, coop_int8_16x16x16: 1
+    };
+    val full_caps: Capabilities = capabilities(?bd);
+    if (full_caps.lanes != 32 || full_caps.native_lanes != 64 || full_caps.min_subgroup != 32 || full_caps.max_subgroup != 64 ||
+        full_caps.max_workgroup_subgroups != 24 ||
+        full_caps.subgroup_supported_stages != d.matrices.subgroup_supported_stages ||
+        full_caps.subgroup_supported_operations != d.matrices.subgroup_supported_operations ||
+        !full_caps.subgroup_size_control || !full_caps.compute_full_subgroups ||
+        !full_caps.shader_float16 || !full_caps.shader_int8 || !full_caps.storage_buffer_8bit ||
+        !full_caps.coop_half_16x16x16 || !full_caps.coop_bfloat_16x16x16 || !full_caps.coop_int8_16x16x16) { ret 2; }
+    val nil_caps:     Capabilities = capabilities(nil);
+    val foreign_caps: Capabilities = capabilities(?foreign);
+    val saved_dev:    vk.Device    = d.device;
+    d.device = nil;
+    val closed_caps: Capabilities = capabilities(?bd);
+    d.device = saved_dev;
+    if (!caps_all_zero(?nil_caps))     { ret 3; }
+    if (!caps_all_zero(?foreign_caps)) { ret 4; }
+    if (!caps_all_zero(?closed_caps))  { ret 5; }
+
+    # Absent features (size_control=0, full=0): zero options pass, any subgroup option rejected before Vulkan
+    d.matrices = C.Offer{native: 64, lanes: 64};
+    val absent_caps: Capabilities = capabilities(?bd);
+    if (absent_caps.subgroup_size_control || absent_caps.compute_full_subgroups || absent_caps.max_workgroup_subgroups != 0) { ret 6; }
+
+    var p_none: Program = Program{code: bytes, bytes: 4, entry: "main"};
+    var p_size: Program = Program{code: bytes, bytes: 4, entry: "main", required_subgroup_size: 32};
+    var p_full: Program = Program{code: bytes, bytes: 4, entry: "main", require_full_subgroups: 1};
+    var p_both: Program = Program{code: bytes, bytes: 4, entry: "main", required_subgroup_size: 32, require_full_subgroups: 1};
+
+    cm = CustomMock{next_handle: 0x100};
+    k  = sentinel;
+    if (!compile(?bd, ?p_none, ?k))                                                     { ret 10; }
+    if (cm.stage_flags != 0 || cm.subgroup.sType != 0 || cm.special.mapEntryCount != 0) { ret 11; }
+    B.release_kernel(?k);
+    if (!cm_no_leaks() || bd.users != 0) { ret 12; }
+
+    cm = CustomMock{next_handle: 0x100};
+    k  = sentinel;
+    if (compile(?bd, ?p_size, ?k) || !cm_all_zero() || !cm_kernel_eq(?k, ?sentinel) || bd.users != 0) { ret 13; }
+    if (compile(?bd, ?p_full, ?k) || !cm_all_zero() || !cm_kernel_eq(?k, ?sentinel) || bd.users != 0) { ret 14; }
+    if (compile(?bd, ?p_both, ?k) || !cm_all_zero() || !cm_kernel_eq(?k, ?sentinel) || bd.users != 0) { ret 15; }
+
+    # Independent (size_control=1, full=0)
+    d.matrices = C.Offer{native: 64, lanes: 32, min_subgroup: 32, max_subgroup: 64, max_workgroup_subgroups: 16, compute_full_subgroups: 0};
+    val size_caps: Capabilities = capabilities(?bd);
+    if (!size_caps.subgroup_size_control || size_caps.compute_full_subgroups || size_caps.max_workgroup_subgroups != 16) { ret 20; }
+
+    cm = CustomMock{next_handle: 0x200};
+    k  = sentinel;
+    if (!compile(?bd, ?p_size, ?k)) { ret 21; }
+    if (cm.stage_flags != 0 || cm.subgroup.sType != vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO ||
+        cm.subgroup.requiredSubgroupSize != 32 || cm.subgroup.pNext != nil || cm.special.mapEntryCount != 0) { ret 22; }
+    B.release_kernel(?k);
+    if (!cm_no_leaks() || bd.users != 0) { ret 23; }
+
+    cm = CustomMock{next_handle: 0x200};
+    k  = sentinel;
+    if (compile(?bd, ?p_full, ?k) || !cm_all_zero() || !cm_kernel_eq(?k, ?sentinel) || bd.users != 0) { ret 24; }
+    if (compile(?bd, ?p_both, ?k) || !cm_all_zero() || !cm_kernel_eq(?k, ?sentinel) || bd.users != 0) { ret 25; }
+
+    # Independent (size_control=0, full=1); carry prior cm.subgroup to prove mock resets it on nil pNext
+    d.matrices = C.Offer{native: 64, lanes: 64, max_workgroup_subgroups: 16, compute_full_subgroups: 1};
+    val fs_caps: Capabilities = capabilities(?bd);
+    if (fs_caps.subgroup_size_control || !fs_caps.compute_full_subgroups || fs_caps.max_workgroup_subgroups != 16) { ret 30; }
+
+    cm = CustomMock{
+        next_handle: 0x300,
+        subgroup:    vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo{
+            sType: vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, requiredSubgroupSize: 32
+        }
+    };
+    k = sentinel;
+    if (!compile(?bd, ?p_full, ?k)) { ret 31; }
+    if (cm.stage_flags != vk.PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT ||
+        cm.subgroup.sType != 0 || cm.subgroup.requiredSubgroupSize != 0 || cm.special.mapEntryCount != 0) { ret 32; }
+    B.release_kernel(?k);
+    if (!cm_no_leaks() || bd.users != 0) { ret 33; }
+
+    cm = CustomMock{next_handle: 0x300};
+    k  = sentinel;
+    if (compile(?bd, ?p_size, ?k) || !cm_all_zero() || !cm_kernel_eq(?k, ?sentinel) || bd.users != 0) { ret 34; }
+    if (compile(?bd, ?p_both, ?k) || !cm_all_zero() || !cm_kernel_eq(?k, ?sentinel) || bd.users != 0) { ret 35; }
+
+    # Combined (size_control=1, full=1)
+    d.matrices = C.Offer{native: 64, lanes: 32, min_subgroup: 32, max_subgroup: 64, max_workgroup_subgroups: 16, compute_full_subgroups: 1};
+    val both_caps: Capabilities = capabilities(?bd);
+    if (!both_caps.subgroup_size_control || !both_caps.compute_full_subgroups || both_caps.max_workgroup_subgroups != 16) { ret 40; }
+
+    cm = CustomMock{next_handle: 0x400};
+    k  = sentinel;
+    if (!compile(?bd, ?p_both, ?k)) { ret 41; }
+    if (cm.stage_flags != vk.PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT ||
+        cm.subgroup.sType != vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO ||
+        cm.subgroup.requiredSubgroupSize != 32 || cm.subgroup.pNext != nil || cm.special.mapEntryCount != 0) { ret 42; }
+    B.release_kernel(?k);
+    if (!cm_no_leaks() || bd.users != 0) { ret 43; }
+
+    # Zero-option compile immediately after combined leaves stage.flags == 0 and stage.pNext == nil
+    val prev_flags: u32                                                  = cm.stage_flags;
+    val prev_sg:    vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo = cm.subgroup;
+    cm = CustomMock{next_handle: 0x500, stage_flags: prev_flags, subgroup: prev_sg};
+    k  = sentinel;
+    if (!compile(?bd, ?p_none, ?k))                                                                                              { ret 44; }
+    if (cm.stage_flags != 0 || cm.subgroup.sType != 0 || cm.subgroup.requiredSubgroupSize != 0 || cm.special.mapEntryCount != 0) { ret 45; }
+    B.release_kernel(?k);
+    if (!cm_no_leaks() || bd.users != 0) { ret 46; }
 }
 
 test custom_dispatch_records_and_orders_hazards {

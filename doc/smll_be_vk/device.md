@@ -51,17 +51,21 @@ damaged file is ignored without error.
 
 ```mach
 pub rec Capabilities {
-    lanes:                 u32;
-    native_lanes:          u32;
-    min_subgroup:          u32;
-    max_subgroup:          u32;
-    subgroup_size_control: u1;
-    shader_float16:        u1;
-    shader_int8:           u1;
-    storage_buffer_8bit:   u1;
-    coop_half_16x16x16:    u1;
-    coop_bfloat_16x16x16:  u1;
-    coop_int8_16x16x16:    u1;
+    lanes:                         u32;
+    native_lanes:                  u32;
+    min_subgroup:                  u32;
+    max_subgroup:                  u32;
+    max_workgroup_subgroups:       u32;
+    subgroup_supported_stages:     u32;
+    subgroup_supported_operations: u32;
+    subgroup_size_control:         u1;
+    compute_full_subgroups:        u1;
+    shader_float16:                u1;
+    shader_int8:                   u1;
+    storage_buffer_8bit:           u1;
+    coop_half_16x16x16:            u1;
+    coop_bfloat_16x16x16:          u1;
+    coop_int8_16x16x16:            u1;
 }
 ```
 
@@ -76,7 +80,11 @@ they do not imply support for storing those types in buffers.
 | `native_lanes` | `u32` | device subgroupSize, zero if unknown |
 | `min_subgroup` | `u32` | smallest required compute subgroup size, zero without control |
 | `max_subgroup` | `u32` | largest required compute subgroup size, zero without control |
+| `max_workgroup_subgroups` | `u32` | most subgroups in a compute workgroup on Vulkan 1.3 or with compute subgroup control enabled, zero otherwise |
+| `subgroup_supported_stages` | `u32` | shader stage bits supporting subgroup operations, zero if unavailable |
+| `subgroup_supported_operations` | `u32` | subgroup operation feature bits supported by the device, zero if unavailable |
 | `subgroup_size_control` | `u1` | required subgroup sizes enabled for compute |
+| `compute_full_subgroups` | `u1` | computeFullSubgroups enabled, independent of subgroup_size_control |
 | `shader_float16` | `u1` | shaderFloat16 arithmetic |
 | `shader_int8` | `u1` | shaderInt8 arithmetic |
 | `storage_buffer_8bit` | `u1` | storageBuffer8BitAccess, independent of shaderInt8 |
@@ -94,6 +102,7 @@ pub rec Program {
     bindings:               usize;
     param_len:              usize;
     required_subgroup_size: u32;
+    require_full_subgroups: u1;
     spec_map:               *vk.lib.vk.SpecializationMapEntry;
     spec_count:             u32;
     spec_data:              ptr;
@@ -105,8 +114,19 @@ custom compute shader and optional pipeline settings, borrowed only through comp
 
 target Vulkan 1.1 for portability and check capabilities before using optional
 features. omit all four spec fields for shader defaults. otherwise provide
-unique constantIDs with nonempty byte ranges inside spec_data. the caller
-must match shader types and respect workgroup limits after specialization.
+unique constantIDs with nonempty byte ranges inside spec_data.
+
+compile performs no SPIR-V reflection. the caller must match shader types and
+verify subgroup_supported_stages (including VK_SHADER_STAGE_COMPUTE_BIT) and
+subgroup_supported_operations before compiling SPIR-V that uses optional
+subgroup operations. after specialization, with require_full_subgroups set,
+the local workgroup X dimension must be a multiple of required_subgroup_size
+when nonzero (VUID-VkPipelineShaderStageCreateInfo-pNext-02757), or of
+native_lanes when zero (VUID-VkPipelineShaderStageCreateInfo-flags-02759).
+with required_subgroup_size nonzero, the total local workgroup size
+(X * Y * Z) must be \<= required_subgroup_size * max_workgroup_subgroups
+(VUID-VkPipelineShaderStageCreateInfo-pNext-02756), in addition to normal
+compute workgroup limits.
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -116,6 +136,7 @@ must match shader types and respect workgroup limits after specialization.
 | `bindings` | `usize` | number of consecutive storage buffer bindings from binding 0 in set 0 |
 | `param_len` | `usize` | push-constant byte length at offset 0, multiple of 4 |
 | `required_subgroup_size` | `u32` | zero for no request, otherwise a power of two in the enabled compute range |
+| `require_full_subgroups` | `u1` | zero for default behavior, nonzero sets VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT (requires compute_full_subgroups, independent of subgroup_size_control and required_subgroup_size) |
 | `spec_map` | `*vk.lib.vk.SpecializationMapEntry` | array of Vulkan specialization map entries |
 | `spec_count` | `u32` | number of entries in spec_map |
 | `spec_data` | `ptr` | bytes addressed by the map entries |
@@ -199,7 +220,7 @@ releases the returned kernel. leaves @out untouched on error.
 | Parameter | |
 | :--- | :--- |
 | `d` | Vulkan device opened through driver or configured |
-| `program` | shader, layout and optional subgroup size and specialization constants |
+| `program` | shader, layout and optional subgroup size, full subgroups and specialization constants |
 | `out` | receives the compiled kernel on success |
 | **returns** | one on success, zero otherwise |
 
