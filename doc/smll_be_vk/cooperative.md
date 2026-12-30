@@ -77,19 +77,23 @@ one size of matrices, as a product of rows by contracted elements with contracte
 
 ```mach
 pub rec Offer {
-    sizes:                [FORMATS]*Size;
-    lanes:                u32;
-    native:               u32;
-    groups:               u32;
-    version:              u32;
-    min_subgroup:         u32;
-    max_subgroup:         u32;
-    byte_access:          u1;
-    shader_float16:       u1;
-    shader_int8:          u1;
-    coop_half_16x16x16:   u1;
-    coop_bfloat_16x16x16: u1;
-    coop_int8_16x16x16:   u1;
+    sizes:                         [FORMATS]*Size;
+    lanes:                         u32;
+    native:                        u32;
+    groups:                        u32;
+    version:                       u32;
+    min_subgroup:                  u32;
+    max_subgroup:                  u32;
+    max_workgroup_subgroups:       u32;
+    subgroup_supported_stages:     u32;
+    subgroup_supported_operations: u32;
+    compute_full_subgroups:        u1;
+    byte_access:                   u1;
+    shader_float16:                u1;
+    shader_int8:                   u1;
+    coop_half_16x16x16:            u1;
+    coop_bfloat_16x16x16:          u1;
+    coop_int8_16x16x16:            u1;
 }
 ```
 
@@ -104,6 +108,10 @@ optional compute features to enable, with built-in shader choices kept separate
 | `version` | `u32` | physical device API version |
 | `min_subgroup` | `u32` | smallest required compute subgroup, zero without size control |
 | `max_subgroup` | `u32` | largest required compute subgroup, zero without size control |
+| `max_workgroup_subgroups` | `u32` | most subgroups in a compute workgroup on Vulkan 1.3 or with compute subgroup control enabled, zero otherwise |
+| `subgroup_supported_stages` | `u32` | shader stages supporting subgroup operations, zero if properties were unavailable |
+| `subgroup_supported_operations` | `u32` | subgroup operation bits supported by the device, zero if properties were unavailable |
+| `compute_full_subgroups` | `u1` | computeFullSubgroups enabled independently of subgroup size control |
 | `byte_access` | `u1` | storageBuffer8BitAccess |
 | `shader_float16` | `u1` | shaderFloat16 arithmetic |
 | `shader_int8` | `u1` | shaderInt8 arithmetic |
