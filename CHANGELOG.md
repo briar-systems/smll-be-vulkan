@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.21.1] - 2026-12-30
+
+### Fixed
+
+- Mach can now resolve smll-be-vulkan with SMLL 0.21.x. Versions 0.18.x through 0.20.x remain supported. The new SMLL sampling APIs use host selection on this backend. Native Vulkan selection is tracked in [#50](https://github.com/briar-systems/smll-be-vulkan/issues/50).
+
 ## [0.21.0] - 2026-12-29
 
 ### Added
