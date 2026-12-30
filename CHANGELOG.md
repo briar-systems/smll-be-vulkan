@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.21.2] - 2026-12-30
+
+### Fixed
+
+- Mach can now resolve smll-be-vulkan with SMLL 0.22.x, including [`tensor.reset_phase`](https://github.com/briar-systems/smll/pull/290). SMLL 0.18.x through 0.21.x remain supported.
+
 ## [0.21.1] - 2026-12-30
 
 ### Fixed
