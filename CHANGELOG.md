@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-12-31
+
+### Fixed
+
+- Split attention probabilities `P` into `P_hi + P_lo` in the cooperative-matrix verify SDPA kernels (`coop_verify` and `coop_verify_32`) so Tensor Core `P @ V` retains near-binary32 precision across `half` and `bfloat` and passes full SMLL conformance. On `binary16`, normal values use `PackHalf2x16` and `UnpackHalf2x16` while subnormal residuals use a branchless magic-add path to preserve accuracy without software conversion overhead ([#135](https://github.com/briar-systems/smll-be-vulkan/issues/135)).
+
 ## [0.23.0] - 2026-12-31
 
 ### Added
