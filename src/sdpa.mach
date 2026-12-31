@@ -2,6 +2,7 @@
 
 use shader.math;
 use L: smll_be_vk.layout;
+use O: smll_be_vk.operand;
 use C: smll_be_vk.sdpa_common;
 use smll_be_vk.sdpa_common.group;
 use smll_be_vk.sdpa_common.lane;
@@ -14,12 +15,414 @@ val SHARED_ACQUIRE_RELEASE: u32 = 0x108;
 #[intrinsic("spirv", "core", "OpControlBarrier")]
 fun control_barrier(execution: u32, memory: u32, semantics: u32);
 
+#[intrinsic("spirv", "GLSL.std.450", "UnpackHalf2x16")]
+fun unpack_half2x16(bits: u32) f32x2;
+
 #[gpu.shared]
 var sh_red: [256]f32x4;
 #[gpu.shared]
 var sh_out: [128]f32x4;
 #[gpu.shared]
-var sh_ml:  [8]f32;
+var sh_ml:  [32]f32;
+
+# unpack four 16-bit elements held in two words as f32x4
+#[inline("always")]
+#[relax("float-contract")]
+fun unpack_16x4(w0: u32, w1: u32, is_half: u1) f32x4 {
+    if (is_half) {
+        val a: f32x2 = unpack_half2x16(w0);
+        val b: f32x2 = unpack_half2x16(w1);
+        ret f32x4{a[0], a[1], b[0], b[1]};
+    }
+    val raw: u32x4 = u32x4{
+        w0 << O.HALF_BITS,
+        w0 & ~O.HALF_MASK,
+        w1 << O.HALF_BITS,
+        w1 & ~O.HALF_MASK
+    };
+    ret raw:~f32x4;
+}
+
+# load eight contiguous query elements for one head starting at col0, pre-scaled by scale_log2
+#[inline("always")]
+#[relax("float-contract")]
+fun load_q8(q_off: u32, col0: u32, q_f32: u1, q_fast16: u1, q_half: u1, s_vec: f32x4, lo: *f32x4, hi: *f32x4) {
+    if (q_fast16) {
+        val w: u32x4 = C.q_quads.values[(q_off + col0) >> 3];
+        @lo = unpack_16x4(w[0], w[1], q_half) * s_vec;
+        @hi = unpack_16x4(w[2], w[3], q_half) * s_vec;
+        ret;
+    }
+    @lo = f32x4{
+        read_scalar(L.SDPA_Q, q_f32, q_off + col0, 1),
+        read_scalar(L.SDPA_Q, q_f32, q_off + col0 + 1, 1),
+        read_scalar(L.SDPA_Q, q_f32, q_off + col0 + 2, 1),
+        read_scalar(L.SDPA_Q, q_f32, q_off + col0 + 3, 1)
+    } * s_vec;
+    @hi = f32x4{
+        read_scalar(L.SDPA_Q, q_f32, q_off + col0 + 4, 1),
+        read_scalar(L.SDPA_Q, q_f32, q_off + col0 + 5, 1),
+        read_scalar(L.SDPA_Q, q_f32, q_off + col0 + 6, 1),
+        read_scalar(L.SDPA_Q, q_f32, q_off + col0 + 7, 1)
+    } * s_vec;
+}
+
+# online softmax update for one query head holding eight contiguous value lanes
+#[inline("always")]
+#[relax("float-contract")]
+fun update_head8(
+    s: f32,
+    v_lo: f32x4,
+    v_hi: f32x4,
+    m: *f32,
+    l: *f32,
+    o_lo: *f32x4,
+    o_hi: *f32x4) {
+    if (s:~u32 == C.NEG_INF) { ret; }
+    if (@l == 0.0) {
+        @m    = s;
+        @l    = 1.0;
+        @o_lo = v_lo;
+        @o_hi = v_hi;
+        ret;
+    }
+    if (s > @m) {
+        val rs:  f32   = math.exp2(@m - s);
+        val rsv: f32x4 = f32x4{rs, rs, rs, rs};
+        @m    = s;
+        @l    = @l * rs + 1.0;
+        @o_lo = @o_lo * rsv + v_lo;
+        @o_hi = @o_hi * rsv + v_hi;
+        ret;
+    }
+    val w:  f32   = math.exp2(s - @m);
+    val wv: f32x4 = f32x4{w, w, w, w};
+    @l    = @l + w;
+    @o_lo = @o_lo + wv * v_lo;
+    @o_hi = @o_hi + wv * v_hi;
+}
+
+# vectorized 128-bit load decode kernel for aligned half and bfloat K/V buffers (8 elements per invocation)
+#[relax("float-contract")]
+fun decode_fast16_run($chunks: u32) {
+    val split_id: u32 = group[0];
+    val qg:       u32 = group[1];
+    val br:       u32 = group[2];
+    if (split_id >= p.splits || br >= p.d0 * p.d2) { ret; }
+
+    val b:          u32 = br / p.d2;
+    val r:          u32 = br % p.d2;
+    val g_tile:     u32 = p.g_tile;
+    val sub_groups: u32 = (p.group + g_tile - 1) / g_tile;
+    val kh:         u32 = qg / sub_groups;
+    val sg_idx:     u32 = qg % sub_groups;
+    if (kh >= p.d1 / p.group) { ret; }
+
+    val h0:    u32 = kh * p.group + sg_idx * g_tile;
+    val g_end: u32 = kh * p.group + p.group;
+    var g_cnt: u32 = g_tile;
+    if (h0 + g_cnt > g_end) { g_cnt = g_end - h0; }
+
+    val d_full:          u32 = chunks * 64;
+    val threads_per_key: u32 = d_full >> 3;
+    val keys_per_iter:   u32 = 128 / threads_per_key;
+    val key_slot:        u32 = lane / threads_per_key;
+    val sub_t:           u32 = lane & (threads_per_key - 1);
+    val col0:            u32 = sub_t * 8;
+
+    val q_off0: u32 = p.q + b * p.q0 + h0 * p.q1 + r * p.q2;
+    val k_base: u32 = p.k + b * p.k0 + kh * p.k1;
+    val v_base: u32 = p.v + b * p.v0 + kh * p.v1;
+    val y_off0: u32 = p.y + b * p.y0 + h0 * p.y1 + r * p.y2;
+
+    val q_f32:    u1    = C.slot_code(L.SDPA_Q) == L.SINGLE;
+    val y_f32:    u1    = C.slot_code(L.SDPA_Y) == L.SINGLE;
+    val k_half:   u1    = C.slot_code(L.SDPA_K) == L.HALF;
+    val v_half:   u1    = C.slot_code(L.SDPA_V) == L.HALF;
+    val q_half:   u1    = C.slot_code(L.SDPA_Q) == L.HALF;
+    val q_fast16: u1    = !q_f32 && ((q_off0 | p.q1) & 7) == 0 && (C.slot_bits(L.SDPA_Q) & L.ALIASED) == 0;
+    val s_vec:    f32x4 = f32x4{p.scale_log2, p.scale_log2, p.scale_log2, p.scale_log2};
+
+    var q0_lo: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var q0_hi: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var q1_lo: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var q1_hi: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var q2_lo: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var q2_hi: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var q3_lo: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var q3_hi: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    load_q8(q_off0, col0, q_f32, q_fast16, q_half, s_vec, ?q0_lo, ?q0_hi);
+    if (g_cnt > 1) { load_q8(q_off0 + p.q1, col0, q_f32, q_fast16, q_half, s_vec, ?q1_lo, ?q1_hi); }
+    if (g_cnt > 2) { load_q8(q_off0 + 2 * p.q1, col0, q_f32, q_fast16, q_half, s_vec, ?q2_lo, ?q2_hi); }
+    if (g_cnt > 3) { load_q8(q_off0 + 3 * p.q1, col0, q_f32, q_fast16, q_half, s_vec, ?q3_lo, ?q3_hi); }
+
+    val vis:       u32 = C.row_visible(r);
+    val per_split: u32 = (vis + p.splits - 1) / p.splits;
+    val k_start:   u32 = split_id * per_split;
+    var k_end:     u32 = k_start + per_split;
+    if (k_end > vis) { k_end = vis; }
+
+    val neg_inf: f32 = C.NEG_INF:~f32;
+    var m0:      f32 = neg_inf;
+    var m1:      f32 = neg_inf;
+    var m2:      f32 = neg_inf;
+    var m3:      f32 = neg_inf;
+    var l0:      f32 = 0.0;
+    var l1:      f32 = 0.0;
+    var l2:      f32 = 0.0;
+    var l3:      f32 = 0.0;
+
+    var o0_lo: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var o0_hi: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var o1_lo: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var o1_hi: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var o2_lo: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var o2_hi: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var o3_lo: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var o3_hi: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+
+    val bias_base: u32 = p.bias + b * p.bias0 + h0 * p.bias1 + r * p.bias2;
+    val k_qbase:   u32 = k_base >> 3;
+    val k_qstride: u32 = p.k2 >> 3;
+    val v_qbase:   u32 = v_base >> 3;
+    val v_qstride: u32 = p.v2 >> 3;
+
+    var buf: u32 = 0;
+    var kc:  u32 = k_start;
+    for (kc < k_end) {
+        val k:          u32 = kc + key_slot;
+        val active:     u1  = k < k_end;
+        var b0:         f32 = 0.0;
+        var b1:         f32 = 0.0;
+        var b2:         f32 = 0.0;
+        var b3:         f32 = 0.0;
+        var all_masked: u1  = 0;
+        if (C.biased() && active) {
+            val b_row0: u32 = bias_base + k * p.bias3;
+            b0         = C.bias_read(b_row0);
+            all_masked = b0:~u32 == C.NEG_INF;
+            if (g_cnt > 1) {
+                b1         = C.bias_read(b_row0 + p.bias1);
+                all_masked = all_masked && b1:~u32 == C.NEG_INF;
+            }
+            if (g_cnt > 2) {
+                b2         = C.bias_read(b_row0 + 2 * p.bias1);
+                all_masked = all_masked && b2:~u32 == C.NEG_INF;
+            }
+            if (g_cnt > 3) {
+                b3         = C.bias_read(b_row0 + 3 * p.bias1);
+                all_masked = all_masked && b3:~u32 == C.NEG_INF;
+            }
+        }
+        val run_k: u1    = active && !all_masked;
+        var p0:    f32   = 0.0;
+        var p1:    f32   = 0.0;
+        var p2:    f32   = 0.0;
+        var p3:    f32   = 0.0;
+        var vw:    u32x4 = u32x4{0, 0, 0, 0};
+
+        if (run_k) {
+            val kw: u32x4 = C.k_quads.values[k_qbase + k * k_qstride + sub_t];
+            vw = C.v_quads.values[v_qbase + k * v_qstride + sub_t];
+            val k_lo: f32x4 = unpack_16x4(kw[0], kw[1], k_half);
+            val k_hi: f32x4 = unpack_16x4(kw[2], kw[3], k_half);
+
+            val d0: f32x4 = q0_lo * k_lo + q0_hi * k_hi;
+            p0 = (d0[0] + d0[1]) + (d0[2] + d0[3]);
+            if (g_cnt > 1) {
+                val d1: f32x4 = q1_lo * k_lo + q1_hi * k_hi;
+                p1 = (d1[0] + d1[1]) + (d1[2] + d1[3]);
+            }
+            if (g_cnt > 2) {
+                val d2: f32x4 = q2_lo * k_lo + q2_hi * k_hi;
+                p2 = (d2[0] + d2[1]) + (d2[2] + d2[3]);
+            }
+            if (g_cnt > 3) {
+                val d3: f32x4 = q3_lo * k_lo + q3_hi * k_hi;
+                p3 = (d3[0] + d3[1]) + (d3[2] + d3[3]);
+            }
+        }
+
+        val rb: u32 = buf * 128;
+        val kb: u32 = rb + key_slot * threads_per_key;
+        sh_red[rb + lane] = f32x4{p0, p1, p2, p3};
+        control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+
+        if (run_k) {
+            val v_lo: f32x4 = unpack_16x4(vw[0], vw[1], v_half);
+            val v_hi: f32x4 = unpack_16x4(vw[2], vw[3], v_half);
+            var sc:   f32x4 = ((sh_red[kb] + sh_red[kb + 1]) + (sh_red[kb + 2] + sh_red[kb + 3])) +
+                ((sh_red[kb + 4] + sh_red[kb + 5]) + (sh_red[kb + 6] + sh_red[kb + 7]));
+            $if (chunks > 1) {
+                sc = sc + ((sh_red[kb + 8] + sh_red[kb + 9]) + (sh_red[kb + 10] + sh_red[kb + 11])) +
+                    ((sh_red[kb + 12] + sh_red[kb + 13]) + (sh_red[kb + 14] + sh_red[kb + 15]));
+            }
+
+            var s0: f32 = sc[0];
+            if (C.biased()) {
+                if (b0:~u32 == C.NEG_INF) { s0 = neg_inf; }
+                or                        { s0 = s0 + b0 * C.LOG2E; }
+            }
+            update_head8(s0, v_lo, v_hi, ?m0, ?l0, ?o0_lo, ?o0_hi);
+
+            if (g_cnt > 1) {
+                var s1: f32 = sc[1];
+                if (C.biased()) {
+                    if (b1:~u32 == C.NEG_INF) { s1 = neg_inf; }
+                    or                        { s1 = s1 + b1 * C.LOG2E; }
+                }
+                update_head8(s1, v_lo, v_hi, ?m1, ?l1, ?o1_lo, ?o1_hi);
+            }
+            if (g_cnt > 2) {
+                var s2: f32 = sc[2];
+                if (C.biased()) {
+                    if (b2:~u32 == C.NEG_INF) { s2 = neg_inf; }
+                    or                        { s2 = s2 + b2 * C.LOG2E; }
+                }
+                update_head8(s2, v_lo, v_hi, ?m2, ?l2, ?o2_lo, ?o2_hi);
+            }
+            if (g_cnt > 3) {
+                var s3: f32 = sc[3];
+                if (C.biased()) {
+                    if (b3:~u32 == C.NEG_INF) { s3 = neg_inf; }
+                    or                        { s3 = s3 + b3 * C.LOG2E; }
+                }
+                update_head8(s3, v_lo, v_hi, ?m3, ?l3, ?o3_lo, ?o3_hi);
+            }
+        }
+        buf = buf ^ 1;
+        kc  = kc + keys_per_iter;
+    }
+
+    # wait until every warp finishes reading sh_red before reusing it for the final head merge
+    control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+
+    val p_stride: u32 = p.d3 + 2;
+    var hi:       u32 = 0;
+    for (hi < g_cnt) {
+        var m_hi: f32   = m0;
+        var l_hi: f32   = l0;
+        var o_lo: f32x4 = o0_lo;
+        var o_hi: f32x4 = o0_hi;
+        if (hi == 1) {
+            m_hi = m1;
+            l_hi = l1;
+            o_lo = o1_lo;
+            o_hi = o1_hi;
+        }
+        or (hi == 2) {
+            m_hi = m2;
+            l_hi = l2;
+            o_lo = o2_lo;
+            o_hi = o2_hi;
+        }
+        or (hi == 3) {
+            m_hi = m3;
+            l_hi = l3;
+            o_lo = o3_lo;
+            o_hi = o3_hi;
+        }
+
+        if (sub_t == 0) {
+            sh_ml[key_slot]                 = m_hi;
+            sh_ml[keys_per_iter + key_slot] = l_hi;
+        }
+        sh_red[lane * 2]     = o_lo;
+        sh_red[lane * 2 + 1] = o_hi;
+        control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+
+        if (key_slot == 0) {
+            var any_g: u1  = 0;
+            var m_max: f32 = neg_inf;
+            var ki:    u32 = 0;
+            for (ki < keys_per_iter) {
+                if (sh_ml[keys_per_iter + ki] != 0.0) {
+                    val mg: f32 = sh_ml[ki];
+                    if (!any_g) { m_max = mg; }
+                    or          { m_max = C.max_score(m_max, mg); }
+                    any_g = 1;
+                }
+                ki = ki + 1;
+            }
+
+            var l_tot:  f32   = 0.0;
+            var acc_lo: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+            var acc_hi: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+            ki = 0;
+            for (ki < keys_per_iter) {
+                val lg: f32 = sh_ml[keys_per_iter + ki];
+                if (lg != 0.0) {
+                    val sc:  f32   = math.exp2(sh_ml[ki] - m_max);
+                    val scv: f32x4 = f32x4{sc, sc, sc, sc};
+                    val idx: u32   = (ki * threads_per_key + sub_t) * 2;
+                    l_tot  = l_tot + lg * sc;
+                    acc_lo = acc_lo + sh_red[idx] * scv;
+                    acc_hi = acc_hi + sh_red[idx + 1] * scv;
+                }
+                ki = ki + 1;
+            }
+
+            if (p.splits == 1) {
+                if (sub_t == 0) { C.sdpa_store_lse(b, h0 + hi, r, m_max, l_tot, any_g); }
+                val inv_l:  f32   = 1.0 / l_tot;
+                val inv_v:  f32x4 = f32x4{inv_l, inv_l, inv_l, inv_l};
+                val qnan:   f32   = C.QNAN:~f32;
+                var out_lo: f32x4 = f32x4{qnan, qnan, qnan, qnan};
+                var out_hi: f32x4 = f32x4{qnan, qnan, qnan, qnan};
+                if (any_g) {
+                    out_lo = acc_lo * inv_v;
+                    out_hi = acc_hi * inv_v;
+                }
+                val y_off_hi: u32 = y_off0 + hi * p.y1;
+                if (!y_f32 && p.beta == 0.0 && (y_off_hi & 1) == 0) {
+                    C.sdpa_store_pair(y_off_hi + col0, out_lo[0], out_lo[1]);
+                    C.sdpa_store_pair(y_off_hi + col0 + 2, out_lo[2], out_lo[3]);
+                    C.sdpa_store_pair(y_off_hi + col0 + 4, out_hi[0], out_hi[1]);
+                    C.sdpa_store_pair(y_off_hi + col0 + 6, out_hi[2], out_hi[3]);
+                }
+                or (y_f32 && p.beta == 0.0) {
+                    C.y_buf.values[y_off_hi + col0]     = (p.alpha * out_lo[0]):~u32;
+                    C.y_buf.values[y_off_hi + col0 + 1] = (p.alpha * out_lo[1]):~u32;
+                    C.y_buf.values[y_off_hi + col0 + 2] = (p.alpha * out_lo[2]):~u32;
+                    C.y_buf.values[y_off_hi + col0 + 3] = (p.alpha * out_lo[3]):~u32;
+                    C.y_buf.values[y_off_hi + col0 + 4] = (p.alpha * out_hi[0]):~u32;
+                    C.y_buf.values[y_off_hi + col0 + 5] = (p.alpha * out_hi[1]):~u32;
+                    C.y_buf.values[y_off_hi + col0 + 6] = (p.alpha * out_hi[2]):~u32;
+                    C.y_buf.values[y_off_hi + col0 + 7] = (p.alpha * out_hi[3]):~u32;
+                }
+                or {
+                    C.sdpa_store(y_off_hi + col0, out_lo[0]);
+                    C.sdpa_store(y_off_hi + col0 + 1, out_lo[1]);
+                    C.sdpa_store(y_off_hi + col0 + 2, out_lo[2]);
+                    C.sdpa_store(y_off_hi + col0 + 3, out_lo[3]);
+                    C.sdpa_store(y_off_hi + col0 + 4, out_hi[0]);
+                    C.sdpa_store(y_off_hi + col0 + 5, out_hi[1]);
+                    C.sdpa_store(y_off_hi + col0 + 6, out_hi[2]);
+                    C.sdpa_store(y_off_hi + col0 + 7, out_hi[3]);
+                }
+            }
+            or {
+                val slot: u32 = ((br * p.d1 + (h0 + hi)) * p.splits + split_id) * p_stride;
+                if (sub_t == 0) {
+                    var kept_l: f32 = 0.0;
+                    if (any_g) { kept_l = l_tot; }
+                    C.scratch_buf.values[slot]     = m_max:~u32;
+                    C.scratch_buf.values[slot + 1] = kept_l:~u32;
+                }
+                C.scratch_buf.values[slot + 2 + col0]     = acc_lo[0]:~u32;
+                C.scratch_buf.values[slot + 2 + col0 + 1] = acc_lo[1]:~u32;
+                C.scratch_buf.values[slot + 2 + col0 + 2] = acc_lo[2]:~u32;
+                C.scratch_buf.values[slot + 2 + col0 + 3] = acc_lo[3]:~u32;
+                C.scratch_buf.values[slot + 2 + col0 + 4] = acc_hi[0]:~u32;
+                C.scratch_buf.values[slot + 2 + col0 + 5] = acc_hi[1]:~u32;
+                C.scratch_buf.values[slot + 2 + col0 + 6] = acc_hi[2]:~u32;
+                C.scratch_buf.values[slot + 2 + col0 + 7] = acc_hi[3]:~u32;
+            }
+        }
+        if (hi + 1 < g_cnt) { control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE); }
+        hi = hi + 1;
+    }
+}
 
 #[relax("float-contract")]
 fun read_scalar(slot: u32, f32_ok: u1, off: u32, cond: u1) f32 {
@@ -564,51 +967,149 @@ pub fun decode_combine() {
     val h:   u32 = group[1];
     val b:   u32 = group[2];
     val col: u32 = lane;
-    if (r >= p.d2 || h >= p.d1 || b >= p.d0 || col >= p.d3) { ret; }
+    if (r >= p.d2 || h >= p.d1 || b >= p.d0) { ret; }
 
     val p_stride: u32 = p.d3 + 2;
     val base:     u32 = (((b * p.d2 + r) * p.d1 + h) * p.splits) * p_stride;
 
     var any_s: u1  = 0;
     var m_max: f32 = C.NEG_INF:~f32;
-    var s:     u32 = 0;
-    for (s < p.splits) {
-        val off: u32 = base + s * p_stride;
-        val ls:  f32 = C.scratch_buf.values[off + 1]:~f32;
-        if (ls != 0.0) {
-            val ms: f32 = C.scratch_buf.values[off]:~f32;
-            if (!any_s) { m_max = ms; }
-            # NaN from any split still propagates via exp2(ms - m_max) below despite GLSL NMax
-            or { m_max = math.max(m_max, ms); }
-            any_s = 1;
-        }
-        s = s + 1;
-    }
-
     var l_tot: f32 = 0.0;
-    var acc:   f32 = 0.0;
-    s = 0;
-    for (s < p.splits) {
-        val off: u32 = base + s * p_stride;
-        val ls:  f32 = C.scratch_buf.values[off + 1]:~f32;
-        if (ls != 0.0) {
-            val ms: f32 = C.scratch_buf.values[off]:~f32;
-            val sc: f32 = math.exp2(ms - m_max);
-            l_tot = l_tot + ls * sc;
-            acc   = acc + C.scratch_buf.values[off + 2 + col]:~f32 * sc;
+    if (p.splits <= 32) {
+        if (lane < p.splits) {
+            val off: u32 = base + lane * p_stride;
+            sh_red[lane] = f32x4{
+                C.scratch_buf.values[off]:~f32,
+                C.scratch_buf.values[off + 1]:~f32,
+                0.0,
+                0.0
+            };
         }
-        s = s + 1;
+        control_barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+        var s: u32 = 0;
+        for (s < p.splits) {
+            val ml: f32x4 = sh_red[s];
+            if (ml[1] != 0.0) {
+                if (!any_s) { m_max = ml[0]; }
+                # NaN from any split still propagates via exp2(ms - m_max) below despite GLSL NMax
+                or { m_max = math.max(m_max, ml[0]); }
+                any_s = 1;
+            }
+            s = s + 1;
+        }
+        s = 0;
+        for (s < p.splits) {
+            val ml: f32x4 = sh_red[s];
+            if (ml[1] != 0.0) {
+                val sc: f32 = math.exp2(ml[0] - m_max);
+                l_tot = l_tot + ml[1] * sc;
+            }
+            s = s + 1;
+        }
+    }
+    or {
+        var s: u32 = 0;
+        for (s < p.splits) {
+            val off: u32 = base + s * p_stride;
+            val ls:  f32 = C.scratch_buf.values[off + 1]:~f32;
+            if (ls != 0.0) {
+                val ms: f32 = C.scratch_buf.values[off]:~f32;
+                if (!any_s) { m_max = ms; }
+                or          { m_max = math.max(m_max, ms); }
+                any_s = 1;
+            }
+            s = s + 1;
+        }
+        s = 0;
+        for (s < p.splits) {
+            val off: u32 = base + s * p_stride;
+            val ls:  f32 = C.scratch_buf.values[off + 1]:~f32;
+            if (ls != 0.0) {
+                val ms: f32 = C.scratch_buf.values[off]:~f32;
+                val sc: f32 = math.exp2(ms - m_max);
+                l_tot = l_tot + ls * sc;
+            }
+            s = s + 1;
+        }
     }
 
-    var res: f32 = acc / l_tot;
-    if (!any_s) { res = C.QNAN:~f32; }
+    val y_row:  u32 = p.y + b * p.y0 + h * p.y1 + r * p.y2;
+    val y_code: u32 = C.slot_code(L.SDPA_Y);
+    val inv_l:  f32 = 1.0 / l_tot;
+    val qnan:   f32 = C.QNAN:~f32;
 
-    val y_off: u32 = p.y + b * p.y0 + h * p.y1 + r * p.y2 + col;
-    if (C.slot_code(L.SDPA_Y) == L.SINGLE && p.beta == 0.0) {
-        C.y_buf.values[y_off] = (p.alpha * res):~u32;
+    if (y_code != L.SINGLE && p.beta == 0.0 && (p.d3 & 1) == 0 && (y_row & 1) == 0) {
+        val c0: u32 = col * 2;
+        if (c0 >= p.d3) { ret; }
+        var a0: f32 = 0.0;
+        var a1: f32 = 0.0;
+        var s:  u32 = 0;
+        if (p.splits <= 32) {
+            for (s < p.splits) {
+                val ml: f32x4 = sh_red[s];
+                if (ml[1] != 0.0) {
+                    val sc:  f32 = math.exp2(ml[0] - m_max);
+                    val off: u32 = base + s * p_stride + 2 + c0;
+                    a0 = a0 + C.scratch_buf.values[off]:~f32 * sc;
+                    a1 = a1 + C.scratch_buf.values[off + 1]:~f32 * sc;
+                }
+                s = s + 1;
+            }
+        }
+        or {
+            for (s < p.splits) {
+                val off: u32 = base + s * p_stride;
+                val ls:  f32 = C.scratch_buf.values[off + 1]:~f32;
+                if (ls != 0.0) {
+                    val sc: f32 = math.exp2(C.scratch_buf.values[off]:~f32 - m_max);
+                    a0 = a0 + C.scratch_buf.values[off + 2 + c0]:~f32 * sc;
+                    a1 = a1 + C.scratch_buf.values[off + 2 + c0 + 1]:~f32 * sc;
+                }
+                s = s + 1;
+            }
+        }
+        var r0: f32 = a0 * inv_l;
+        var r1: f32 = a1 * inv_l;
+        if (!any_s) {
+            r0 = qnan;
+            r1 = qnan;
+        }
+        C.sdpa_store_pair(y_row + c0, r0, r1);
         ret;
     }
-    C.sdpa_store(y_off, res);
+
+    if (col >= p.d3) { ret; }
+    var acc: f32 = 0.0;
+    var s:   u32 = 0;
+    if (p.splits <= 32) {
+        for (s < p.splits) {
+            val ml: f32x4 = sh_red[s];
+            if (ml[1] != 0.0) {
+                val sc: f32 = math.exp2(ml[0] - m_max);
+                acc = acc + C.scratch_buf.values[base + s * p_stride + 2 + col]:~f32 * sc;
+            }
+            s = s + 1;
+        }
+    }
+    or {
+        for (s < p.splits) {
+            val off: u32 = base + s * p_stride;
+            val ls:  f32 = C.scratch_buf.values[off + 1]:~f32;
+            if (ls != 0.0) {
+                val sc: f32 = math.exp2(C.scratch_buf.values[off]:~f32 - m_max);
+                acc = acc + C.scratch_buf.values[off + 2 + col]:~f32 * sc;
+            }
+            s = s + 1;
+        }
+    }
+
+    var res: f32 = acc * inv_l;
+    if (!any_s) { res = qnan; }
+    if (y_code == L.SINGLE && p.beta == 0.0) {
+        C.y_buf.values[y_row + col] = (p.alpha * res):~u32;
+        ret;
+    }
+    C.sdpa_store(y_row + col, res);
 }
 
 #[relax("float-contract")]
@@ -623,4 +1124,18 @@ pub fun decode_64() {
 #[gpu.workgroup(128, 1, 1)]
 pub fun decode_128() {
     decode_run(2);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(128, 1, 1)]
+pub fun decode_16_64() {
+    decode_fast16_run(1);
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(128, 1, 1)]
+pub fun decode_16_128() {
+    decode_fast16_run(2);
 }

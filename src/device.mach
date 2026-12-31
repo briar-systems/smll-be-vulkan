@@ -33,7 +33,7 @@ val PIPELINES:                     u32   = SELECT_TOPK256_MERGE + 1;
 val ADAM_PIPELINE:                 u32   = PIPELINES * VARIANTS;
 val NO_PIPELINE:                   u32   = ADAM_PIPELINE + 1;
 val SDPA_MODES:                    u32   = 3;
-val SDPA_PIPELINES:                u32   = 17;
+val SDPA_PIPELINES:                u32   = 19;
 val SDPA_BASE:                     u32   = NO_PIPELINE + 1;
 val SDPA_NONE:                     u32   = INVALID;
 val SDPA_DECODE_64:                u32   = 0;
@@ -53,6 +53,8 @@ val SDPA_VERIFY_COOP_HALF_64_Q32:  u32   = 13;
 val SDPA_VERIFY_COOP_HALF_128_Q32: u32   = 14;
 val SDPA_VERIFY_COOP_BF_64_Q32:    u32   = 15;
 val SDPA_VERIFY_COOP_BF_128_Q32:   u32   = 16;
+val SDPA_DECODE_16_64:             u32   = 17;
+val SDPA_DECODE_16_128:            u32   = 18;
 val SDPA_DECODE_SHARED:            u32   = 6688;
 val SDPA_VERIFY_SHARED:            u32   = 25600;
 val SDPA_TILE64_SHARED:            u32   = 40976;
@@ -315,7 +317,9 @@ val SDPA_ENTRIES: [SDPA_PIPELINES]SdpaEntry = [SDPA_PIPELINES]SdpaEntry{
     SdpaEntry{module: C.HALF, name: "coop_verify_64_q32", coop: 2},
     SdpaEntry{module: C.HALF, name: "coop_verify_128_q32", coop: 2},
     SdpaEntry{module: C.BFLOAT, name: "coop_verify_64_q32", coop: 2},
-    SdpaEntry{module: C.BFLOAT, name: "coop_verify_128_q32", coop: 2}
+    SdpaEntry{module: C.BFLOAT, name: "coop_verify_128_q32", coop: 2},
+    SdpaEntry{module: SDPA_MODULE, name: "decode_16_64", coop: 0},
+    SdpaEntry{module: SDPA_MODULE, name: "decode_16_128", coop: 0}
 };
 
 val SDPA_GRAD_ENTRIES: [SDPA_GRAD_PIPELINES]SdpaEntry = [SDPA_GRAD_PIPELINES]SdpaEntry{
@@ -3990,6 +3994,27 @@ fun dispatch_sdpa(d: *Device, c: *B.Command, s: *B.Sdpa) u1 {
     }
 
     if (id == SDPA_DECODE_64 || id == SDPA_DECODE_128) {
+        var d_full: usize = 64;
+        if (id == SDPA_DECODE_128) { d_full = 128; }
+        val k_code:    u32 = storage(c.b.buffer.dtype);
+        val v_code:    u32 = storage(c.more[0].buffer.dtype);
+        val k_aliased: u1  = (params.types & (L.ALIASED << (L.SDPA_K * L.TYPE_WIDTH))) != 0;
+        val v_aliased: u1  = (params.types & (L.ALIASED << (L.SDPA_V * L.TYPE_WIDTH))) != 0;
+        val k_fast16:  u1  = k_code != L.SINGLE && !k_aliased &&
+            ((c.b.offset | c.b.strides[0] | c.b.strides[1] | c.b.strides[2]) & 7) == 0;
+        val v_fast16: u1 = v_code != L.SINGLE && !v_aliased &&
+            ((c.more[0].offset | c.more[0].strides[0] | c.more[0].strides[1] | c.more[0].strides[2]) & 7) == 0;
+        var run_id:   u32         = id;
+        var run_slot: u32         = slot;
+        var run_code: vk.Pipeline = code;
+        if (s.depth == d_full && c.dims[3] == d_full && k_fast16 && v_fast16) {
+            if (id == SDPA_DECODE_64) { run_id = SDPA_DECODE_16_64; }
+            or                        { run_id = SDPA_DECODE_16_128; }
+            run_slot = run_id + mode * SDPA_PIPELINES;
+            run_code = sdpa_pipeline(d, run_id, mode);
+            if (run_code == nil) { ret 0; }
+        }
+
         var g_tile: usize = s.group;
         if (g_tile > 4) { g_tile = 4; }
         val q_groups: usize = (c.dims[1] / s.group) * ceil(s.group, g_tile);
@@ -4037,7 +4062,7 @@ fun dispatch_sdpa(d: *Device, c: *B.Command, s: *B.Sdpa) u1 {
             var writes_buf: [2]vk.Buffer = [2]vk.Buffer{y.buffer, lse_buf.buffer};
             var nw:         u32          = 1;
             if (has_lse) { nw = 2; }
-            ret sdpa_record(d, slot, code, ?params, q, k, v, y, lse_buf, mask_buf, ?reads[0], nr, ?writes_buf[0], nw, 1, q_groups, br_total);
+            ret sdpa_record(d, run_slot, run_code, ?params, q, k, v, y, lse_buf, mask_buf, ?reads[0], nr, ?writes_buf[0], nw, 1, q_groups, br_total);
         }
 
         val combine: vk.Pipeline = sdpa_pipeline(d, SDPA_DECODE_COMBINE, L.SDPA_PLAIN);
@@ -4050,7 +4075,7 @@ fun dispatch_sdpa(d: *Device, c: *B.Command, s: *B.Sdpa) u1 {
             p1_nr           = p1_nr + 1;
         }
         var p1_writes: [1]vk.Buffer = [1]vk.Buffer{aux.buffer};
-        if (!sdpa_record(d, slot, code, ?params, q, k, v, y, aux, mask_buf, ?p1_reads[0], p1_nr, ?p1_writes[0], 1, splits, q_groups, br_total)) {
+        if (!sdpa_record(d, run_slot, run_code, ?params, q, k, v, y, aux, mask_buf, ?p1_reads[0], p1_nr, ?p1_writes[0], 1, splits, q_groups, br_total)) {
             ret 0;
         }
         var p2_reads:  [2]vk.Buffer = [2]vk.Buffer{aux.buffer, y.buffer};
