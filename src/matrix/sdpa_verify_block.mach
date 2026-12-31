@@ -2,7 +2,9 @@
 #
 # each 128-thread workgroup (4 subgroups of 32 lanes) evaluates up to BQ = 16 (query row, GQA head) pairs sharing one
 # KV head against tiles of BC = 64 keys. Q, K, and V stay packed in 16-bit storage in shared memory and both QK^T and
-# PV run on cooperative-matrix units with f32 accumulation. split-K writes partials compatible with sdpa.decode_combine
+# PV run on cooperative-matrix units with f32 accumulation. attention probabilities P are split into two 16-bit terms
+# P_hi + P_lo so Tensor Core P @ V retains near-binary32 precision across both binary16 and bfloat16 (matching
+# sdpa_block.mach). split-K writes partials compatible with sdpa.decode_combine
 
 use shader.math;
 use L: smll_be_vk.layout;
@@ -22,15 +24,21 @@ val BFLOAT_HALF:    u32 = 0x7fff;
 val BFLOAT_QUIET:   u32 = 0x40;
 val FLOAT_INFINITY: u32 = 0x7f800000;
 val FLOAT_MANTISSA: u32 = 0x7fffff;
+val FLOAT_ABS:      u32 = 0x7fffffff;
+val HALF_MIN:       u32 = 0x38800000;  # 2^-14, smallest normal binary16
+val HALF_SIGN:      u32 = 0x8000;
+val HALF_SUB:       u32 = 0x7ff;   # subnormal mantissa plus carry into least normal exponent
+val SUB_MAGIC:      f32 = 0.5f32;  # 2^-1, whose binary32 ULP equals 2^-24 (one binary16 subnormal unit)
 
 # max sizes for D <= 128: st_k = 64 + 4 = 68 u32 words per row
 # sh_kv:  64 * 68 = 4352 words (17.4 KiB, also used to stage Q tiles before the loop)
-# sh_sp:  2 * 1024 = 2048 words (8.0 KiB, holds S or packed P for up to 2 x 16 = 32 queries)
+# sh_sp:  2 * 1152 = 2304 words (9.0 KiB, holds S or split P_hi + P_lo for up to 2 x 16 = 32 queries)
 # sh_red: 256 floats (1.0 KiB, row reductions for up to 32 queries)
-# total:  26,624 bytes (< SDPA_COOP_SHARED = 28,160)
-val BQ32: u32 = 32;
-val ST_P: u32 = 36;
-val SP_B: u32 = 1024;
+# total:  27,648 bytes (< SDPA_COOP_SHARED = 28,160)
+val BQ32:    u32 = 32;
+val ST_P:    u32 = 36;
+val PLO_OFF: u32 = 576;
+val SP_B:    u32 = 1152;
 
 #[gpu.builtin("subgroup_id")]
 var subgroup: u32;
@@ -41,7 +49,7 @@ pub var lanes: u32 = 32;
 #[gpu.shared]
 var sh_kv:  [4352]u32;
 #[gpu.shared]
-var sh_sp:  [2048]u32;
+var sh_sp:  [2304]u32;
 #[gpu.shared]
 var sh_red: [256]f32;
 
@@ -53,6 +61,12 @@ fun multiply_add[Left, Right, Sum](a: Left, b: Right, sum: Sum) Sum;
 
 #[intrinsic("spirv", "core", "OpCooperativeMatrixStoreKHR")]
 fun store_sh[Sum](to: *u32, sum: Sum, layout: u32, stride: u32);
+
+#[intrinsic("spirv", "GLSL.std.450", "PackHalf2x16")]
+fun pack_half2x16(v: f32x2) u32;
+
+#[intrinsic("spirv", "GLSL.std.450", "UnpackHalf2x16")]
+fun unpack_half2x16(bits: u32) f32x2;
 
 #[inline("always")]
 #[relax("float-contract")]
@@ -92,6 +106,49 @@ fun pack_pair[Elem](v0: f32, v1: f32) u32 {
     var probe: Elem;
     $if ($type_of(probe) == bf16) { ret pack_bfloat2(v0, v1); }
     $or                           { ret pack_half2_rne(v0, v1); }
+}
+
+# pack two binary32 values to binary16 using hardware PackHalf2x16 for normals and magic-add for subnormals
+#[inline("always")]
+#[relax("float-contract")]
+fun pack_half2_exact(v0: f32, v1: f32) u32 {
+    val pk:   u32 = pack_half2x16(f32x2{v0, v1});
+    val u0:   u32 = v0:~u32;
+    val u1:   u32 = v1:~u32;
+    val a0:   u32 = u0 & FLOAT_ABS;
+    val a1:   u32 = u1 & FLOAT_ABS;
+    val sub0: u32 = ((u0 >> O.HALF_BITS) & HALF_SIGN) | (((a0:~f32 + SUB_MAGIC):~u32) & HALF_SUB);
+    val sub1: u32 = ((u1 >> O.HALF_BITS) & HALF_SIGN) | (((a1:~f32 + SUB_MAGIC):~u32) & HALF_SUB);
+    val m0:   u32 = 0 - (a0 < HALF_MIN)::u32;
+    val m1:   u32 = 0 - (a1 < HALF_MIN)::u32;
+    val h0:   u32 = ((pk & O.HALF_MASK) & ~m0) | (sub0 & m0);
+    val h1:   u32 = ((pk >> O.HALF_BITS) & ~m1) | (sub1 & m1);
+    ret h0 | (h1 << O.HALF_BITS);
+}
+
+# split a probability pair (v0, v1) into packed high and residual low 16-bit words so P_hi + P_lo ~= P
+#[inline("always")]
+#[relax("float-contract")]
+fun split_two[Elem](v0: f32, v1: f32, hi_word: *u32, lo_word: *u32) {
+    var probe: Elem;
+    $if ($type_of(probe) == bf16) {
+        val hw: u32 = pack_bfloat2(v0, v1);
+        val r0: f32 = v0 - (((hw & O.HALF_MASK) << O.HALF_BITS):~f32);
+        val r1: f32 = v1 - ((hw & ~O.HALF_MASK):~f32);
+        @hi_word = hw;
+        @lo_word = pack_bfloat2(r0, r1);
+        ret;
+    }
+    $or {
+        val pair: f32x2 = f32x2{v0, v1};
+        val pk:   u32   = pack_half2x16(pair);
+        val n0:   u32   = 0 - ((v0:~u32 & FLOAT_ABS) >= HALF_MIN)::u32;
+        val n1:   u32   = 0 - ((v1:~u32 & FLOAT_ABS) >= HALF_MIN)::u32;
+        val hw:   u32   = ((pk & O.HALF_MASK) & n0) | ((pk & ~O.HALF_MASK) & n1);
+        val rem:  f32x2 = pair - unpack_half2x16(hw);
+        @hi_word = hw;
+        @lo_word = pack_half2_exact(rem[0], rem[1]);
+    }
 }
 
 #[inline("always")]
@@ -422,15 +479,23 @@ pub fun coop_verify[Left, Right, Sum, Elem, Dim]() {
         val lp: f32 = (w0[0] + w0[1] + w0[2] + w0[3]) + (w1[0] + w1[1] + w1[2] + w1[3]);
         l_part = l_part * resc + lp;
 
-        val hw0: u32 = pack_pair[Elem](w0[0], w0[1]);
-        val hw1: u32 = pack_pair[Elem](w0[2], w0[3]);
-        val hw2: u32 = pack_pair[Elem](w1[0], w1[1]);
-        val hw3: u32 = pack_pair[Elem](w1[2], w1[3]);
+        var h0: u32 = 0;
+        var l0: u32 = 0;
+        var h1: u32 = 0;
+        var l1: u32 = 0;
         # barrier after sh_red above already ordered all reads of sh_sp scores
-        sh_sp[pw_off + 0] = hw0;
-        sh_sp[pw_off + 1] = hw1;
-        sh_sp[pw_off + 2] = hw2;
-        sh_sp[pw_off + 3] = hw3;
+        split_two[Elem](w0[0], w0[1], ?h0, ?l0);
+        split_two[Elem](w0[2], w0[3], ?h1, ?l1);
+        sh_sp[pw_off + 0]           = h0;
+        sh_sp[pw_off + 1]           = h1;
+        sh_sp[PLO_OFF + pw_off + 0] = l0;
+        sh_sp[PLO_OFF + pw_off + 1] = l1;
+        split_two[Elem](w1[0], w1[1], ?h0, ?l0);
+        split_two[Elem](w1[2], w1[3], ?h1, ?l1);
+        sh_sp[pw_off + 2]           = h0;
+        sh_sp[pw_off + 3]           = h1;
+        sh_sp[PLO_OFF + pw_off + 2] = l0;
+        sh_sp[PLO_OFF + pw_off + 3] = l1;
 
         stage_kv[Elem](L.SDPA_V, v_base, p.v2, kc, k_end, p.d3, cols);
         C.sdpa_barrier();
@@ -441,13 +506,20 @@ pub fun coop_verify[Left, Right, Sum, Elem, Dim]() {
         val sg_w0: u32   = sg * 8;
         var kk:    u32   = 0;
         for (kk < 4) {
-            val phi: Left  = load_sh[Left](?sh_sp[kk * 8], ROWS, ST_P);
             val vr:  u32   = kk * 16 * st_kv;
             val vl:  Right = load_sh[Right](?sh_kv[vr + sg_w0], ROWS, st_kv);
+            val phi: Left  = load_sh[Left](?sh_sp[kk * 8], ROWS, ST_P);
             pv_lo = multiply_add[Left, Right, Sum](phi, vl, pv_lo);
             $if ($type_of(d_probe) == D128) {
                 val vh: Right = load_sh[Right](?sh_kv[vr + 32 + sg_w0], ROWS, st_kv);
                 pv_hi = multiply_add[Left, Right, Sum](phi, vh, pv_hi);
+                val plo: Left = load_sh[Left](?sh_sp[PLO_OFF + kk * 8], ROWS, ST_P);
+                pv_lo = multiply_add[Left, Right, Sum](plo, vl, pv_lo);
+                pv_hi = multiply_add[Left, Right, Sum](plo, vh, pv_hi);
+            }
+            $or {
+                val plo: Left = load_sh[Left](?sh_sp[PLO_OFF + kk * 8], ROWS, ST_P);
+                pv_lo = multiply_add[Left, Right, Sum](plo, vl, pv_lo);
             }
             kk = kk + 1;
         }
@@ -634,10 +706,22 @@ fun softmax_pack[Elem](
     val lp: f32 = (w0[0] + w0[1] + w0[2] + w0[3]) + (w1[0] + w1[1] + w1[2] + w1[3]);
     @l_part = @l_part * resc + lp;
 
-    sh_sp[sp_off + pw_off + 0] = pack_pair[Elem](w0[0], w0[1]);
-    sh_sp[sp_off + pw_off + 1] = pack_pair[Elem](w0[2], w0[3]);
-    sh_sp[sp_off + pw_off + 2] = pack_pair[Elem](w1[0], w1[1]);
-    sh_sp[sp_off + pw_off + 3] = pack_pair[Elem](w1[2], w1[3]);
+    var h0: u32 = 0;
+    var l0: u32 = 0;
+    var h1: u32 = 0;
+    var l1: u32 = 0;
+    split_two[Elem](w0[0], w0[1], ?h0, ?l0);
+    split_two[Elem](w0[2], w0[3], ?h1, ?l1);
+    sh_sp[sp_off + pw_off + 0]           = h0;
+    sh_sp[sp_off + pw_off + 1]           = h1;
+    sh_sp[sp_off + PLO_OFF + pw_off + 0] = l0;
+    sh_sp[sp_off + PLO_OFF + pw_off + 1] = l1;
+    split_two[Elem](w1[0], w1[1], ?h0, ?l0);
+    split_two[Elem](w1[2], w1[3], ?h1, ?l1);
+    sh_sp[sp_off + pw_off + 2]           = h0;
+    sh_sp[sp_off + pw_off + 3]           = h1;
+    sh_sp[sp_off + PLO_OFF + pw_off + 2] = l0;
+    sh_sp[sp_off + PLO_OFF + pw_off + 3] = l1;
 }
 
 # store one 16-query half's outputs (direct or split-K scratch)
@@ -907,16 +991,32 @@ pub fun coop_verify_32[Left, Right, Sum, Elem, Dim]() {
         val sg_w0:  u32 = sg * 8;
         var kk:     u32 = 0;
         for (kk < 4) {
-            val phia: Left  = load_sh[Left](?sh_sp[kk * 8], ROWS, ST_P);
-            val phib: Left  = load_sh[Left](?sh_sp[SP_B + kk * 8], ROWS, ST_P);
-            val vr:   u32   = kk * 16 * st_kv;
-            val vl:   Right = load_sh[Right](?sh_kv[vr + sg_w0], ROWS, st_kv);
-            pva_lo = multiply_add[Left, Right, Sum](phia, vl, pva_lo);
-            pvb_lo = multiply_add[Left, Right, Sum](phib, vl, pvb_lo);
+            val vr: u32   = kk * 16 * st_kv;
+            val vl: Right = load_sh[Right](?sh_kv[vr + sg_w0], ROWS, st_kv);
             $if ($type_of(d_probe) == D128) {
-                val vh: Right = load_sh[Right](?sh_kv[vr + 32 + sg_w0], ROWS, st_kv);
+                val vh:   Right = load_sh[Right](?sh_kv[vr + 32 + sg_w0], ROWS, st_kv);
+                val phia: Left  = load_sh[Left](?sh_sp[kk * 8], ROWS, ST_P);
+                pva_lo = multiply_add[Left, Right, Sum](phia, vl, pva_lo);
                 pva_hi = multiply_add[Left, Right, Sum](phia, vh, pva_hi);
+                val ploa: Left = load_sh[Left](?sh_sp[PLO_OFF + kk * 8], ROWS, ST_P);
+                pva_lo = multiply_add[Left, Right, Sum](ploa, vl, pva_lo);
+                pva_hi = multiply_add[Left, Right, Sum](ploa, vh, pva_hi);
+                val phib: Left = load_sh[Left](?sh_sp[SP_B + kk * 8], ROWS, ST_P);
+                pvb_lo = multiply_add[Left, Right, Sum](phib, vl, pvb_lo);
                 pvb_hi = multiply_add[Left, Right, Sum](phib, vh, pvb_hi);
+                val plob: Left = load_sh[Left](?sh_sp[SP_B + PLO_OFF + kk * 8], ROWS, ST_P);
+                pvb_lo = multiply_add[Left, Right, Sum](plob, vl, pvb_lo);
+                pvb_hi = multiply_add[Left, Right, Sum](plob, vh, pvb_hi);
+            }
+            $or {
+                val phia: Left = load_sh[Left](?sh_sp[kk * 8], ROWS, ST_P);
+                pva_lo = multiply_add[Left, Right, Sum](phia, vl, pva_lo);
+                val ploa: Left = load_sh[Left](?sh_sp[PLO_OFF + kk * 8], ROWS, ST_P);
+                pva_lo = multiply_add[Left, Right, Sum](ploa, vl, pva_lo);
+                val phib: Left = load_sh[Left](?sh_sp[SP_B + kk * 8], ROWS, ST_P);
+                pvb_lo = multiply_add[Left, Right, Sum](phib, vl, pvb_lo);
+                val plob: Left = load_sh[Left](?sh_sp[SP_B + PLO_OFF + kk * 8], ROWS, ST_P);
+                pvb_lo = multiply_add[Left, Right, Sum](plob, vl, pvb_lo);
             }
             kk = kk + 1;
         }
