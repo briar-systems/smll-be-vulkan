@@ -1,6 +1,6 @@
 # smll_be_vk
 
-Version 0.22.3.
+Version 0.22.4.
 
 | Artifact | Kind | Entry |
 | :--- | :--- | :--- |
