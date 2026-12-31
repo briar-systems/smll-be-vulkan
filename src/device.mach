@@ -1913,18 +1913,35 @@ fun order_many(d: *Device, f: *Frame, reads: *vk.Buffer, nr: u32, writes: *vk.Bu
     }
 }
 
-# make every earlier transfer and shader access ordered before every later command and host read
-fun barrier(d: *Device, f: *Frame) {
-    val stages: u32              = vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_TRANSFER_BIT;
-    var b:      vk.MemoryBarrier = vk.MemoryBarrier{
+# emit a memory barrier ordering earlier compute and transfer writes before later commands, and host reads when host is set
+# ---
+# d:    device owning the frame
+# f:    recording frame whose pending hazards are cleared
+# host: whether to include host stage and host-read access for reads after a fence wait
+fun emit_barrier(d: *Device, f: *Frame, host: u1) {
+    val stages:    u32 = vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_TRANSFER_BIT;
+    var dst_stage: u32 = stages;
+    var dst_acc:   u32 = vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT | vk.ACCESS_TRANSFER_READ_BIT |
+        vk.ACCESS_TRANSFER_WRITE_BIT;
+    if (host) {
+        dst_stage = dst_stage | vk.PIPELINE_STAGE_HOST_BIT;
+        dst_acc   = dst_acc | vk.ACCESS_HOST_READ_BIT;
+    }
+    var b: vk.MemoryBarrier = vk.MemoryBarrier{
         sType:         vk.STRUCTURE_TYPE_MEMORY_BARRIER,
         srcAccessMask: vk.ACCESS_SHADER_WRITE_BIT | vk.ACCESS_TRANSFER_WRITE_BIT,
-        dstAccessMask: vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT | vk.ACCESS_TRANSFER_READ_BIT |
-            vk.ACCESS_TRANSFER_WRITE_BIT | vk.ACCESS_HOST_READ_BIT
+        dstAccessMask: dst_acc
     };
-    d.commands.vkCmdPipelineBarrier(f.cmd, stages, stages | vk.PIPELINE_STAGE_HOST_BIT, 0, 1, ?b, 0, nil, 0, nil);
+    d.commands.vkCmdPipelineBarrier(f.cmd, stages, dst_stage, 0, 1, ?b, 0, nil, 0, nil);
     f.hazards     = Hazards{};
     f.fresh_group = 1;
+}
+
+# make every earlier transfer and shader write ordered before every later compute or transfer command
+#
+# host visibility is deferred to flush(), avoiding a host-domain flush on every intra-frame hazard
+fun barrier(d: *Device, f: *Frame) {
+    emit_barrier(d, f, 0);
 }
 
 # start recording into the current frame, first waiting for its previous submission
@@ -1987,7 +2004,7 @@ fun flush(d: *Device) u1 {
     if (!f.recording) { ret 1; }
 
     # later frames and host reads find every access of this one ordered
-    if (f.hazards.read != 0 || f.hazards.written != 0) { barrier(d, f); }
+    if (f.hazards.read != 0 || f.hazards.written != 0) { emit_barrier(d, f, 1); }
 
     f.recording = 0;
     if (d.commands.vkEndCommandBuffer(f.cmd) != vk.SUCCESS) { ret 0; }
@@ -4796,12 +4813,19 @@ test variant__picks_the_kernel_of_one_input {
 }
 
 #[testing]
-var barrier_count: u32 = 0;
+var barrier_count:      u32 = 0;
+#[testing]
+var barrier_dst_stage:  u32 = 0;
+#[testing]
+var barrier_dst_access: u32 = 0;
 
 #[testing]
 #[convention("platform")]
 fun count_barrier(cmd: vk.CommandBuffer, src: u32, dst: u32, flags: u32, mc: u32, mb: *vk.MemoryBarrier, bc: u32, bb: *vk.BufferMemoryBarrier, ic: u32, ib: *vk.ImageMemoryBarrier) {
-    barrier_count = barrier_count + 1;
+    barrier_count      = barrier_count + 1;
+    barrier_dst_stage  = dst;
+    barrier_dst_access = 0;
+    if (mc > 0 && mb != nil) { barrier_dst_access = mb.dstAccessMask; }
 }
 
 test adam_support_and_encoding {
@@ -5085,6 +5109,33 @@ test order_many_tracks_multi_output_hazards {
     order_many(?d, ?f, ?chk1[0], 4, ?fl[0], 1);
     order_many(?d, ?f, ?chk2[0], 4, ?fl[0], 1);
     if (barrier_count != 1) { ret 15; }
+}
+
+test barrier__host_visibility_only_on_flush {
+    var d: Device;
+    d.commands.vkCmdPipelineBarrier = count_barrier;
+    d.commands.vkEndCommandBuffer   = mock_vk_ok_end;
+    d.commands.vkQueueSubmit        = mock_queue_submit;
+    val buf: vk.Buffer = 1::usize:~ptr;
+
+    var f: Frame;
+    f.recording   = 1;
+    barrier_count = 0;
+    barrier(?d, ?f);
+    if (barrier_count != 1)                                    { ret 1; }
+    if ((barrier_dst_stage & vk.PIPELINE_STAGE_HOST_BIT) != 0) { ret 2; }
+    if ((barrier_dst_access & vk.ACCESS_HOST_READ_BIT) != 0)   { ret 3; }
+
+    d.frames[0]                   = Frame{recording: 1};
+    d.frames[0].hazards.written   = 1;
+    d.frames[0].hazards.writes[0] = buf;
+    d.current                     = 0;
+    d.share                       = EARLY;
+    barrier_count                 = 0;
+    if (!flush(?d))                                            { ret 4; }
+    if (barrier_count != 1)                                    { ret 5; }
+    if ((barrier_dst_stage & vk.PIPELINE_STAGE_HOST_BIT) == 0) { ret 6; }
+    if ((barrier_dst_access & vk.ACCESS_HOST_READ_BIT) == 0)   { ret 7; }
 }
 
 #[testing]
