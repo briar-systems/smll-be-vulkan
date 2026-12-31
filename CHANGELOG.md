@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.22.3] - 2026-12-31
+
+### Changed
+
+- Intra-frame hazard barriers now order only compute and transfer stages and defer host-read visibility (`VK_PIPELINE_STAGE_HOST_BIT` and `VK_ACCESS_HOST_READ_BIT`) to `flush()`, avoiding host-domain visibility flushes on every GPU-to-GPU barrier during execution. On an RTX 2080 SUPER running transformer training steps, GPU idle time dropped 57% to 70%, gaps dropped 33% to 35%, and unprofiled step wall time dropped 4.0% to 10.0% ([#131](https://github.com/briar-systems/smll-be-vulkan/issues/131)).
+
 ## [0.22.2] - 2026-12-30
 
 ### Fixed
