@@ -19,42 +19,56 @@ use std.types.result.res;
 use std.types.size.usize;
 use vk.lib.vk;
 
-val INVALID:              u32   = 0xffffffff;
-val INT32_LOW:            f64   = -2147483648.0;
-val INT32_HIGH:           f64   = 2147483647.0;
-val API_VERSION:          u32   = (1u32 << 22) | (1u32 << 12);
-val NEWEST:               u32   = (1u32 << 22) | (3u32 << 12);  # version whose features a device that has it may be asked for
-val BINDINGS:             u32   = 3;
-val ADAM_BINDINGS:        u32   = 5;  # storage buffers of the fused Adam/AdamW kernel
-val ADAM_SLOTS:           u32   = 6;  # those five plus its dynamic uniform block
-val SDPA_BINDINGS:        u32   = 6;  # storage buffers of fused forward SDPA kernels
-val SDPA_SLOTS:           u32   = 7;  # those six plus its dynamic uniform block
-val PIPELINES:            u32   = SELECT_TOPK256_MERGE + 1;
-val ADAM_PIPELINE:        u32   = PIPELINES * VARIANTS;
-val NO_PIPELINE:          u32   = ADAM_PIPELINE + 1;
-val SDPA_MODES:           u32   = 3;
-val SDPA_PIPELINES:       u32   = 7;
-val SDPA_BASE:            u32   = NO_PIPELINE + 1;
-val SDPA_NONE:            u32   = INVALID;
-val SDPA_DECODE_64:       u32   = 0;
-val SDPA_DECODE_128:      u32   = 1;
-val SDPA_DECODE_COMBINE:  u32   = 2;
-val SDPA_TILE64_SINGLE:   u32   = 3;
-val SDPA_TILE64_MIXED:    u32   = 4;
-val SDPA_COOP_HALF_64:    u32   = 5;
-val SDPA_COOP_BFLOAT_64:  u32   = 6;
-val SDPA_DECODE_SHARED:   u32   = 6688;
-val SDPA_TILE64_SHARED:   u32   = 40976;
-val SDPA_COOP_SHARED:     u32   = 28160;
-val SDPA_DECODE_THREADS:  u32   = 128;
-val SDPA_TILE64_THREADS:  u32   = 256;
-val SDPA_COOP_GROUPS:     u32   = 4;
-val SDPA_DECODE_MAX_ROWS: usize = 2;    # most query rows that scan the keys, where heads share them
-val SDPA_FAST_MIN_ROWS:   usize = 32;   # fewest rows of blocks in one precision over at most twice as many keys
-val SDPA_CHUNK_MIN_ROWS:  usize = 128;  # the same over more keys in binary32
-val SDPA_NARROW_MIN_ROWS: usize = 192;  # the same over more keys in 16 bits, whose separate products are quicker
-val SDPA_MIXED_MIN_ROWS:  usize = 64;   # fewest rows of blocks that convert, over at most twice as many keys
-val SDPA_LOG2E:           f64   = 1.4426950408889634;
+val INVALID:                       u32   = 0xffffffff;
+val INT32_LOW:                     f64   = -2147483648.0;
+val INT32_HIGH:                    f64   = 2147483647.0;
+val API_VERSION:                   u32   = (1u32 << 22) | (1u32 << 12);
+val NEWEST:                        u32   = (1u32 << 22) | (3u32 << 12);  # version whose features a device that has it may be asked for
+val BINDINGS:                      u32   = 3;
+val ADAM_BINDINGS:                 u32   = 5;  # storage buffers of the fused Adam/AdamW kernel
+val ADAM_SLOTS:                    u32   = 6;  # those five plus its dynamic uniform block
+val SDPA_BINDINGS:                 u32   = 6;  # storage buffers of fused forward SDPA kernels
+val SDPA_SLOTS:                    u32   = 7;  # those six plus its dynamic uniform block
+val PIPELINES:                     u32   = SELECT_TOPK256_MERGE + 1;
+val ADAM_PIPELINE:                 u32   = PIPELINES * VARIANTS;
+val NO_PIPELINE:                   u32   = ADAM_PIPELINE + 1;
+val SDPA_MODES:                    u32   = 3;
+val SDPA_PIPELINES:                u32   = 17;
+val SDPA_BASE:                     u32   = NO_PIPELINE + 1;
+val SDPA_NONE:                     u32   = INVALID;
+val SDPA_DECODE_64:                u32   = 0;
+val SDPA_DECODE_128:               u32   = 1;
+val SDPA_DECODE_COMBINE:           u32   = 2;
+val SDPA_TILE64_SINGLE:            u32   = 3;
+val SDPA_TILE64_MIXED:             u32   = 4;
+val SDPA_COOP_HALF_64:             u32   = 5;
+val SDPA_COOP_BFLOAT_64:           u32   = 6;
+val SDPA_VERIFY_64:                u32   = 7;
+val SDPA_VERIFY_128:               u32   = 8;
+val SDPA_VERIFY_COOP_HALF_64:      u32   = 9;
+val SDPA_VERIFY_COOP_HALF_128:     u32   = 10;
+val SDPA_VERIFY_COOP_BF_64:        u32   = 11;
+val SDPA_VERIFY_COOP_BF_128:       u32   = 12;
+val SDPA_VERIFY_COOP_HALF_64_Q32:  u32   = 13;
+val SDPA_VERIFY_COOP_HALF_128_Q32: u32   = 14;
+val SDPA_VERIFY_COOP_BF_64_Q32:    u32   = 15;
+val SDPA_VERIFY_COOP_BF_128_Q32:   u32   = 16;
+val SDPA_DECODE_SHARED:            u32   = 6688;
+val SDPA_VERIFY_SHARED:            u32   = 25600;
+val SDPA_TILE64_SHARED:            u32   = 40976;
+val SDPA_COOP_SHARED:              u32   = 28160;
+val SDPA_DECODE_THREADS:           u32   = 128;
+val SDPA_VERIFY_THREADS:           u32   = 256;
+val SDPA_TILE64_THREADS:           u32   = 256;
+val SDPA_COOP_GROUPS:              u32   = 4;
+val SDPA_DECODE_MAX_ROWS:          usize = 2;    # most query rows that scan the keys, where heads share them
+val SDPA_VERIFY_MAX_ROWS:          usize = 16;   # most query rows routed to the shared-KV speculative verify kernel
+val SDPA_VERIFY_WIDE_MAX_Q:        usize = 32;   # most group * rows for depth/width > 64, keeping KV re-reads within one q32 tile
+val SDPA_FAST_MIN_ROWS:            usize = 32;   # fewest rows of blocks in one precision over at most twice as many keys
+val SDPA_CHUNK_MIN_ROWS:           usize = 128;  # the same over more keys in binary32
+val SDPA_NARROW_MIN_ROWS:          usize = 192;  # the same over more keys in 16 bits, whose separate products are quicker
+val SDPA_MIXED_MIN_ROWS:           usize = 64;   # fewest rows of blocks that convert, over at most twice as many keys
+val SDPA_LOG2E:                    f64   = 1.4426950408889634;
 
 val SDPA_GRAD_BINDINGS:        u32   = 8;  # storage buffers of backward SDPA kernels
 val SDPA_GRAD_SLOTS:           u32   = 9;  # those eight plus its dynamic uniform block
@@ -165,6 +179,8 @@ val ROTATE_CODE:                  [_]u8;
 val DROPOUT_CODE:                 [_]u8;
 #[embed("{artifact.sdpa.out}")]
 val SDPA_CODE:                    [_]u8;
+#[embed("{artifact.sdpa_verify.out}")]
+val SDPA_VERIFY_CODE:             [_]u8;
 #[embed("{artifact.sdpa_tile64.out}")]
 val SDPA_TILE64_CODE:             [_]u8;
 #[embed("{artifact.sdpa_grad.out}")]
@@ -177,6 +193,10 @@ val SDPA_GRAD_PACKED_CODE:        [_]u8;
 val SDPA_HALF_CODE:               [_]u8;
 #[embed("{artifact.sdpa_bfloat_16x16x16.out}")]
 val SDPA_BFLOAT_CODE:             [_]u8;
+#[embed("{artifact.sdpa_verify_half_16x16x16.out}")]
+val SDPA_VERIFY_HALF_CODE:        [_]u8;
+#[embed("{artifact.sdpa_verify_bfloat_16x16x16.out}")]
+val SDPA_VERIFY_BFLOAT_CODE:      [_]u8;
 #[embed("{artifact.sdpa_grad_half_16x16x16.out}")]
 val SDPA_GRAD_HALF_CODE:          [_]u8;
 #[embed("{artifact.sdpa_grad_bfloat_16x16x16.out}")]
@@ -219,6 +239,7 @@ val MODULES: [SHADERS]Shader = [SHADERS]Shader{
     Shader{code: ?SDPA_GRAD_PACKED_CODE, size: $length_of(SDPA_GRAD_PACKED_CODE)},
     Shader{code: ?BYTE_CODE, size: $length_of(BYTE_CODE)},
     Shader{code: ?SELECT_CODE, size: $length_of(SELECT_CODE)},
+    Shader{code: ?SDPA_VERIFY_CODE, size: $length_of(SDPA_VERIFY_CODE)},
     Shader{}, Shader{}
 };
 val COMPUTE_MODULE:          u32 = 0;
@@ -242,11 +263,17 @@ val SDPA_GRAD_BIAS_MODULE:   u32 = 17;
 val SDPA_GRAD_PACKED_MODULE: u32 = 18;
 val BYTE_MODULE:             u32 = 19;
 val SELECT_MODULE:           u32 = 20;
-val MATRIX_MODULE:           u32 = 21;  # first of those the device multiplies matrices by, one for each format
+val SDPA_VERIFY_MODULE:      u32 = 21;
+val MATRIX_MODULE:           u32 = 22;  # first of those the device multiplies matrices by, one for each format
 
 val SDPA_COOP_CODES: [C.FORMATS]Shader = [C.FORMATS]Shader{
     Shader{code: ?SDPA_HALF_CODE, size: $length_of(SDPA_HALF_CODE)},
     Shader{code: ?SDPA_BFLOAT_CODE, size: $length_of(SDPA_BFLOAT_CODE)}
+};
+
+val SDPA_VERIFY_COOP_CODES: [C.FORMATS]Shader = [C.FORMATS]Shader{
+    Shader{code: ?SDPA_VERIFY_HALF_CODE, size: $length_of(SDPA_VERIFY_HALF_CODE)},
+    Shader{code: ?SDPA_VERIFY_BFLOAT_CODE, size: $length_of(SDPA_VERIFY_BFLOAT_CODE)}
 };
 
 val SDPA_GRAD_TILE_MODULES: [SDPA_MODES]u32               = [SDPA_MODES]u32{SDPA_GRAD_MODULE, SDPA_GRAD_BIAS_MODULE, SDPA_GRAD_PACKED_MODULE};
@@ -268,7 +295,7 @@ val SDPA_GRAD_COOP_CODES:   [SDPA_MODES][C.FORMATS]Shader = [SDPA_MODES][C.FORMA
 rec SdpaEntry {
     module: u32;
     name:   *u8;
-    coop:   u1;
+    coop:   u8;
 }
 
 val SDPA_ENTRIES: [SDPA_PIPELINES]SdpaEntry = [SDPA_PIPELINES]SdpaEntry{
@@ -278,7 +305,17 @@ val SDPA_ENTRIES: [SDPA_PIPELINES]SdpaEntry = [SDPA_PIPELINES]SdpaEntry{
     SdpaEntry{module: SDPA_TILE64_MODULE, name: "single", coop: 0},
     SdpaEntry{module: SDPA_TILE64_MODULE, name: "mixed", coop: 0},
     SdpaEntry{module: C.HALF, name: "coop_64_entry", coop: 1},
-    SdpaEntry{module: C.BFLOAT, name: "coop_64_entry", coop: 1}
+    SdpaEntry{module: C.BFLOAT, name: "coop_64_entry", coop: 1},
+    SdpaEntry{module: SDPA_VERIFY_MODULE, name: "verify_64", coop: 0},
+    SdpaEntry{module: SDPA_VERIFY_MODULE, name: "verify_128", coop: 0},
+    SdpaEntry{module: C.HALF, name: "coop_verify_64", coop: 2},
+    SdpaEntry{module: C.HALF, name: "coop_verify_128", coop: 2},
+    SdpaEntry{module: C.BFLOAT, name: "coop_verify_64", coop: 2},
+    SdpaEntry{module: C.BFLOAT, name: "coop_verify_128", coop: 2},
+    SdpaEntry{module: C.HALF, name: "coop_verify_64_q32", coop: 2},
+    SdpaEntry{module: C.HALF, name: "coop_verify_128_q32", coop: 2},
+    SdpaEntry{module: C.BFLOAT, name: "coop_verify_64_q32", coop: 2},
+    SdpaEntry{module: C.BFLOAT, name: "coop_verify_128_q32", coop: 2}
 };
 
 val SDPA_GRAD_ENTRIES: [SDPA_GRAD_PIPELINES]SdpaEntry = [SDPA_GRAD_PIPELINES]SdpaEntry{
@@ -650,6 +687,7 @@ rec Device {
     sdpa_set_layout:      vk.DescriptorSetLayout;
     sdpa_layout:          vk.PipelineLayout;
     sdpa_modules:         [C.FORMATS]vk.ShaderModule;
+    sdpa_verify_modules:  [C.FORMATS]vk.ShaderModule;
     sdpa_pipelines:       [SDPA_MODES * SDPA_PIPELINES]vk.Pipeline;
     sdpa_grad_set_layout: vk.DescriptorSetLayout;
     sdpa_grad_layout:     vk.PipelineLayout;
@@ -767,6 +805,7 @@ fun shader_hash(d: *Device) u64 {
     for (i < C.FORMATS) {
         if (sdpa_coop_fits(d, i)) {
             h = hash_bytes(h, SDPA_COOP_CODES[i].code, SDPA_COOP_CODES[i].size);
+            h = hash_bytes(h, SDPA_VERIFY_COOP_CODES[i].code, SDPA_VERIFY_COOP_CODES[i].size);
             var mode: u32 = 0;
             for (mode < SDPA_MODES) {
                 val shader: Shader = SDPA_GRAD_COOP_CODES[mode][i];
@@ -1040,6 +1079,10 @@ fun setup(d: *Device, cache_data: *u8, cache_bytes: usize) u1 {
                 sType: vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize: SDPA_COOP_CODES[i].size, pCode: SDPA_COOP_CODES[i].code
             };
             if (d.commands.vkCreateShaderModule(d.device, ?coop_s, nil, ?d.sdpa_modules[i]) != vk.SUCCESS) { ret 0; }
+            var verify_s: vk.ShaderModuleCreateInfo = vk.ShaderModuleCreateInfo{
+                sType: vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize: SDPA_VERIFY_COOP_CODES[i].size, pCode: SDPA_VERIFY_COOP_CODES[i].code
+            };
+            if (d.commands.vkCreateShaderModule(d.device, ?verify_s, nil, ?d.sdpa_verify_modules[i]) != vk.SUCCESS) { ret 0; }
             var mode: u32 = 0;
             for (mode < SDPA_MODES) {
                 val from:   Shader                    = SDPA_GRAD_COOP_CODES[mode][i];
@@ -1240,7 +1283,8 @@ fun destroy(d: *Device) {
         }
         i = 0;
         for (i < C.FORMATS) {
-            if (d.sdpa_modules[i] != nil) { d.commands.vkDestroyShaderModule(d.device, d.sdpa_modules[i], nil); }
+            if (d.sdpa_modules[i] != nil)        { d.commands.vkDestroyShaderModule(d.device, d.sdpa_modules[i], nil); }
+            if (d.sdpa_verify_modules[i] != nil) { d.commands.vkDestroyShaderModule(d.device, d.sdpa_verify_modules[i], nil); }
             var mode: u32 = 0;
             for (mode < SDPA_MODES) {
                 val module: vk.ShaderModule = d.sdpa_grad_modules[mode][i];
@@ -3531,6 +3575,30 @@ fun sdpa_decode_fits(d: *Device, a: *B.Attention) u1 {
         br_total <= d.limits.maxComputeWorkGroupCount[2]::usize;
 }
 
+fun sdpa_verify_fits(d: *Device, a: *B.Attention) u1 {
+    if (d.limits.maxComputeSharedMemorySize < SDPA_VERIFY_SHARED)      { ret 0; }
+    if (d.limits.maxComputeWorkGroupInvocations < SDPA_VERIFY_THREADS) { ret 0; }
+    if (d.limits.maxComputeWorkGroupSize[0] < SDPA_VERIFY_THREADS)     { ret 0; }
+    val max_y: usize = d.limits.maxComputeWorkGroupCount[1]::usize;
+    if (a.rows == 0 || max_y > (~(0::usize)) / 16 || a.group > (max_y * 16) / a.rows) { ret 0; }
+    val q_tiles: usize = ceil(a.group * a.rows, 16);
+    val bkh:     usize = a.batch * (a.heads / a.group);
+    ret q_tiles <= max_y && bkh <= d.limits.maxComputeWorkGroupCount[2]::usize;
+}
+
+fun sdpa_verify_coop_runs(d: *Device, format: u32, a: *B.Attention) u1 {
+    if (d.sdpa_verify_modules[format] == nil)                                          { ret 0; }
+    if (d.limits.maxComputeSharedMemorySize < SDPA_COOP_SHARED)                        { ret 0; }
+    if (d.limits.maxComputeWorkGroupInvocations < d.matrices.lanes * SDPA_COOP_GROUPS) { ret 0; }
+    if (d.limits.maxComputeWorkGroupSize[0] < d.matrices.lanes)                        { ret 0; }
+    if (d.limits.maxComputeWorkGroupSize[1] < SDPA_COOP_GROUPS)                        { ret 0; }
+    val max_y: usize = d.limits.maxComputeWorkGroupCount[1]::usize;
+    if (a.rows == 0 || max_y > (~(0::usize)) / 16 || a.group > (max_y * 16) / a.rows) { ret 0; }
+    val q_tiles: usize = ceil(a.group * a.rows, 16);
+    val bkh:     usize = a.batch * (a.heads / a.group);
+    ret q_tiles <= max_y && bkh <= d.limits.maxComputeWorkGroupCount[2]::usize;
+}
+
 fun sdpa_tile64_fits(d: *Device, a: *B.Attention) u1 {
     if (d.limits.maxComputeSharedMemorySize < SDPA_TILE64_SHARED)      { ret 0; }
     if (d.limits.maxComputeWorkGroupInvocations < SDPA_TILE64_THREADS) { ret 0; }
@@ -3600,6 +3668,33 @@ fun choose_sdpa(d: *Device, q: *B.Query) u32 {
     if (!sel a.starts.some && a.rows <= SDPA_DECODE_MAX_ROWS && a.group >= 2 && a.depth <= 128 && a.width <= 128 && sdpa_decode_fits(d, a)) {
         if (a.depth <= 64 && a.width <= 64) { ret SDPA_DECODE_64; }
         ret SDPA_DECODE_128;
+    }
+
+    val verify_wide_ok: u1 = (a.depth <= 64 && a.width <= 64) || a.group <= SDPA_VERIFY_WIDE_MAX_Q / a.rows;
+    if (!sel a.starts.some && a.rows > SDPA_DECODE_MAX_ROWS && a.rows <= SDPA_VERIFY_MAX_ROWS && a.group >= 2 &&
+        a.depth <= 128 && a.width <= 128 && verify_wide_ok) {
+        val vyc:   u32 = sdpa_code(q.y);
+        val vsame: u1  = vyc == sdpa_code(q.a) && vyc == sdpa_code(q.b) && vyc == sdpa_code(q.more[0]);
+        if (vsame && vyc == L.HALF && sdpa_verify_coop_runs(d, C.HALF, a)) {
+            if (a.group * a.rows > 16) {
+                if (a.depth <= 64 && a.width <= 64) { ret SDPA_VERIFY_COOP_HALF_64_Q32; }
+                ret SDPA_VERIFY_COOP_HALF_128_Q32;
+            }
+            if (a.depth <= 64 && a.width <= 64) { ret SDPA_VERIFY_COOP_HALF_64; }
+            ret SDPA_VERIFY_COOP_HALF_128;
+        }
+        if (vsame && vyc == L.BFLOAT && sdpa_verify_coop_runs(d, C.BFLOAT, a)) {
+            if (a.group * a.rows > 16) {
+                if (a.depth <= 64 && a.width <= 64) { ret SDPA_VERIFY_COOP_BF_64_Q32; }
+                ret SDPA_VERIFY_COOP_BF_128_Q32;
+            }
+            if (a.depth <= 64 && a.width <= 64) { ret SDPA_VERIFY_COOP_BF_64; }
+            ret SDPA_VERIFY_COOP_BF_128;
+        }
+        if (sdpa_verify_fits(d, a)) {
+            if (a.depth <= 64 && a.width <= 64) { ret SDPA_VERIFY_64; }
+            ret SDPA_VERIFY_128;
+        }
     }
 
     if (a.depth > 64 || a.width > 64) { ret SDPA_NONE; }
@@ -3698,8 +3793,9 @@ fun sdpa_pipeline(d: *Device, id: u32, mode: u32) vk.Pipeline {
 
     val entry: SdpaEntry       = SDPA_ENTRIES[id];
     var mod:   vk.ShaderModule = d.modules[entry.module];
-    if (entry.coop) { mod = d.sdpa_modules[entry.module]; }
-    if (mod == nil) { ret nil; }
+    if (entry.coop == 1) { mod = d.sdpa_modules[entry.module]; }
+    or (entry.coop == 2) { mod = d.sdpa_verify_modules[entry.module]; }
+    if (mod == nil)      { ret nil; }
 
     var info: vk.ComputePipelineCreateInfo = vk.ComputePipelineCreateInfo{
         sType: vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, layout: d.sdpa_layout,
@@ -3717,7 +3813,7 @@ fun sdpa_pipeline(d: *Device, id: u32, mode: u32) vk.Pipeline {
     var subgroup: vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo = vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo{
         sType: vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, requiredSubgroupSize: d.matrices.lanes
     };
-    if (entry.coop) {
+    if (entry.coop != 0) {
         special.mapEntryCount = 2;
         special.pMapEntries   = ?spec_entries[0];
         info.stage.pNext      = ?subgroup;
@@ -3819,6 +3915,79 @@ fun dispatch_sdpa(d: *Device, c: *B.Command, s: *B.Sdpa) u1 {
     var mask_buf: *Allocation = q;
     if (has_mask) { mask_buf = sdpa_mask(c, s).buffer.handle; }
     var params: L.Sdpa = encode_sdpa(c, s);
+
+    val is_verify_coop_q32: u1 = id == SDPA_VERIFY_COOP_HALF_64_Q32 || id == SDPA_VERIFY_COOP_HALF_128_Q32 ||
+        id == SDPA_VERIFY_COOP_BF_64_Q32 || id == SDPA_VERIFY_COOP_BF_128_Q32;
+    val is_verify_coop: u1 = id == SDPA_VERIFY_COOP_HALF_64 || id == SDPA_VERIFY_COOP_HALF_128 ||
+        id == SDPA_VERIFY_COOP_BF_64 || id == SDPA_VERIFY_COOP_BF_128 || is_verify_coop_q32;
+    if (id == SDPA_VERIFY_64 || id == SDPA_VERIFY_128 || is_verify_coop) {
+        val kv_heads: usize = c.dims[1] / s.group;
+        var q_bq:     usize = 16;
+        if (is_verify_coop_q32) { q_bq = 32; }
+        val q_tiles:  usize = ceil(s.group * c.dims[2], q_bq);
+        val bkh:      usize = c.dims[0] * kv_heads;
+        val base_wgs: usize = bkh * q_tiles;
+
+        var max_vis: usize = s.visible + c.dims[2] - 1;
+        if (max_vis > c.inner) { max_vis = c.inner; }
+        var tile_k: usize = 16;
+        if (is_verify_coop) { tile_k = 64; }
+        val k_tiles: usize = ceil(max_vis, tile_k);
+
+        var splits:     usize = 1;
+        var target_wgs: usize = 256;
+        if (is_verify_coop) { target_wgs = 128; }
+        if (!has_lse && k_tiles >= 4 && base_wgs < target_wgs) {
+            val want:  usize = ceil(target_wgs, base_wgs);
+            val cap_k: usize = k_tiles / 2;
+            splits = want;
+            if (cap_k < splits) { splits = cap_k; }
+            if (splits > 32)    { splits = 32; }
+            if (splits < 2)     { splits = 1; }
+        }
+        if (splits > 1) {
+            val scratch_bytes: usize = c.dims[0] * c.dims[2] * c.dims[1] * splits * (c.dims[3] + 2) * 4;
+            if (c.dims[2] > d.limits.maxComputeWorkGroupCount[0]::usize ||
+                c.dims[1] > d.limits.maxComputeWorkGroupCount[1]::usize ||
+                c.dims[0] > d.limits.maxComputeWorkGroupCount[2]::usize ||
+                splits > d.limits.maxComputeWorkGroupCount[0]::usize ||
+                !reserve(d, scratch_bytes)) {
+                splits = 1;
+            }
+        }
+
+        params.splits = splits::u32;
+        if (splits == 1) {
+            var reads: [5]vk.Buffer = [5]vk.Buffer{q.buffer, k.buffer, v.buffer, y.buffer, nil};
+            var nr:    u32          = 4;
+            if (has_mask) {
+                reads[nr] = mask_buf.buffer;
+                nr        = nr + 1;
+            }
+            var writes_buf: [2]vk.Buffer = [2]vk.Buffer{y.buffer, lse_buf.buffer};
+            var nw:         u32          = 1;
+            if (has_lse) { nw = 2; }
+            ret sdpa_record(d, slot, code, ?params, q, k, v, y, lse_buf, mask_buf, ?reads[0], nr, ?writes_buf[0], nw, 1, q_tiles, bkh);
+        }
+
+        val combine: vk.Pipeline = sdpa_pipeline(d, SDPA_DECODE_COMBINE, L.SDPA_PLAIN);
+        if (combine == nil) { ret 0; }
+        val aux:      *Allocation  = ?d.scratch;
+        var p1_reads: [4]vk.Buffer = [4]vk.Buffer{q.buffer, k.buffer, v.buffer, nil};
+        var p1_nr:    u32          = 3;
+        if (has_mask) {
+            p1_reads[p1_nr] = mask_buf.buffer;
+            p1_nr           = p1_nr + 1;
+        }
+        var p1_writes: [1]vk.Buffer = [1]vk.Buffer{aux.buffer};
+        if (!sdpa_record(d, slot, code, ?params, q, k, v, y, aux, mask_buf, ?p1_reads[0], p1_nr, ?p1_writes[0], 1, splits, q_tiles, bkh)) {
+            ret 0;
+        }
+        var p2_reads:  [2]vk.Buffer = [2]vk.Buffer{aux.buffer, y.buffer};
+        var p2_writes: [1]vk.Buffer = [1]vk.Buffer{y.buffer};
+        ret sdpa_record(d, SDPA_DECODE_COMBINE, combine, ?params, q, k, v, y, aux, mask_buf, ?p2_reads[0], 2, ?p2_writes[0], 1,
+            c.dims[2], c.dims[1], c.dims[0]);
+    }
 
     if (id == SDPA_DECODE_64 || id == SDPA_DECODE_128) {
         var g_tile: usize = s.group;
@@ -4041,8 +4210,8 @@ fun sdpa_grad_pipeline(d: *Device, id: u32, mode: u32) vk.Pipeline {
 
     val entry: SdpaEntry       = SDPA_GRAD_ENTRIES[id];
     var mod:   vk.ShaderModule = d.modules[SDPA_GRAD_TILE_MODULES[mode]];
-    if (entry.coop) { mod = d.sdpa_grad_modules[mode][entry.module]; }
-    if (mod == nil) { ret nil; }
+    if (entry.coop != 0) { mod = d.sdpa_grad_modules[mode][entry.module]; }
+    if (mod == nil)      { ret nil; }
 
     var info: vk.ComputePipelineCreateInfo = vk.ComputePipelineCreateInfo{
         sType: vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, layout: d.sdpa_grad_layout,
@@ -4057,7 +4226,7 @@ fun sdpa_grad_pipeline(d: *Device, id: u32, mode: u32) vk.Pipeline {
     var subgroup: vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo = vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo{
         sType: vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, requiredSubgroupSize: d.matrices.lanes
     };
-    if (entry.coop) {
+    if (entry.coop != 0) {
         info.stage.pSpecializationInfo = ?special;
         info.stage.pNext               = ?subgroup;
         info.stage.flags               = vk.PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
@@ -5189,6 +5358,7 @@ fun ref_shader_hash(d: *Device) u64 {
     for (i < C.FORMATS) {
         if (sdpa_coop_fits(d, i)) {
             h = ref_fnv1a(h, SDPA_COOP_CODES[i].code, SDPA_COOP_CODES[i].size);
+            h = ref_fnv1a(h, SDPA_VERIFY_COOP_CODES[i].code, SDPA_VERIFY_COOP_CODES[i].size);
             h = ref_fnv1a(h, SDPA_GRAD_COOP_CODES[L.SDPA_PLAIN][i].code, SDPA_GRAD_COOP_CODES[L.SDPA_PLAIN][i].size);
             h = ref_fnv1a(h, SDPA_GRAD_COOP_CODES[L.SDPA_ADDITIVE][i].code, SDPA_GRAD_COOP_CODES[L.SDPA_ADDITIVE][i].size);
             h = ref_fnv1a(h, SDPA_GRAD_COOP_CODES[L.SDPA_PACKED][i].code, SDPA_GRAD_COOP_CODES[L.SDPA_PACKED][i].size);
@@ -7384,10 +7554,12 @@ test sdpa_supports_and_routing {
     if (supports(?d, ?q)) { ret 7; }
     d.sdpa_layout = 0x108::usize:~ptr;
 
-    # block row gates for prompts and chunked prefill
+    # block row gates for prompts and chunked prefill (rows 3..16 use fused verify)
     q.sdpa.rows = 16;
     q.sdpa.keys = 512;
-    if (supports(?d, ?q)) { ret 8; }
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_64) { ret 8; }
+    q.sdpa.rows = 17;
+    if (supports(?d, ?q)) { ret 41; }
     q.sdpa.rows = 32;
     q.sdpa.keys = 32;
     if (choose_sdpa(?d, ?q) != SDPA_TILE64_SINGLE) { ret 9; }
@@ -7456,7 +7628,9 @@ test sdpa_supports_and_routing {
     q.sdpa.width = 99;
     if (choose_sdpa(?d, ?q) != SDPA_DECODE_128) { ret 23; }
     q.sdpa.rows = 4;
-    if (supports(?d, ?q)) { ret 24; }
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_128) { ret 24; }
+    q.sdpa.rows = 17;
+    if (supports(?d, ?q)) { ret 40; }
     q.sdpa.rows  = 1;
     q.sdpa.group = 1;
     q.sdpa.depth = 64;
@@ -7498,12 +7672,107 @@ test sdpa_supports_and_routing {
     };
 
     val enc: L.Sdpa = encode_sdpa(?cmd, ?sp);
-    if (enc.d0 != 2 || enc.d1 != 8 || enc.d2 != 64 || enc.d3 != 64 || enc.inner != 128)   { ret 30; }
-    if (enc.depth != 64 || enc.visible != 16 || enc.group != 2)                           { ret 31; }
-    if ((enc.flags & L.SDPA_CAUSAL) == 0)                                                 { ret 32; }
-    if (enc.scale != 0.125f32)                                                            { ret 33; }
-    if (SDPA_ENTRIES[SDPA_DECODE_COMBINE].coop || SDPA_ENTRIES[SDPA_TILE64_SINGLE].coop)  { ret 34; }
-    if (!SDPA_ENTRIES[SDPA_COOP_HALF_64].coop || !SDPA_ENTRIES[SDPA_COOP_BFLOAT_64].coop) { ret 35; }
+    if (enc.d0 != 2 || enc.d1 != 8 || enc.d2 != 64 || enc.d3 != 64 || enc.inner != 128)            { ret 30; }
+    if (enc.depth != 64 || enc.visible != 16 || enc.group != 2)                                    { ret 31; }
+    if ((enc.flags & L.SDPA_CAUSAL) == 0)                                                          { ret 32; }
+    if (enc.scale != 0.125f32)                                                                     { ret 33; }
+    if (SDPA_ENTRIES[SDPA_DECODE_COMBINE].coop != 0 || SDPA_ENTRIES[SDPA_TILE64_SINGLE].coop != 0) { ret 34; }
+    if (SDPA_ENTRIES[SDPA_COOP_HALF_64].coop == 0 || SDPA_ENTRIES[SDPA_COOP_BFLOAT_64].coop == 0)  { ret 35; }
+}
+
+test sdpa_verify_routing {
+    var d: Device;
+    d.sdpa_layout                                = 0x108::usize:~ptr;
+    d.limits.maxPerStageDescriptorStorageBuffers = SDPA_BINDINGS;
+    d.limits.maxComputeSharedMemorySize          = SDPA_COOP_SHARED;
+    d.limits.maxComputeWorkGroupInvocations      = 256;
+    d.limits.maxComputeWorkGroupSize             = [3]u32{256, 256, 64};
+    d.limits.maxComputeWorkGroupCount            = [3]u32{65535, 65535, 65535};
+    d.matrices.lanes                             = 32;
+    d.sdpa_verify_modules[C.HALF]                = 0x200::usize:~ptr;
+    d.sdpa_verify_modules[C.BFLOAT]              = 0x300::usize:~ptr;
+
+    val fs: opt[B.DType] = opt[B.DType].some{B.DType.single{}};
+    val fh: opt[B.DType] = opt[B.DType].some{B.DType.half{}};
+    val fb: opt[B.DType] = opt[B.DType].some{B.DType.bfloat{}};
+    var q:  B.Query      = B.Query{
+        op:   B.Operation.sdpa{}, y: fs, a: fs, b: fs,
+        more: [B.MORE]opt[B.DType]{fs, opt[B.DType].none{}, opt[B.DType].none{}},
+        sdpa: B.Attention{batch: 1, heads: 8, group: 4, rows: 4, keys: 256, depth: 64, width: 64, dense: 1, apart: 1}
+    };
+
+    # single routes to shared-KV verify_64 (up to 16 rows) and verify_128 (up to group * rows <= 32)
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_64) { ret 1; }
+    q.sdpa.rows = 16;
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_64) { ret 13; }
+    q.sdpa.depth = 128;
+    q.sdpa.width = 128;
+    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 3; }
+    q.sdpa.rows = 8;
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_128) { ret 2; }
+
+    # half and bfloat select cooperative verify (q16 for group * rows <= 16, q32 above 16)
+    q.y          = fh;
+    q.a          = fh;
+    q.b          = fh;
+    q.more[0]    = fh;
+    q.sdpa.rows  = 4;
+    q.sdpa.depth = 64;
+    q.sdpa.width = 64;
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_HALF_64) { ret 4; }
+    q.sdpa.depth = 128;
+    q.sdpa.width = 128;
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_HALF_128) { ret 5; }
+    q.sdpa.rows = 5;
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_HALF_128_Q32) { ret 6; }
+    q.sdpa.rows = 16;
+    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 14; }
+    q.sdpa.depth = 64;
+    q.sdpa.width = 64;
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_HALF_64_Q32) { ret 7; }
+
+    q.y         = fb;
+    q.a         = fb;
+    q.b         = fb;
+    q.more[0]   = fb;
+    q.sdpa.rows = 4;
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_BF_64) { ret 8; }
+    q.sdpa.rows = 8;
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_BF_64_Q32) { ret 9; }
+    q.sdpa.depth = 128;
+    q.sdpa.width = 128;
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_BF_128_Q32) { ret 10; }
+    q.sdpa.rows = 16;
+    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 15; }
+    q.sdpa.rows = 8;
+
+    # missing cooperative modules fall back cleanly to Vulkan 1.1 verify kernels
+    d.sdpa_verify_modules[C.BFLOAT] = nil;
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_128) { ret 11; }
+
+    # decode fast path stays untouched for rows <= 2
+    q.sdpa.rows = 1;
+    if (choose_sdpa(?d, ?q) != SDPA_DECODE_128) { ret 12; }
+    q.sdpa.rows  = 2;
+    q.sdpa.depth = 64;
+    q.sdpa.width = 64;
+    if (choose_sdpa(?d, ?q) != SDPA_DECODE_64) { ret 13; }
+
+    # rejects rows > 16, group == 1, depth > 128, packed starts, and short shared memory
+    q.sdpa.rows = 17;
+    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 14; }
+    q.sdpa.rows  = 4;
+    q.sdpa.group = 1;
+    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 15; }
+    q.sdpa.group = 4;
+    q.sdpa.depth = 129;
+    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 16; }
+    q.sdpa.depth  = 64;
+    q.sdpa.starts = opt[B.DType].some{B.DType.int32{}};
+    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 17; }
+    q.sdpa.starts                       = opt[B.DType].none{};
+    d.limits.maxComputeSharedMemorySize = SDPA_VERIFY_SHARED - 1;
+    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 18; }
 }
 
 test sdpa_lse_and_grad_routing {
@@ -7521,7 +7790,7 @@ test sdpa_lse_and_grad_routing {
     d.sdpa_modules[C.BFLOAT]                     = 0x300::usize:~ptr;
     d.sdpa_grad_modules[L.SDPA_PLAIN][C.HALF]    = 0x400::usize:~ptr;
     d.sdpa_grad_modules[L.SDPA_PLAIN][C.BFLOAT]  = 0x500::usize:~ptr;
-    if (SDPA_GRAD_TILE_THREADS != 256 || SDPA_GRAD_ENTRIES[SDPA_GRAD_REDUCE_DKV].coop) { ret 99; }
+    if (SDPA_GRAD_TILE_THREADS != 256 || SDPA_GRAD_ENTRIES[SDPA_GRAD_REDUCE_DKV].coop != 0) { ret 99; }
 
     val fs: opt[B.DType] = opt[B.DType].some{B.DType.single{}};
     val fh: opt[B.DType] = opt[B.DType].some{B.DType.half{}};
@@ -8156,11 +8425,11 @@ test select_spirv_module_valid {
 }
 
 test select_support_and_parts_planning {
-    if (SELECT_MODULE != 20 || MATRIX_MODULE != 21)             { ret 1; }
-    if (SELECT_SHARED != 4160 || SELECT_TOPK_MAX != 256)        { ret 2; }
-    if (SELECT_SPLIT_ROWS != 64 || SELECT_TARGET_GROUPS != 128) { ret 3; }
-    if (ARGMAX_MIN_CHUNK != 1024 || ARGMAX_MAX_PARTS != 256)    { ret 4; }
-    if (TOPK_MIN_CHUNK != 2048 || TOPK_MAX_PARTS != 32)         { ret 5; }
+    if (SELECT_MODULE != 20 || SDPA_VERIFY_MODULE != 21 || MATRIX_MODULE != 22) { ret 1; }
+    if (SELECT_SHARED != 4160 || SELECT_TOPK_MAX != 256)                        { ret 2; }
+    if (SELECT_SPLIT_ROWS != 64 || SELECT_TARGET_GROUPS != 128)                 { ret 3; }
+    if (ARGMAX_MIN_CHUNK != 1024 || ARGMAX_MAX_PARTS != 256)                    { ret 4; }
+    if (TOPK_MIN_CHUNK != 2048 || TOPK_MAX_PARTS != 32)                         { ret 5; }
     if (SELECT_ARGMAX != BYTE_NARROW + 1 ||
         SELECT_ARGMAX_SPLIT != SELECT_ARGMAX + 1 ||
         SELECT_ARGMAX_MERGE != SELECT_ARGMAX_SPLIT + 1 ||

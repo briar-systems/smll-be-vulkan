@@ -1,0 +1,48 @@
+# cooperative-matrix 16x16x16 speculative verification SDPA shader in bfloat16
+
+use smll_be_vk.matrix.sdpa_verify_block.D128;
+use smll_be_vk.matrix.sdpa_verify_block.D64;
+use smll_be_vk.matrix.sdpa_verify_block.coop_verify;
+use smll_be_vk.matrix.sdpa_verify_block.coop_verify_32;
+use smll_be_vk.matrix.sdpa_verify_block.lanes;
+
+val HIGH:     u32 = 16;
+val DEEP:     u32 = 16;
+val WIDE:     u32 = 16;
+val SUBGROUP: u32 = 3;
+val GROUPS:   u32 = 4;
+
+#[handle("spirv", "cooperative_matrix", bf16, SUBGROUP, HIGH, DEEP, 0)]
+def Left;
+#[handle("spirv", "cooperative_matrix", bf16, SUBGROUP, DEEP, WIDE, 1)]
+def Right;
+#[handle("spirv", "cooperative_matrix", f32, SUBGROUP, HIGH, WIDE, 2)]
+def Sum;
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(lanes, GROUPS, 1)]
+pub fun coop_verify_64() {
+    coop_verify[Left, Right, Sum, bf16, D64]();
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(lanes, GROUPS, 1)]
+pub fun coop_verify_128() {
+    coop_verify[Left, Right, Sum, bf16, D128]();
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(lanes, GROUPS, 1)]
+pub fun coop_verify_64_q32() {
+    coop_verify_32[Left, Right, Sum, bf16, D64]();
+}
+
+#[relax("float-contract")]
+#[gpu.stage("compute")]
+#[gpu.workgroup(lanes, GROUPS, 1)]
+pub fun coop_verify_128_q32() {
+    coop_verify_32[Left, Right, Sum, bf16, D128]();
+}

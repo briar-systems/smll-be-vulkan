@@ -1,0 +1,956 @@
+# Vulkan 1.3 cooperative-matrix 16x16x16 speculative verification SDPA kernel for 16-bit Q, K, and V
+#
+# each 128-thread workgroup (4 subgroups of 32 lanes) evaluates up to BQ = 16 (query row, GQA head) pairs sharing one
+# KV head against tiles of BC = 64 keys. Q, K, and V stay packed in 16-bit storage in shared memory and both QK^T and
+# PV run on cooperative-matrix units with f32 accumulation. split-K writes partials compatible with sdpa.decode_combine
+
+use shader.math;
+use L: smll_be_vk.layout;
+use O: smll_be_vk.operand;
+use C: smll_be_vk.sdpa_common;
+use smll_be_vk.sdpa_common.group;
+use smll_be_vk.sdpa_common.lane;
+use smll_be_vk.sdpa_common.p;
+
+val WG:             u32 = 128;
+val BQ:             u32 = 16;
+val BC:             u32 = 64;
+val PAD:            u32 = 4;
+val ROWS:           u32 = 0;
+val COLS:           u32 = 1;
+val BFLOAT_HALF:    u32 = 0x7fff;
+val BFLOAT_QUIET:   u32 = 0x40;
+val FLOAT_INFINITY: u32 = 0x7f800000;
+val FLOAT_MANTISSA: u32 = 0x7fffff;
+
+# max sizes for D <= 128: st_k = 64 + 4 = 68 u32 words per row
+# sh_kv:  64 * 68 = 4352 words (17.4 KiB, also used to stage Q tiles before the loop)
+# sh_sp:  2 * 1024 = 2048 words (8.0 KiB, holds S or packed P for up to 2 x 16 = 32 queries)
+# sh_red: 256 floats (1.0 KiB, row reductions for up to 32 queries)
+# total:  26,624 bytes (< SDPA_COOP_SHARED = 28,160)
+val BQ32: u32 = 32;
+val ST_P: u32 = 36;
+val SP_B: u32 = 1024;
+
+#[gpu.builtin("subgroup_id")]
+var subgroup: u32;
+
+#[gpu.spec(0)]
+pub var lanes: u32 = 32;
+
+#[gpu.shared]
+var sh_kv:  [4352]u32;
+#[gpu.shared]
+var sh_sp:  [2048]u32;
+#[gpu.shared]
+var sh_red: [256]f32;
+
+#[intrinsic("spirv", "core", "OpCooperativeMatrixLoadKHR")]
+fun load_sh[M](from: *u32, layout: u32, stride: u32) M;
+
+#[intrinsic("spirv", "core", "OpCooperativeMatrixMulAddKHR")]
+fun multiply_add[Left, Right, Sum](a: Left, b: Right, sum: Sum) Sum;
+
+#[intrinsic("spirv", "core", "OpCooperativeMatrixStoreKHR")]
+fun store_sh[Sum](to: *u32, sum: Sum, layout: u32, stride: u32);
+
+#[inline("always")]
+#[relax("float-contract")]
+fun native_code[Elem]() u32 {
+    var probe: Elem;
+    $if ($type_of(probe) == bf16) { ret L.BFLOAT; }
+    ret L.HALF;
+}
+
+#[inline("always")]
+#[relax("float-contract")]
+fun pack_half2_rne(v0: f32, v1: f32) u32 {
+    val h0: u16 = v0::f16:~u16;
+    val h1: u16 = v1::f16:~u16;
+    ret h0::u32 | (h1::u32 << O.HALF_BITS);
+}
+
+#[inline("always")]
+#[relax("float-contract")]
+fun pack_bfloat2(v0: f32, v1: f32) u32 {
+    val u0:  u32 = v0:~u32;
+    val u1:  u32 = v1:~u32;
+    val r0:  u32 = (u0 + BFLOAT_HALF + ((u0 >> O.HALF_BITS) & 1)) >> O.HALF_BITS;
+    val r1:  u32 = (u1 + BFLOAT_HALF + ((u1 >> O.HALF_BITS) & 1)) >> O.HALF_BITS;
+    val n0:  u32 = ((u0 & FLOAT_INFINITY) == FLOAT_INFINITY && (u0 & FLOAT_MANTISSA) != 0)::u32;
+    val n1:  u32 = ((u1 & FLOAT_INFINITY) == FLOAT_INFINITY && (u1 & FLOAT_MANTISSA) != 0)::u32;
+    val m0:  u32 = 0 - n0;
+    val m1:  u32 = 0 - n1;
+    val bf0: u32 = (r0 & ~m0) | (((u0 >> O.HALF_BITS) | BFLOAT_QUIET) & m0);
+    val bf1: u32 = (r1 & ~m1) | (((u1 >> O.HALF_BITS) | BFLOAT_QUIET) & m1);
+    ret (bf0 & O.HALF_MASK) | (bf1 << O.HALF_BITS);
+}
+
+#[inline("always")]
+#[relax("float-contract")]
+fun pack_pair[Elem](v0: f32, v1: f32) u32 {
+    var probe: Elem;
+    $if ($type_of(probe) == bf16) { ret pack_bfloat2(v0, v1); }
+    $or                           { ret pack_half2_rne(v0, v1); }
+}
+
+#[inline("always")]
+#[relax("float-contract")]
+fun read_u16_word(slot: u32, off: u32, limit: u32, col: u32) u32 {
+    if (col >= limit)     { ret 0; }
+    if (slot == L.SDPA_Q) { ret C.q_u16.data[off + col]::u32; }
+    if (slot == L.SDPA_K) { ret C.k_u16.data[off + col]::u32; }
+    ret C.v_u16.data[off + col]::u32;
+}
+
+#[inline("always")]
+#[relax("float-contract")]
+fun pack_elem_word[Elem](slot: u32, off: u32, limit: u32, col: u32, native: u1) u32 {
+    if (native) {
+        val lo: u32 = read_u16_word(slot, off, limit, col);
+        val hi: u32 = read_u16_word(slot, off, limit, col + 1);
+        ret lo | (hi << O.HALF_BITS);
+    }
+    var x0: f32 = 0.0;
+    var x1: f32 = 0.0;
+    if (col < limit)     { x0 = C.sdpa_read(slot, off + col); }
+    if (col + 1 < limit) { x1 = C.sdpa_read(slot, off + col + 1); }
+    ret pack_pair[Elem](x0, x1);
+}
+
+#[inline("always")]
+#[relax("float-contract")]
+fun read_sp4(off: u32) f32x4 {
+    ret f32x4{
+        sh_sp[off]:~f32,
+        sh_sp[off + 1]:~f32,
+        sh_sp[off + 2]:~f32,
+        sh_sp[off + 3]:~f32
+    };
+}
+
+# stage 16 x cols Q tile (mapping q_id = q_id0 + r to (head, row)) into sh_kv
+#[inline("always")]
+#[relax("float-contract")]
+fun stage_q[Elem](b: u32, kh: u32, q_id0: u32, q_total: u32, cols: u32) {
+    val quads_per_row: u32 = cols / 8;
+    val sh_stride:     u32 = cols / 2 + PAD;
+    val total_quads:   u32 = BQ * quads_per_row;
+    val native:        u1  = C.slot_code(L.SDPA_Q) == native_code[Elem]();
+    val aligned:       u1  = native && ((p.q | p.q0 | p.q1 | p.q2) & 7) == 0 && p.depth == cols;
+
+    var idx: u32 = lane;
+    for (idx < total_quads) {
+        val r:   u32 = idx / quads_per_row;
+        val q:   u32 = idx % quads_per_row;
+        val d:   u32 = r * sh_stride + q * 4;
+        val qid: u32 = q_id0 + r;
+        val col: u32 = q * 8;
+
+        var w0: u32 = 0;
+        var w1: u32 = 0;
+        var w2: u32 = 0;
+        var w3: u32 = 0;
+        if (qid < q_total) {
+            val rl:   u32 = qid / p.group;
+            val hl:   u32 = kh * p.group + (qid % p.group);
+            val qoff: u32 = p.q + b * p.q0 + hl * p.q1 + rl * p.q2;
+            if (aligned) {
+                val v: u32x4 = C.q_quads.values[(qoff + col) >> 3];
+                w0 = v[0];
+                w1 = v[1];
+                w2 = v[2];
+                w3 = v[3];
+            }
+            or {
+                w0 = pack_elem_word[Elem](L.SDPA_Q, qoff, p.depth, col + 0, native);
+                w1 = pack_elem_word[Elem](L.SDPA_Q, qoff, p.depth, col + 2, native);
+                w2 = pack_elem_word[Elem](L.SDPA_Q, qoff, p.depth, col + 4, native);
+                w3 = pack_elem_word[Elem](L.SDPA_Q, qoff, p.depth, col + 6, native);
+            }
+        }
+        sh_kv[d]     = w0;
+        sh_kv[d + 1] = w1;
+        sh_kv[d + 2] = w2;
+        sh_kv[d + 3] = w3;
+        idx          = idx + WG;
+    }
+}
+
+# stage 64 x cols K or V tile into sh_kv
+#[inline("always")]
+#[relax("float-contract")]
+fun stage_kv[Elem](slot: u32, base: u32, row_stride: u32, k0: u32, k_end: u32, col_limit: u32, cols: u32) {
+    val quads_per_row: u32 = cols / 8;
+    val sh_stride:     u32 = cols / 2 + PAD;
+    val total_quads:   u32 = BC * quads_per_row;
+    val native:        u1  = C.slot_code(slot) == native_code[Elem]();
+    val aligned:       u1  = native && ((base | row_stride) & 7) == 0 && col_limit == cols;
+
+    var idx: u32 = lane;
+    for (idx < total_quads) {
+        val r:   u32 = idx / quads_per_row;
+        val q:   u32 = idx % quads_per_row;
+        val d:   u32 = r * sh_stride + q * 4;
+        val row: u32 = k0 + r;
+        val col: u32 = q * 8;
+
+        var w0: u32 = 0;
+        var w1: u32 = 0;
+        var w2: u32 = 0;
+        var w3: u32 = 0;
+        if (row < k_end) {
+            val roff: u32 = base + row * row_stride;
+            if (aligned) {
+                val q_idx: u32 = (roff + col) >> 3;
+                var v:     u32x4;
+                if (slot == L.SDPA_K) { v = C.k_quads.values[q_idx]; }
+                or                    { v = C.v_quads.values[q_idx]; }
+                w0 = v[0];
+                w1 = v[1];
+                w2 = v[2];
+                w3 = v[3];
+            }
+            or {
+                w0 = pack_elem_word[Elem](slot, roff, col_limit, col + 0, native);
+                w1 = pack_elem_word[Elem](slot, roff, col_limit, col + 2, native);
+                w2 = pack_elem_word[Elem](slot, roff, col_limit, col + 4, native);
+                w3 = pack_elem_word[Elem](slot, roff, col_limit, col + 6, native);
+            }
+        }
+        sh_kv[d]     = w0;
+        sh_kv[d + 1] = w1;
+        sh_kv[d + 2] = w2;
+        sh_kv[d + 3] = w3;
+        idx          = idx + WG;
+    }
+}
+
+#[inline("always")]
+#[relax("float-contract")]
+fun store_out4[Elem](y_row_off: u32, col: u32, v: f32x4, fast_16: u1) {
+    if (fast_16) {
+        val sc4: f32x4 = f32x4{p.alpha, p.alpha, p.alpha, p.alpha};
+        val vs:  f32x4 = v * sc4;
+        C.y_buf.values[(y_row_off + col + 0) >> 1] = pack_pair[Elem](vs[0], vs[1]);
+        C.y_buf.values[(y_row_off + col + 2) >> 1] = pack_pair[Elem](vs[2], vs[3]);
+        ret;
+    }
+    if (col < p.d3)     { C.sdpa_store(y_row_off + col + 0, v[0]); }
+    if (col + 1 < p.d3) { C.sdpa_store(y_row_off + col + 1, v[1]); }
+    if (col + 2 < p.d3) { C.sdpa_store(y_row_off + col + 2, v[2]); }
+    if (col + 3 < p.d3) { C.sdpa_store(y_row_off + col + 3, v[3]); }
+}
+
+pub rec D64 {
+    dummy: u8;
+}
+
+pub rec D128 {
+    dummy: u8;
+}
+
+# grid: (splits, q_tiles, batch * kv_heads) where q_tiles = ceil(group * rows, 16)
+#[inline("always")]
+#[relax("float-contract")]
+pub fun coop_verify[Left, Right, Sum, Elem, Dim]() {
+    var d_probe: Dim;
+    var d_tiles: u32 = 4;
+    $if ($type_of(d_probe) == D128) { d_tiles = 8; }
+    val split_id: u32 = group[0];
+    val q_tile:   u32 = group[1];
+    val bkh:      u32 = group[2];
+    val kv_heads: u32 = p.d1 / p.group;
+    val q_total:  u32 = p.group * p.d2;
+    val q_tiles:  u32 = (q_total + BQ - 1) / BQ;
+    if (split_id >= p.splits || q_tile >= q_tiles || bkh >= p.d0 * kv_heads) { ret; }
+
+    val b:     u32 = bkh / kv_heads;
+    val kh:    u32 = bkh % kv_heads;
+    val sg:    u32 = subgroup;
+    val q_id0: u32 = q_tile * BQ;
+    val cols:  u32 = d_tiles * 16;
+    val st_kv: u32 = cols / 2 + PAD;
+
+    val r_tile_min: u32 = q_id0 / p.group;
+    var q_last:     u32 = q_id0 + BQ - 1;
+    if (q_last >= q_total) { q_last = q_total - 1; }
+    val r_tile_max: u32 = q_last / p.group;
+    val k_limit:    u32 = C.row_visible(r_tile_max);
+    val k_tiles:    u32 = (k_limit + BC - 1) / BC;
+    val per_split:  u32 = (k_tiles + p.splits - 1) / p.splits;
+    val k_start:    u32 = split_id * per_split * BC;
+    var k_end:      u32 = k_start + per_split * BC;
+    if (k_end > k_limit) { k_end = k_limit; }
+
+    val k_base: u32 = p.k + b * p.k0 + kh * p.k1;
+    val v_base: u32 = p.v + b * p.v0 + kh * p.v1;
+
+    stage_q[Elem](b, kh, q_id0, q_total, cols);
+    C.sdpa_barrier();
+
+    val q0: Left = load_sh[Left](?sh_kv[0], ROWS, st_kv);
+    val q1: Left = load_sh[Left](?sh_kv[8], ROWS, st_kv);
+    val q2: Left = load_sh[Left](?sh_kv[16], ROWS, st_kv);
+    val q3: Left = load_sh[Left](?sh_kv[24], ROWS, st_kv);
+    var q4: Left;
+    var q5: Left;
+    var q6: Left;
+    var q7: Left;
+    $if ($type_of(d_probe) == D128) {
+        q4 = load_sh[Left](?sh_kv[32], ROWS, st_kv);
+        q5 = load_sh[Left](?sh_kv[40], ROWS, st_kv);
+        q6 = load_sh[Left](?sh_kv[48], ROWS, st_kv);
+        q7 = load_sh[Left](?sh_kv[56], ROWS, st_kv);
+    }
+    C.sdpa_barrier();
+
+    # softmax & output owner mapping: 16 rows x 8 threads/row = 128 threads
+    val mr:     u32 = lane >> 3;
+    val mc:     u32 = lane & 7;
+    val qid_m:  u32 = q_id0 + mr;
+    val q_live: u1  = qid_m < q_total;
+    var r_mine: u32 = 0;
+    var h_mine: u32 = 0;
+    var vis_m:  u32 = 0;
+    var bb_m:   u32 = 0;
+    if (q_live) {
+        r_mine = qid_m / p.group;
+        h_mine = kh * p.group + (qid_m % p.group);
+        vis_m  = C.row_visible(r_mine);
+        bb_m   = p.bias + b * p.bias0 + h_mine * p.bias1 + r_mine * p.bias2;
+    }
+
+    val neg_inf: f32   = C.NEG_INF:~f32;
+    val sl2:     f32x4 = f32x4{p.scale_log2, p.scale_log2, p.scale_log2, p.scale_log2};
+    var m_row:   f32   = neg_inf;
+    var l_part:  f32   = 0.0;
+
+    # each thread owns 8 floats (d=64) or 16 floats (d=128) of its row's output
+    var o0: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var o1: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var o2: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var o3: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+
+    val s_col0: u32 = mc * 8;
+    val sr_off: u32 = mr * BC + s_col0;
+    val pw_off: u32 = mr * ST_P + mc * 4;
+    val o_col0: u32 = mc * 8;
+
+    var kc: u32 = k_start;
+    for (kc < k_end) {
+        stage_kv[Elem](L.SDPA_K, k_base, p.k2, kc, k_end, p.depth, cols);
+        C.sdpa_barrier();
+
+        # subgroup sg computes one 16x16 tile of Q @ K^T (keys kc + sg * 16 .. kc + sg * 16 + 15)
+        val k_tile_off: u32 = sg * 16 * st_kv;
+        var s_acc:      Sum;
+        s_acc = multiply_add[Left, Right, Sum](q0, load_sh[Right](?sh_kv[k_tile_off + 0], COLS, st_kv), s_acc);
+        s_acc = multiply_add[Left, Right, Sum](q1, load_sh[Right](?sh_kv[k_tile_off + 8], COLS, st_kv), s_acc);
+        s_acc = multiply_add[Left, Right, Sum](q2, load_sh[Right](?sh_kv[k_tile_off + 16], COLS, st_kv), s_acc);
+        s_acc = multiply_add[Left, Right, Sum](q3, load_sh[Right](?sh_kv[k_tile_off + 24], COLS, st_kv), s_acc);
+        $if ($type_of(d_probe) == D128) {
+            s_acc = multiply_add[Left, Right, Sum](q4, load_sh[Right](?sh_kv[k_tile_off + 32], COLS, st_kv), s_acc);
+            s_acc = multiply_add[Left, Right, Sum](q5, load_sh[Right](?sh_kv[k_tile_off + 40], COLS, st_kv), s_acc);
+            s_acc = multiply_add[Left, Right, Sum](q6, load_sh[Right](?sh_kv[k_tile_off + 48], COLS, st_kv), s_acc);
+            s_acc = multiply_add[Left, Right, Sum](q7, load_sh[Right](?sh_kv[k_tile_off + 56], COLS, st_kv), s_acc);
+        }
+        store_sh[Sum](?sh_sp[sg * 16], s_acc, ROWS, BC);
+        C.sdpa_barrier();
+
+        # read 8 scores for this thread's keys and apply causal + optional additive bias
+        val key0:    u32   = kc + s_col0;
+        val all_vis: u1    = q_live && key0 + 8 <= vis_m && !C.biased();
+        var sc0:     f32x4 = f32x4{neg_inf, neg_inf, neg_inf, neg_inf};
+        var sc1:     f32x4 = f32x4{neg_inf, neg_inf, neg_inf, neg_inf};
+        if (q_live) {
+            sc0 = read_sp4(sr_off) * sl2;
+            sc1 = read_sp4(sr_off + 4) * sl2;
+            if (!all_vis) {
+                sc0 = C.mask4(sc0, key0, vis_m, neg_inf);
+                sc1 = C.mask4(sc1, key0 + 4, vis_m, neg_inf);
+                if (C.biased()) {
+                    val b0:  f32x4 = C.bias_read4(bb_m, key0, vis_m);
+                    val b1:  f32x4 = C.bias_read4(bb_m, key0 + 4, vis_m);
+                    val l2e: f32x4 = f32x4{C.LOG2E, C.LOG2E, C.LOG2E, C.LOG2E};
+                    sc0 = sc0 + b0 * l2e;
+                    sc1 = sc1 + b1 * l2e;
+                    if (b0[0]:~u32 == C.NEG_INF) { sc0[0] = neg_inf; }
+                    if (b0[1]:~u32 == C.NEG_INF) { sc0[1] = neg_inf; }
+                    if (b0[2]:~u32 == C.NEG_INF) { sc0[2] = neg_inf; }
+                    if (b0[3]:~u32 == C.NEG_INF) { sc0[3] = neg_inf; }
+                    if (b1[0]:~u32 == C.NEG_INF) { sc1[0] = neg_inf; }
+                    if (b1[1]:~u32 == C.NEG_INF) { sc1[1] = neg_inf; }
+                    if (b1[2]:~u32 == C.NEG_INF) { sc1[2] = neg_inf; }
+                    if (b1[3]:~u32 == C.NEG_INF) { sc1[3] = neg_inf; }
+                }
+            }
+        }
+
+        val m01: f32 = C.max_score(C.max_score(sc0[0], sc0[1]), C.max_score(sc0[2], sc0[3]));
+        val m23: f32 = C.max_score(C.max_score(sc1[0], sc1[1]), C.max_score(sc1[2], sc1[3]));
+        sh_red[lane] = C.max_score(m01, m23);
+        C.sdpa_barrier();
+
+        val rb:  u32 = mr * 8;
+        val m_t: f32 = C.max_score(
+            C.max_score(C.max_score(sh_red[rb], sh_red[rb + 1]), C.max_score(sh_red[rb + 2], sh_red[rb + 3])),
+            C.max_score(C.max_score(sh_red[rb + 4], sh_red[rb + 5]), C.max_score(sh_red[rb + 6], sh_red[rb + 7])));
+        val m_new:   f32 = C.max_score(m_row, m_t);
+        val any_new: u1  = m_new:~u32 != C.NEG_INF;
+        var resc:    f32 = 0.0;
+        if (m_row:~u32 != C.NEG_INF && any_new) { resc = math.exp2(m_row - m_new); }
+        m_row = m_new;
+
+        var w0: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+        var w1: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+        if (any_new) {
+            val m4: f32x4 = f32x4{m_new, m_new, m_new, m_new};
+            w0 = math.exp2_4(sc0 - m4);
+            w1 = math.exp2_4(sc1 - m4);
+            if (!all_vis) {
+                if (sc0[0]:~u32 == C.NEG_INF) { w0[0] = 0.0; }
+                if (sc0[1]:~u32 == C.NEG_INF) { w0[1] = 0.0; }
+                if (sc0[2]:~u32 == C.NEG_INF) { w0[2] = 0.0; }
+                if (sc0[3]:~u32 == C.NEG_INF) { w0[3] = 0.0; }
+                if (sc1[0]:~u32 == C.NEG_INF) { w1[0] = 0.0; }
+                if (sc1[1]:~u32 == C.NEG_INF) { w1[1] = 0.0; }
+                if (sc1[2]:~u32 == C.NEG_INF) { w1[2] = 0.0; }
+                if (sc1[3]:~u32 == C.NEG_INF) { w1[3] = 0.0; }
+            }
+        }
+        val lp: f32 = (w0[0] + w0[1] + w0[2] + w0[3]) + (w1[0] + w1[1] + w1[2] + w1[3]);
+        l_part = l_part * resc + lp;
+
+        val hw0: u32 = pack_pair[Elem](w0[0], w0[1]);
+        val hw1: u32 = pack_pair[Elem](w0[2], w0[3]);
+        val hw2: u32 = pack_pair[Elem](w1[0], w1[1]);
+        val hw3: u32 = pack_pair[Elem](w1[2], w1[3]);
+        # barrier after sh_red above already ordered all reads of sh_sp scores
+        sh_sp[pw_off + 0] = hw0;
+        sh_sp[pw_off + 1] = hw1;
+        sh_sp[pw_off + 2] = hw2;
+        sh_sp[pw_off + 3] = hw3;
+
+        stage_kv[Elem](L.SDPA_V, v_base, p.v2, kc, k_end, p.d3, cols);
+        C.sdpa_barrier();
+
+        val r4:    f32x4 = f32x4{resc, resc, resc, resc};
+        var pv_lo: Sum;
+        var pv_hi: Sum;
+        val sg_w0: u32   = sg * 8;
+        var kk:    u32   = 0;
+        for (kk < 4) {
+            val phi: Left  = load_sh[Left](?sh_sp[kk * 8], ROWS, ST_P);
+            val vr:  u32   = kk * 16 * st_kv;
+            val vl:  Right = load_sh[Right](?sh_kv[vr + sg_w0], ROWS, st_kv);
+            pv_lo = multiply_add[Left, Right, Sum](phi, vl, pv_lo);
+            $if ($type_of(d_probe) == D128) {
+                val vh: Right = load_sh[Right](?sh_kv[vr + 32 + sg_w0], ROWS, st_kv);
+                pv_hi = multiply_add[Left, Right, Sum](phi, vh, pv_hi);
+            }
+            kk = kk + 1;
+        }
+        C.sdpa_barrier();
+        store_sh[Sum](?sh_sp[sg * 16], pv_lo, ROWS, BC);
+        C.sdpa_barrier();
+        o0 = o0 * r4 + read_sp4(sr_off);
+        o1 = o1 * r4 + read_sp4(sr_off + 4);
+
+        $if ($type_of(d_probe) == D128) {
+            C.sdpa_barrier();
+            store_sh[Sum](?sh_sp[sg * 16], pv_hi, ROWS, BC);
+            C.sdpa_barrier();
+            o2 = o2 * r4 + read_sp4(sr_off);
+            o3 = o3 * r4 + read_sp4(sr_off + 4);
+        }
+
+        kc = kc + BC;
+        if (kc < k_end) { C.sdpa_barrier(); }
+    }
+
+    C.sdpa_barrier();
+    sh_red[lane] = l_part;
+    C.sdpa_barrier();
+
+    if (!q_live) { ret; }
+
+    val rb:    u32 = mr * 8;
+    val l_tot: f32 = ((sh_red[rb] + sh_red[rb + 1]) + (sh_red[rb + 2] + sh_red[rb + 3])) +
+        ((sh_red[rb + 4] + sh_red[rb + 5]) + (sh_red[rb + 6] + sh_red[rb + 7]));
+    val valid: u1 = m_row:~u32 != C.NEG_INF && l_tot != 0.0;
+
+    if (p.splits == 1) {
+        if (mc == 0) { C.sdpa_store_lse(b, h_mine, r_mine, m_row, l_tot, valid); }
+        val qnan:  f32   = C.QNAN:~f32;
+        val qn4:   f32x4 = f32x4{qnan, qnan, qnan, qnan};
+        val inv_l: f32   = 1.0 / l_tot;
+        val inv4:  f32x4 = f32x4{inv_l, inv_l, inv_l, inv_l};
+        var v0:    f32x4 = o0 * inv4;
+        var v1:    f32x4 = o1 * inv4;
+        var v2:    f32x4 = o2 * inv4;
+        var v3:    f32x4 = o3 * inv4;
+        if (!valid) {
+            v0 = qn4;
+            v1 = qn4;
+            v2 = qn4;
+            v3 = qn4;
+        }
+        val native:    u1  = C.slot_code(L.SDPA_Y) == native_code[Elem]();
+        val y_row_off: u32 = p.y + b * p.y0 + h_mine * p.y1 + r_mine * p.y2;
+        val fast_16:   u1  = native && p.beta == 0.0 && (y_row_off & 1) == 0 && p.d3 == cols;
+        store_out4[Elem](y_row_off, o_col0 + 0, v0, fast_16);
+        store_out4[Elem](y_row_off, o_col0 + 4, v1, fast_16);
+        $if ($type_of(d_probe) == D128) {
+            store_out4[Elem](y_row_off, 64 + o_col0 + 0, v2, fast_16);
+            store_out4[Elem](y_row_off, 64 + o_col0 + 4, v3, fast_16);
+        }
+        ret;
+    }
+
+    val p_stride: u32 = p.d3 + 2;
+    val slot:     u32 = (((b * p.d2 + r_mine) * p.d1 + h_mine) * p.splits + split_id) * p_stride;
+    if (mc == 0) {
+        var kept_l: f32 = 0.0;
+        if (valid) { kept_l = l_tot; }
+        C.scratch_buf.values[slot]     = m_row:~u32;
+        C.scratch_buf.values[slot + 1] = kept_l:~u32;
+    }
+    if (o_col0 + 0 < p.d3) { C.scratch_buf.values[slot + 2 + o_col0 + 0] = o0[0]:~u32; }
+    if (o_col0 + 1 < p.d3) { C.scratch_buf.values[slot + 2 + o_col0 + 1] = o0[1]:~u32; }
+    if (o_col0 + 2 < p.d3) { C.scratch_buf.values[slot + 2 + o_col0 + 2] = o0[2]:~u32; }
+    if (o_col0 + 3 < p.d3) { C.scratch_buf.values[slot + 2 + o_col0 + 3] = o0[3]:~u32; }
+    if (o_col0 + 4 < p.d3) { C.scratch_buf.values[slot + 2 + o_col0 + 4] = o1[0]:~u32; }
+    if (o_col0 + 5 < p.d3) { C.scratch_buf.values[slot + 2 + o_col0 + 5] = o1[1]:~u32; }
+    if (o_col0 + 6 < p.d3) { C.scratch_buf.values[slot + 2 + o_col0 + 6] = o1[2]:~u32; }
+    if (o_col0 + 7 < p.d3) { C.scratch_buf.values[slot + 2 + o_col0 + 7] = o1[3]:~u32; }
+    $if ($type_of(d_probe) == D128) {
+        val c1: u32 = 64 + o_col0;
+        if (c1 + 0 < p.d3) { C.scratch_buf.values[slot + 2 + c1 + 0] = o2[0]:~u32; }
+        if (c1 + 1 < p.d3) { C.scratch_buf.values[slot + 2 + c1 + 1] = o2[1]:~u32; }
+        if (c1 + 2 < p.d3) { C.scratch_buf.values[slot + 2 + c1 + 2] = o2[2]:~u32; }
+        if (c1 + 3 < p.d3) { C.scratch_buf.values[slot + 2 + c1 + 3] = o2[3]:~u32; }
+        if (c1 + 4 < p.d3) { C.scratch_buf.values[slot + 2 + c1 + 4] = o3[0]:~u32; }
+        if (c1 + 5 < p.d3) { C.scratch_buf.values[slot + 2 + c1 + 5] = o3[1]:~u32; }
+        if (c1 + 6 < p.d3) { C.scratch_buf.values[slot + 2 + c1 + 6] = o3[2]:~u32; }
+        if (c1 + 7 < p.d3) { C.scratch_buf.values[slot + 2 + c1 + 7] = o3[3]:~u32; }
+    }
+}
+
+# read 8 scores for one 16-query half, update online softmax max, write local max to sh_red
+#[inline("always")]
+#[relax("float-contract")]
+fun score_load_max(
+    sp_off: u32,
+    red_off: u32,
+    sr_off: u32,
+    kc: u32,
+    s_col0: u32,
+    q_live: u1,
+    vis_m: u32,
+    bb_m: u32,
+    sl2: f32x4,
+    out_sc0: *f32x4,
+    out_sc1: *f32x4,
+    out_all_vis: *u1) {
+    val neg_inf: f32   = C.NEG_INF:~f32;
+    val key0:    u32   = kc + s_col0;
+    val all_vis: u1    = q_live && key0 + 8 <= vis_m && !C.biased();
+    var sc0:     f32x4 = f32x4{neg_inf, neg_inf, neg_inf, neg_inf};
+    var sc1:     f32x4 = f32x4{neg_inf, neg_inf, neg_inf, neg_inf};
+    if (q_live) {
+        sc0 = read_sp4(sp_off + sr_off) * sl2;
+        sc1 = read_sp4(sp_off + sr_off + 4) * sl2;
+        if (!all_vis) {
+            sc0 = C.mask4(sc0, key0, vis_m, neg_inf);
+            sc1 = C.mask4(sc1, key0 + 4, vis_m, neg_inf);
+            if (C.biased()) {
+                val b0:  f32x4 = C.bias_read4(bb_m, key0, vis_m);
+                val b1:  f32x4 = C.bias_read4(bb_m, key0 + 4, vis_m);
+                val l2e: f32x4 = f32x4{C.LOG2E, C.LOG2E, C.LOG2E, C.LOG2E};
+                sc0 = sc0 + b0 * l2e;
+                sc1 = sc1 + b1 * l2e;
+                if (b0[0]:~u32 == C.NEG_INF) { sc0[0] = neg_inf; }
+                if (b0[1]:~u32 == C.NEG_INF) { sc0[1] = neg_inf; }
+                if (b0[2]:~u32 == C.NEG_INF) { sc0[2] = neg_inf; }
+                if (b0[3]:~u32 == C.NEG_INF) { sc0[3] = neg_inf; }
+                if (b1[0]:~u32 == C.NEG_INF) { sc1[0] = neg_inf; }
+                if (b1[1]:~u32 == C.NEG_INF) { sc1[1] = neg_inf; }
+                if (b1[2]:~u32 == C.NEG_INF) { sc1[2] = neg_inf; }
+                if (b1[3]:~u32 == C.NEG_INF) { sc1[3] = neg_inf; }
+            }
+        }
+    }
+    @out_sc0     = sc0;
+    @out_sc1     = sc1;
+    @out_all_vis = all_vis;
+    val m01: f32 = C.max_score(C.max_score(sc0[0], sc0[1]), C.max_score(sc0[2], sc0[3]));
+    val m23: f32 = C.max_score(C.max_score(sc1[0], sc1[1]), C.max_score(sc1[2], sc1[3]));
+    sh_red[red_off + lane] = C.max_score(m01, m23);
+}
+
+# finalize softmax row max, exponentiate probabilities, and write P_hi + P_lo into sh_sp
+#[inline("always")]
+#[relax("float-contract")]
+fun softmax_pack[Elem](
+    sp_off: u32,
+    red_off: u32,
+    mr: u32,
+    pw_off: u32,
+    sc0: f32x4,
+    sc1: f32x4,
+    all_vis: u1,
+    m_row: *f32,
+    l_part: *f32,
+    out_resc: *f32) {
+    val rb:  u32 = red_off + mr * 8;
+    val m_t: f32 = C.max_score(
+        C.max_score(C.max_score(sh_red[rb], sh_red[rb + 1]), C.max_score(sh_red[rb + 2], sh_red[rb + 3])),
+        C.max_score(C.max_score(sh_red[rb + 4], sh_red[rb + 5]), C.max_score(sh_red[rb + 6], sh_red[rb + 7])));
+    val m_new:   f32 = C.max_score(@m_row, m_t);
+    val any_new: u1  = m_new:~u32 != C.NEG_INF;
+    var resc:    f32 = 0.0;
+    if ((@m_row):~u32 != C.NEG_INF && any_new) { resc = math.exp2(@m_row - m_new); }
+    @m_row    = m_new;
+    @out_resc = resc;
+
+    var w0: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var w1: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    if (any_new) {
+        val m4: f32x4 = f32x4{m_new, m_new, m_new, m_new};
+        w0 = math.exp2_4(sc0 - m4);
+        w1 = math.exp2_4(sc1 - m4);
+        if (!all_vis) {
+            if (sc0[0]:~u32 == C.NEG_INF) { w0[0] = 0.0; }
+            if (sc0[1]:~u32 == C.NEG_INF) { w0[1] = 0.0; }
+            if (sc0[2]:~u32 == C.NEG_INF) { w0[2] = 0.0; }
+            if (sc0[3]:~u32 == C.NEG_INF) { w0[3] = 0.0; }
+            if (sc1[0]:~u32 == C.NEG_INF) { w1[0] = 0.0; }
+            if (sc1[1]:~u32 == C.NEG_INF) { w1[1] = 0.0; }
+            if (sc1[2]:~u32 == C.NEG_INF) { w1[2] = 0.0; }
+            if (sc1[3]:~u32 == C.NEG_INF) { w1[3] = 0.0; }
+        }
+    }
+    val lp: f32 = (w0[0] + w0[1] + w0[2] + w0[3]) + (w1[0] + w1[1] + w1[2] + w1[3]);
+    @l_part = @l_part * resc + lp;
+
+    sh_sp[sp_off + pw_off + 0] = pack_pair[Elem](w0[0], w0[1]);
+    sh_sp[sp_off + pw_off + 1] = pack_pair[Elem](w0[2], w0[3]);
+    sh_sp[sp_off + pw_off + 2] = pack_pair[Elem](w1[0], w1[1]);
+    sh_sp[sp_off + pw_off + 3] = pack_pair[Elem](w1[2], w1[3]);
+}
+
+# store one 16-query half's outputs (direct or split-K scratch)
+#[inline("always")]
+#[relax("float-contract")]
+fun write_half[Elem, Dim](
+    red_off: u32,
+    mr: u32,
+    mc: u32,
+    q_live: u1,
+    b: u32,
+    h_mine: u32,
+    r_mine: u32,
+    split_id: u32,
+    cols: u32,
+    o_col0: u32,
+    m_row: f32,
+    o0: f32x4,
+    o1: f32x4,
+    o2: f32x4,
+    o3: f32x4) {
+    if (!q_live) { ret; }
+    var d_probe: Dim;
+    val rb:      u32 = red_off + mr * 8;
+    val l_tot:   f32 = ((sh_red[rb] + sh_red[rb + 1]) + (sh_red[rb + 2] + sh_red[rb + 3])) +
+        ((sh_red[rb + 4] + sh_red[rb + 5]) + (sh_red[rb + 6] + sh_red[rb + 7]));
+    val valid: u1 = m_row:~u32 != C.NEG_INF && l_tot != 0.0;
+
+    if (p.splits == 1) {
+        if (mc == 0) { C.sdpa_store_lse(b, h_mine, r_mine, m_row, l_tot, valid); }
+        val qnan:  f32   = C.QNAN:~f32;
+        val qn4:   f32x4 = f32x4{qnan, qnan, qnan, qnan};
+        val inv_l: f32   = 1.0 / l_tot;
+        val inv4:  f32x4 = f32x4{inv_l, inv_l, inv_l, inv_l};
+        var v0:    f32x4 = o0 * inv4;
+        var v1:    f32x4 = o1 * inv4;
+        var v2:    f32x4 = o2 * inv4;
+        var v3:    f32x4 = o3 * inv4;
+        if (!valid) {
+            v0 = qn4;
+            v1 = qn4;
+            v2 = qn4;
+            v3 = qn4;
+        }
+        val native:    u1  = C.slot_code(L.SDPA_Y) == native_code[Elem]();
+        val y_row_off: u32 = p.y + b * p.y0 + h_mine * p.y1 + r_mine * p.y2;
+        val fast_16:   u1  = native && p.beta == 0.0 && (y_row_off & 1) == 0 && p.d3 == cols;
+        store_out4[Elem](y_row_off, o_col0 + 0, v0, fast_16);
+        store_out4[Elem](y_row_off, o_col0 + 4, v1, fast_16);
+        $if ($type_of(d_probe) == D128) {
+            store_out4[Elem](y_row_off, 64 + o_col0 + 0, v2, fast_16);
+            store_out4[Elem](y_row_off, 64 + o_col0 + 4, v3, fast_16);
+        }
+        ret;
+    }
+
+    val p_stride: u32 = p.d3 + 2;
+    val slot:     u32 = (((b * p.d2 + r_mine) * p.d1 + h_mine) * p.splits + split_id) * p_stride;
+    if (mc == 0) {
+        var kept_l: f32 = 0.0;
+        if (valid) { kept_l = l_tot; }
+        C.scratch_buf.values[slot]     = m_row:~u32;
+        C.scratch_buf.values[slot + 1] = kept_l:~u32;
+    }
+    if (o_col0 + 0 < p.d3) { C.scratch_buf.values[slot + 2 + o_col0 + 0] = o0[0]:~u32; }
+    if (o_col0 + 1 < p.d3) { C.scratch_buf.values[slot + 2 + o_col0 + 1] = o0[1]:~u32; }
+    if (o_col0 + 2 < p.d3) { C.scratch_buf.values[slot + 2 + o_col0 + 2] = o0[2]:~u32; }
+    if (o_col0 + 3 < p.d3) { C.scratch_buf.values[slot + 2 + o_col0 + 3] = o0[3]:~u32; }
+    if (o_col0 + 4 < p.d3) { C.scratch_buf.values[slot + 2 + o_col0 + 4] = o1[0]:~u32; }
+    if (o_col0 + 5 < p.d3) { C.scratch_buf.values[slot + 2 + o_col0 + 5] = o1[1]:~u32; }
+    if (o_col0 + 6 < p.d3) { C.scratch_buf.values[slot + 2 + o_col0 + 6] = o1[2]:~u32; }
+    if (o_col0 + 7 < p.d3) { C.scratch_buf.values[slot + 2 + o_col0 + 7] = o1[3]:~u32; }
+    $if ($type_of(d_probe) == D128) {
+        val c1: u32 = 64 + o_col0;
+        if (c1 + 0 < p.d3) { C.scratch_buf.values[slot + 2 + c1 + 0] = o2[0]:~u32; }
+        if (c1 + 1 < p.d3) { C.scratch_buf.values[slot + 2 + c1 + 1] = o2[1]:~u32; }
+        if (c1 + 2 < p.d3) { C.scratch_buf.values[slot + 2 + c1 + 2] = o2[2]:~u32; }
+        if (c1 + 3 < p.d3) { C.scratch_buf.values[slot + 2 + c1 + 3] = o2[3]:~u32; }
+        if (c1 + 4 < p.d3) { C.scratch_buf.values[slot + 2 + c1 + 4] = o3[0]:~u32; }
+        if (c1 + 5 < p.d3) { C.scratch_buf.values[slot + 2 + c1 + 5] = o3[1]:~u32; }
+        if (c1 + 6 < p.d3) { C.scratch_buf.values[slot + 2 + c1 + 6] = o3[2]:~u32; }
+        if (c1 + 7 < p.d3) { C.scratch_buf.values[slot + 2 + c1 + 7] = o3[3]:~u32; }
+    }
+}
+
+# grid: (splits, q_tiles, batch * kv_heads) where q_tiles = ceil(group * rows, 32)
+# shares every staged K and V tile across 32 (query row, GQA head) pairs in 27.6 KiB SMEM
+#[inline("always")]
+#[relax("float-contract")]
+pub fun coop_verify_32[Left, Right, Sum, Elem, Dim]() {
+    var d_probe: Dim;
+    var d_tiles: u32 = 4;
+    $if ($type_of(d_probe) == D128) { d_tiles = 8; }
+
+    val split_id: u32 = group[0];
+    val q_tile:   u32 = group[1];
+    val bkh:      u32 = group[2];
+    val kv_heads: u32 = p.d1 / p.group;
+    val q_total:  u32 = p.group * p.d2;
+    val q_tiles:  u32 = (q_total + BQ32 - 1) / BQ32;
+    if (split_id >= p.splits || q_tile >= q_tiles || bkh >= p.d0 * kv_heads) { ret; }
+
+    val b:     u32 = bkh / kv_heads;
+    val kh:    u32 = bkh % kv_heads;
+    val sg:    u32 = subgroup;
+    val q_id0: u32 = q_tile * BQ32;
+    val cols:  u32 = d_tiles * 16;
+    val st_kv: u32 = cols / 2 + PAD;
+
+    var q_last: u32 = q_id0 + BQ32 - 1;
+    if (q_last >= q_total) { q_last = q_total - 1; }
+    val r_tile_max: u32 = q_last / p.group;
+    val k_limit:    u32 = C.row_visible(r_tile_max);
+    val k_tiles:    u32 = (k_limit + BC - 1) / BC;
+    val per_split:  u32 = (k_tiles + p.splits - 1) / p.splits;
+    val k_start:    u32 = split_id * per_split * BC;
+    var k_end:      u32 = k_start + per_split * BC;
+    if (k_end > k_limit) { k_end = k_limit; }
+
+    val k_base: u32 = p.k + b * p.k0 + kh * p.k1;
+    val v_base: u32 = p.v + b * p.v0 + kh * p.v1;
+
+    stage_q[Elem](b, kh, q_id0, q_total, cols);
+    C.sdpa_barrier();
+    val qa0: Left = load_sh[Left](?sh_kv[0], ROWS, st_kv);
+    val qa1: Left = load_sh[Left](?sh_kv[8], ROWS, st_kv);
+    val qa2: Left = load_sh[Left](?sh_kv[16], ROWS, st_kv);
+    val qa3: Left = load_sh[Left](?sh_kv[24], ROWS, st_kv);
+    var qa4: Left;
+    var qa5: Left;
+    var qa6: Left;
+    var qa7: Left;
+    $if ($type_of(d_probe) == D128) {
+        qa4 = load_sh[Left](?sh_kv[32], ROWS, st_kv);
+        qa5 = load_sh[Left](?sh_kv[40], ROWS, st_kv);
+        qa6 = load_sh[Left](?sh_kv[48], ROWS, st_kv);
+        qa7 = load_sh[Left](?sh_kv[56], ROWS, st_kv);
+    }
+    C.sdpa_barrier();
+
+    stage_q[Elem](b, kh, q_id0 + BQ, q_total, cols);
+    C.sdpa_barrier();
+    val qb0: Left = load_sh[Left](?sh_kv[0], ROWS, st_kv);
+    val qb1: Left = load_sh[Left](?sh_kv[8], ROWS, st_kv);
+    val qb2: Left = load_sh[Left](?sh_kv[16], ROWS, st_kv);
+    val qb3: Left = load_sh[Left](?sh_kv[24], ROWS, st_kv);
+    var qb4: Left;
+    var qb5: Left;
+    var qb6: Left;
+    var qb7: Left;
+    $if ($type_of(d_probe) == D128) {
+        qb4 = load_sh[Left](?sh_kv[32], ROWS, st_kv);
+        qb5 = load_sh[Left](?sh_kv[40], ROWS, st_kv);
+        qb6 = load_sh[Left](?sh_kv[48], ROWS, st_kv);
+        qb7 = load_sh[Left](?sh_kv[56], ROWS, st_kv);
+    }
+    C.sdpa_barrier();
+
+    val mr:     u32 = lane >> 3;
+    val mc:     u32 = lane & 7;
+    val qid_a:  u32 = q_id0 + mr;
+    val qid_b:  u32 = q_id0 + BQ + mr;
+    val live_a: u1  = qid_a < q_total;
+    val live_b: u1  = qid_b < q_total;
+    var r_a:    u32 = 0;
+    var h_a:    u32 = 0;
+    var vis_a:  u32 = 0;
+    var bb_a:   u32 = 0;
+    var r_b:    u32 = 0;
+    var h_b:    u32 = 0;
+    var vis_b:  u32 = 0;
+    var bb_b:   u32 = 0;
+    if (live_a) {
+        r_a   = qid_a / p.group;
+        h_a   = kh * p.group + (qid_a % p.group);
+        vis_a = C.row_visible(r_a);
+        bb_a  = p.bias + b * p.bias0 + h_a * p.bias1 + r_a * p.bias2;
+    }
+    if (live_b) {
+        r_b   = qid_b / p.group;
+        h_b   = kh * p.group + (qid_b % p.group);
+        vis_b = C.row_visible(r_b);
+        bb_b  = p.bias + b * p.bias0 + h_b * p.bias1 + r_b * p.bias2;
+    }
+
+    val neg_inf: f32   = C.NEG_INF:~f32;
+    val sl2:     f32x4 = f32x4{p.scale_log2, p.scale_log2, p.scale_log2, p.scale_log2};
+    var m_a:     f32   = neg_inf;
+    var m_b:     f32   = neg_inf;
+    var l_a:     f32   = 0.0;
+    var l_b:     f32   = 0.0;
+
+    var oa0: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var oa1: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var oa2: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var oa3: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var ob0: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var ob1: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var ob2: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+    var ob3: f32x4 = f32x4{0.0, 0.0, 0.0, 0.0};
+
+    val s_col0: u32 = mc * 8;
+    val sr_off: u32 = mr * BC + s_col0;
+    val pw_off: u32 = mr * ST_P + mc * 4;
+    val o_col0: u32 = mc * 8;
+
+    var kc: u32 = k_start;
+    for (kc < k_end) {
+        stage_kv[Elem](L.SDPA_K, k_base, p.k2, kc, k_end, p.depth, cols);
+        C.sdpa_barrier();
+
+        val k_tile_off: u32   = sg * 16 * st_kv;
+        var sa:         Sum;
+        var sb:         Sum;
+        val k0:         Right = load_sh[Right](?sh_kv[k_tile_off + 0], COLS, st_kv);
+        val k1:         Right = load_sh[Right](?sh_kv[k_tile_off + 8], COLS, st_kv);
+        val k2:         Right = load_sh[Right](?sh_kv[k_tile_off + 16], COLS, st_kv);
+        val k3:         Right = load_sh[Right](?sh_kv[k_tile_off + 24], COLS, st_kv);
+        sa = multiply_add[Left, Right, Sum](qa0, k0, sa);
+        sb = multiply_add[Left, Right, Sum](qb0, k0, sb);
+        sa = multiply_add[Left, Right, Sum](qa1, k1, sa);
+        sb = multiply_add[Left, Right, Sum](qb1, k1, sb);
+        sa = multiply_add[Left, Right, Sum](qa2, k2, sa);
+        sb = multiply_add[Left, Right, Sum](qb2, k2, sb);
+        sa = multiply_add[Left, Right, Sum](qa3, k3, sa);
+        sb = multiply_add[Left, Right, Sum](qb3, k3, sb);
+        $if ($type_of(d_probe) == D128) {
+            val k4: Right = load_sh[Right](?sh_kv[k_tile_off + 32], COLS, st_kv);
+            val k5: Right = load_sh[Right](?sh_kv[k_tile_off + 40], COLS, st_kv);
+            val k6: Right = load_sh[Right](?sh_kv[k_tile_off + 48], COLS, st_kv);
+            val k7: Right = load_sh[Right](?sh_kv[k_tile_off + 56], COLS, st_kv);
+            sa = multiply_add[Left, Right, Sum](qa4, k4, sa);
+            sb = multiply_add[Left, Right, Sum](qb4, k4, sb);
+            sa = multiply_add[Left, Right, Sum](qa5, k5, sa);
+            sb = multiply_add[Left, Right, Sum](qb5, k5, sb);
+            sa = multiply_add[Left, Right, Sum](qa6, k6, sa);
+            sb = multiply_add[Left, Right, Sum](qb6, k6, sb);
+            sa = multiply_add[Left, Right, Sum](qa7, k7, sa);
+            sb = multiply_add[Left, Right, Sum](qb7, k7, sb);
+        }
+        store_sh[Sum](?sh_sp[sg * 16], sa, ROWS, BC);
+        store_sh[Sum](?sh_sp[SP_B + sg * 16], sb, ROWS, BC);
+        C.sdpa_barrier();
+
+        var sca0: f32x4;
+        var sca1: f32x4;
+        var av_a: u1 = 0;
+        var scb0: f32x4;
+        var scb1: f32x4;
+        var av_b: u1 = 0;
+        score_load_max(0, 0, sr_off, kc, s_col0, live_a, vis_a, bb_a, sl2, ?sca0, ?sca1, ?av_a);
+        score_load_max(SP_B, 128, sr_off, kc, s_col0, live_b, vis_b, bb_b, sl2, ?scb0, ?scb1, ?av_b);
+        C.sdpa_barrier();
+
+        var resc_a: f32 = 0.0;
+        var resc_b: f32 = 0.0;
+        softmax_pack[Elem](0, 0, mr, pw_off, sca0, sca1, av_a, ?m_a, ?l_a, ?resc_a);
+        softmax_pack[Elem](SP_B, 128, mr, pw_off, scb0, scb1, av_b, ?m_b, ?l_b, ?resc_b);
+
+        stage_kv[Elem](L.SDPA_V, v_base, p.v2, kc, k_end, p.d3, cols);
+        C.sdpa_barrier();
+
+        var pva_lo: Sum;
+        var pvb_lo: Sum;
+        var pva_hi: Sum;
+        var pvb_hi: Sum;
+        val sg_w0:  u32 = sg * 8;
+        var kk:     u32 = 0;
+        for (kk < 4) {
+            val phia: Left  = load_sh[Left](?sh_sp[kk * 8], ROWS, ST_P);
+            val phib: Left  = load_sh[Left](?sh_sp[SP_B + kk * 8], ROWS, ST_P);
+            val vr:   u32   = kk * 16 * st_kv;
+            val vl:   Right = load_sh[Right](?sh_kv[vr + sg_w0], ROWS, st_kv);
+            pva_lo = multiply_add[Left, Right, Sum](phia, vl, pva_lo);
+            pvb_lo = multiply_add[Left, Right, Sum](phib, vl, pvb_lo);
+            $if ($type_of(d_probe) == D128) {
+                val vh: Right = load_sh[Right](?sh_kv[vr + 32 + sg_w0], ROWS, st_kv);
+                pva_hi = multiply_add[Left, Right, Sum](phia, vh, pva_hi);
+                pvb_hi = multiply_add[Left, Right, Sum](phib, vh, pvb_hi);
+            }
+            kk = kk + 1;
+        }
+        C.sdpa_barrier();
+        store_sh[Sum](?sh_sp[sg * 16], pva_lo, ROWS, BC);
+        store_sh[Sum](?sh_sp[SP_B + sg * 16], pvb_lo, ROWS, BC);
+        C.sdpa_barrier();
+        val ra4: f32x4 = f32x4{resc_a, resc_a, resc_a, resc_a};
+        val rb4: f32x4 = f32x4{resc_b, resc_b, resc_b, resc_b};
+        oa0 = oa0 * ra4 + read_sp4(sr_off);
+        oa1 = oa1 * ra4 + read_sp4(sr_off + 4);
+        ob0 = ob0 * rb4 + read_sp4(SP_B + sr_off);
+        ob1 = ob1 * rb4 + read_sp4(SP_B + sr_off + 4);
+
+        $if ($type_of(d_probe) == D128) {
+            C.sdpa_barrier();
+            store_sh[Sum](?sh_sp[sg * 16], pva_hi, ROWS, BC);
+            store_sh[Sum](?sh_sp[SP_B + sg * 16], pvb_hi, ROWS, BC);
+            C.sdpa_barrier();
+            oa2 = oa2 * ra4 + read_sp4(sr_off);
+            oa3 = oa3 * ra4 + read_sp4(sr_off + 4);
+            ob2 = ob2 * rb4 + read_sp4(SP_B + sr_off);
+            ob3 = ob3 * rb4 + read_sp4(SP_B + sr_off + 4);
+        }
+
+        kc = kc + BC;
+        if (kc < k_end) { C.sdpa_barrier(); }
+    }
+
+    C.sdpa_barrier();
+    sh_red[lane]       = l_a;
+    sh_red[128 + lane] = l_b;
+    C.sdpa_barrier();
+
+    write_half[Elem, Dim](0, mr, mc, live_a, b, h_a, r_a, split_id, cols, o_col0, m_a, oa0, oa1, oa2, oa3);
+    write_half[Elem, Dim](128, mr, mc, live_b, b, h_b, r_b, split_id, cols, o_col0, m_b, ob0, ob1, ob2, ob3);
+}
