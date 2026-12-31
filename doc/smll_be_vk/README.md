@@ -22,12 +22,15 @@ Version 0.22.4.
 | `dropout` | `module` | [`smll_be_vk.dropout`](dropout.md) |
 | `select` | `module` | [`smll_be_vk.select`](select.md) |
 | `sdpa` | `module` | [`smll_be_vk.sdpa`](sdpa.md) |
+| `sdpa_verify` | `module` | [`smll_be_vk.sdpa_verify`](sdpa_verify.md) |
 | `sdpa_tile64` | `module` | [`smll_be_vk.sdpa_tile64`](sdpa_tile64.md) |
 | `sdpa_grad` | `module` | [`smll_be_vk.sdpa_grad`](sdpa_grad.md) |
 | `sdpa_grad_bias` | `module` | [`smll_be_vk.sdpa_grad_bias`](sdpa_grad_bias.md) |
 | `sdpa_grad_packed` | `module` | [`smll_be_vk.sdpa_grad_packed`](sdpa_grad_packed.md) |
 | `sdpa_half_16x16x16` | `module` | [`smll_be_vk.matrix.sdpa_half_16x16x16`](matrix/sdpa_half_16x16x16.md) |
 | `sdpa_bfloat_16x16x16` | `module` | [`smll_be_vk.matrix.sdpa_bfloat_16x16x16`](matrix/sdpa_bfloat_16x16x16.md) |
+| `sdpa_verify_half_16x16x16` | `module` | [`smll_be_vk.matrix.sdpa_verify_half_16x16x16`](matrix/sdpa_verify_half_16x16x16.md) |
+| `sdpa_verify_bfloat_16x16x16` | `module` | [`smll_be_vk.matrix.sdpa_verify_bfloat_16x16x16`](matrix/sdpa_verify_bfloat_16x16x16.md) |
 | `sdpa_grad_half_16x16x16` | `module` | [`smll_be_vk.matrix.sdpa_grad_half_16x16x16`](matrix/sdpa_grad_half_16x16x16.md) |
 | `sdpa_grad_bfloat_16x16x16` | `module` | [`smll_be_vk.matrix.sdpa_grad_bfloat_16x16x16`](matrix/sdpa_grad_bfloat_16x16x16.md) |
 | `sdpa_grad_half_bias_16x16x16` | `module` | [`smll_be_vk.matrix.sdpa_grad_half_bias_16x16x16`](matrix/sdpa_grad_half_bias_16x16x16.md) |
@@ -74,6 +77,7 @@ Version 0.22.4.
 | [`sdpa_grad_packed`](sdpa_grad_packed.md) | Vulkan 1.1 packed causal backward SDPA compute shaders for head depths up to 64 |
 | [`sdpa_grad_tile`](sdpa_grad_tile.md) | shared 64x32 register-tiled backward SDPA helpers and kernels for head depths up to 64 |
 | [`sdpa_tile64`](sdpa_tile64.md) | Vulkan 1.1 FlashAttention-2 tiled SDPA for head depths up to 64 (40 KiB SMEM, vectorized LDS.128) |
+| [`sdpa_verify`](sdpa_verify.md) | Vulkan 1.1 shared-KV multi-row speculative verification SDPA kernels |
 | [`select`](select.md) | rowwise argmax and top-k selection with one workgroup of 256 invocations per row or split part |
 | [`settle`](settle.md) | reduce split-K partial sums left in scratch in single and store the outputs |
 | [`softmax`](softmax.md) | rows of probabilities and their gradient |

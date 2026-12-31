@@ -22,4 +22,7 @@
 | [`sdpa_grad_half_bias_16x16x16`](sdpa_grad_half_bias_16x16x16.md) | cooperative-matrix 16x16x16 biased backward FlashAttention-2 shader in binary16 |
 | [`sdpa_grad_half_packed_16x16x16`](sdpa_grad_half_packed_16x16x16.md) | cooperative-matrix 16x16x16 packed causal backward FlashAttention-2 shader in binary16 |
 | [`sdpa_half_16x16x16`](sdpa_half_16x16x16.md) | cooperative-matrix 16x16x16 FlashAttention-2 shader in binary16 |
+| [`sdpa_verify_bfloat_16x16x16`](sdpa_verify_bfloat_16x16x16.md) | cooperative-matrix 16x16x16 speculative verification SDPA shader in bfloat16 |
+| [`sdpa_verify_block`](sdpa_verify_block.md) | Vulkan 1.3 cooperative-matrix 16x16x16 speculative verification SDPA kernel for 16-bit Q, K, and V |
+| [`sdpa_verify_half_16x16x16`](sdpa_verify_half_16x16x16.md) | cooperative-matrix 16x16x16 speculative verification SDPA shader in binary16 |
 
