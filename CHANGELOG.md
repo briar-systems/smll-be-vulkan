@@ -9,6 +9,20 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-31
+
+### Added
+
+- Fused speculative verification SDPA kernels (`verify_64` and `verify_128` for Vulkan 1.1, and cooperative-matrix 16x16x16 `q16` and `q32` kernels for `half` and `bfloat` on Vulkan 1.3) cover `3 <= rows <= 16`, `group >= 2`, causal offsets, additive bias, optional `save_lse`, and affine blending, with wide heads (`depth` or `width` above 64) gated to `group * rows <= 32`. On an RTX 2080 SUPER, latency improved 1.07x to 3.12x across all 36 `d = 64` cases and 1.08x to 3.12x across all 18 `rows = 4` cases ([#135](https://github.com/briar-systems/smll-be-vulkan/issues/135)).
+
+### Changed
+
+- Vectorized aligned `half` and `bfloat` K and V loads in dedicated `decode_16_64` and `decode_16_128` compute entry points using 128-bit `u32x4` reads and `UnpackHalf2x16`, and optimized `decode_combine` with shared-memory `(m, l)` staging and paired 16-bit stores. On an RTX 2080 SUPER (`rows = 1..2`), `half` and `bfloat` decode sped up across all 72 measured cases by 1.03x to 5.79x (up to 4.59x at `d = 128, g = 4, k = 4096, r = 2`), with `single` unchanged ([#136](https://github.com/briar-systems/smll-be-vulkan/issues/136)).
+
+### Fixed
+
+- Mach can now resolve smll-be-vulkan with SMLL 0.26.x. Versions 0.21.x through 0.25.x remain supported.
+
 ## [0.22.4] - 2026-12-31
 
 ### Fixed
