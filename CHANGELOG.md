@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.24.1] - 2027-01-01
+
+### Fixed
+
+- Mach can now resolve smll-be-vulkan with SMLL 0.28.x. Versions 0.25.x through 0.27.x remain supported. Only the dependency range changed.
+
 ## [0.24.0] - 2026-12-31
 
 ### Added
