@@ -9,6 +9,17 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-31
+
+### Added
+
+- Opt-in external POSIX FD interop (`Config.exportable`, `interop.alloc_exportable`, `export_memory_fd`, `import_memory_fd`, `export_semaphore_fd`, `import_semaphore_fd`, `release_to_external`, `acquire_from_external`, `pin_buffer`, `unpin_buffer`, `quarantine_pin`, `quarantine_external`, `reclaim_quarantine`) built on `mach-vk` `^0.15.0` with dedicated `VkDeviceMemory` allocations and timeout quarantine safety ([#128](https://github.com/briar-systems/smll-be-vulkan/issues/128), [#145](https://github.com/briar-systems/smll-be-vulkan/pull/145)).
+- In-process single-host Vulkan P2P transport (`p2p.Fabric`, `p2p.Mode`) implementing `smll.dist.Group` (`all_reduce`, `all_gather`, `reduce_scatter`, `broadcast`, `send`, `recv`) with pure Vulkan 1.1 `p2p_reduce` compute shaders, lazy opaque-FD probing, `VK_QUEUE_FAMILY_EXTERNAL` handoffs, automatic host-staging fallback, and quarantine-safe teardown ([#143](https://github.com/briar-systems/smll-be-vulkan/issues/143), [#146](https://github.com/briar-systems/smll-be-vulkan/pull/146)).
+
+### Changed
+
+- Expanded SMLL dependency range to `>=0.25.0, <0.28.0` (supporting SMLL `0.25.x`, `0.26.x`, and `0.27.x`), pinned `smll` to `v0.27.0`, and bumped `mach-vk` to `^0.15.0`.
+
 ## [0.23.1] - 2026-12-31
 
 ### Fixed
