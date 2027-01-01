@@ -1,0 +1,683 @@
+# pure Vulkan 1.1 compute shader for peer-to-peer collective reductions
+#
+# executes in three phases (init for rank 0, fold for ranks 1..world-1, finish
+# writing packed output) with zero Float64, Int64, or Float16 SPIR-V extensions.
+# single sum/mean uses software IEEE-754 binary64 (lo, hi) words, int32
+# sum/mean uses software signed 64-bit (lo, hi) words with one-shot clamping on
+# sum and sign-magnitude truncation toward zero on mean, and half/bfloat use
+# exact bit-level widening, f32 accumulation, and RNE packing with race-free
+# two-element word writes in finish
+
+rec Words {
+    values: []u32;
+}
+
+rec Push {
+    count:           u32;
+    op:              u32;
+    dtype:           u32;
+    phase:           u32;
+    world:           u32;
+    in_elem_offset:  u32;
+    out_elem_offset: u32;
+}
+
+#[gpu.storage(0, 0, "readonly")]
+var peer: Words;
+#[gpu.storage(0, 1)]
+var acc:  Words;
+#[gpu.storage(0, 2, "writeonly")]
+var out:  Words;
+#[gpu.push]
+var p:    Push;
+#[gpu.builtin("global_invocation")]
+var gid:  u32x3;
+
+val OP_SUM:  u32 = 0;
+val OP_MEAN: u32 = 1;
+val OP_MIN:  u32 = 2;
+val OP_MAX:  u32 = 3;
+
+val DTYPE_SINGLE: u32 = 0;
+val DTYPE_HALF:   u32 = 1;
+val DTYPE_BFLOAT: u32 = 2;
+val DTYPE_INT32:  u32 = 3;
+
+val PHASE_INIT:   u32 = 0;
+val PHASE_FOLD:   u32 = 1;
+val PHASE_FINISH: u32 = 2;
+
+val F32_SIGN: u32 = 0x80000000;
+val F32_EXP:  u32 = 0x7f800000;
+val F32_MANT: u32 = 0x007fffff;
+val F32_QNAN: u32 = 0x7fc00000;
+
+val F64_SIGN: u32 = 0x80000000;
+val F64_INF:  u32 = 0x7ff00000;
+val F64_QNAN: u32 = 0x7ff80000;
+val F64_MANT: u32 = 0x000fffff;
+val F64_HID:  u32 = 0x00100000;
+
+val F16_SIGN:  u32 = 0x8000;
+val F16_INF:   u32 = 0x7c00;
+val F16_QUIET: u32 = 0x0200;
+val F16_MASK:  u32 = 0xffff;
+
+val BF16_HALF:  u32 = 0x7fff;
+val BF16_QUIET: u32 = 0x0040;
+
+val I32_MAX_U32: u32 = 0x7fffffff;
+val I32_MIN_U32: u32 = 0x80000000;
+
+rec U64 {
+    lo: u32;
+    hi: u32;
+}
+
+fun u64_is_zero(a: U64) u1 {
+    ret a.lo == 0 && a.hi == 0;
+}
+
+fun u64_add(a: U64, b: U64) U64 {
+    val lo: u32 = a.lo + b.lo;
+    var c:  u32 = 0;
+    if (lo < a.lo) { c = 1; }
+    ret U64{lo: lo, hi: a.hi + b.hi + c};
+}
+
+fun u64_sub(a: U64, b: U64) U64 {
+    var br: u32 = 0;
+    if (a.lo < b.lo) { br = 1; }
+    ret U64{lo: a.lo - b.lo, hi: a.hi - b.hi - br};
+}
+
+fun u64_shl(a: U64, s: u32) U64 {
+    if (s == 0)  { ret a; }
+    if (s >= 64) { ret U64{lo: 0, hi: 0}; }
+    if (s == 32) { ret U64{lo: 0, hi: a.lo}; }
+    if (s > 32)  { ret U64{lo: 0, hi: a.lo << (s - 32)}; }
+    ret U64{lo: a.lo << s, hi: (a.hi << s) | (a.lo >> (32 - s))};
+}
+
+fun u64_shr(a: U64, s: u32) U64 {
+    if (s == 0)  { ret a; }
+    if (s >= 64) { ret U64{lo: 0, hi: 0}; }
+    if (s == 32) { ret U64{lo: a.hi, hi: 0}; }
+    if (s > 32)  { ret U64{lo: a.hi >> (s - 32), hi: 0}; }
+    ret U64{lo: (a.lo >> s) | (a.hi << (32 - s)), hi: a.hi >> s};
+}
+
+fun u64_shr_jam(a: U64, s: u32) U64 {
+    if (s == 0) { ret a; }
+    if (s >= 64) {
+        if (u64_is_zero(a)) { ret U64{lo: 0, hi: 0}; }
+        ret U64{lo: 1, hi: 0};
+    }
+    if (s == 32) {
+        var st: u32 = 0;
+        if (a.lo != 0) { st = 1; }
+        ret U64{lo: a.hi | st, hi: 0};
+    }
+    if (s > 32) {
+        val sh:   u32 = s - 32;
+        val mask: u32 = (1u32 << sh) - 1;
+        var st:   u32 = 0;
+        if (a.lo != 0 || (a.hi & mask) != 0) { st = 1; }
+        ret U64{lo: (a.hi >> sh) | st, hi: 0};
+    }
+    val mask: u32 = (1u32 << s) - 1;
+    var st:   u32 = 0;
+    if ((a.lo & mask) != 0) { st = 1; }
+    ret U64{lo: ((a.lo >> s) | (a.hi << (32 - s))) | st, hi: a.hi >> s};
+}
+
+fun clz32(x: u32) u32 {
+    if (x == 0) { ret 32; }
+    var v: u32 = x;
+    var n: u32 = 0;
+    if ((v & 0xffff0000u32) == 0) {
+        n = n + 16;
+        v = v << 16;
+    }
+    if ((v & 0xff000000u32) == 0) {
+        n = n + 8;
+        v = v << 8;
+    }
+    if ((v & 0xf0000000u32) == 0) {
+        n = n + 4;
+        v = v << 4;
+    }
+    if ((v & 0xc0000000u32) == 0) {
+        n = n + 2;
+        v = v << 2;
+    }
+    if ((v & 0x80000000u32) == 0) { n = n + 1; }
+    ret n;
+}
+
+fun u64_clz(a: U64) u32 {
+    if (a.hi != 0) { ret clz32(a.hi); }
+    ret 32 + clz32(a.lo);
+}
+
+fun f32_is_nan_bits(b: u32) u1 {
+    ret (b & 0x7fffffffu32) > F32_EXP;
+}
+
+# monotonic unsigned key matching IEEE-754 order for non-NaN f32 values (-0.0 < +0.0)
+fun f32_order_key(b: u32) u32 {
+    if ((b & F32_SIGN) != 0) { ret ~b; }
+    ret b | F32_SIGN;
+}
+
+fun min_f32_bits(a: u32, b: u32) u32 {
+    if (f32_is_nan_bits(a) || f32_is_nan_bits(b)) { ret F32_QNAN; }
+    if (f32_order_key(a) <= f32_order_key(b))     { ret a; }
+    ret b;
+}
+
+fun max_f32_bits(a: u32, b: u32) u32 {
+    if (f32_is_nan_bits(a) || f32_is_nan_bits(b)) { ret F32_QNAN; }
+    if (f32_order_key(a) >= f32_order_key(b))     { ret a; }
+    ret b;
+}
+
+# exact bit-level binary16 to binary32 conversion without subnormal FTZ
+fun f16_to_f32_bits(h: u32) u32 {
+    val sign: u32 = (h & F16_SIGN) << 16;
+    val exp:  u32 = (h >> 10) & 0x1fu32;
+    val mant: u32 = h & 0x3ffu32;
+    if (exp == 0x1fu32) {
+        if (mant != 0) { ret sign | F32_EXP | (mant << 13); }
+        ret sign | F32_EXP;
+    }
+    if (exp == 0) {
+        if (mant == 0) { ret sign; }
+        var m: u32 = mant;
+        var e: u32 = 113;
+        for ((m & 0x400u32) == 0) {
+            m = m << 1;
+            e = e - 1;
+        }
+        ret sign | (e << 23) | ((m & 0x3ffu32) << 13);
+    }
+    ret sign | ((exp + 112) << 23) | (mant << 13);
+}
+
+fun round_shift_u32(v: u32, n: u32) u32 {
+    val q:    u32 = v >> n;
+    val rest: u32 = v & ((1u32 << n) - 1);
+    val half: u32 = 1u32 << (n - 1);
+    if (rest > half || (rest == half && (q & 1u32) != 0)) { ret q + 1; }
+    ret q;
+}
+
+# exact IEEE-754 RNE binary32 to binary16 conversion matching operand.mach
+fun f32_to_f16_bits(bits: u32) u32 {
+    val sign: u32 = (bits >> 16) & F16_SIGN;
+    val exp:  u32 = (bits >> 23) & 0xffu32;
+    val mant: u32 = bits & F32_MANT;
+    if (exp == 0xffu32) {
+        if (mant != 0) { ret sign | F16_INF | F16_QUIET | (mant >> 13); }
+        ret sign | F16_INF;
+    }
+    if (exp >= 143) { ret sign | F16_INF; }
+    if (exp >= 113) { ret sign | round_shift_u32(((exp - 112) << 23) | mant, 13); }
+    val n: u32 = 126 - exp;
+    if (exp == 0 || n >= 25) { ret sign; }
+    ret sign | round_shift_u32(mant | 0x00800000u32, n);
+}
+
+# exact bfloat16 to binary32 widening
+fun bf16_to_f32_bits(b: u32) u32 {
+    ret (b & F16_MASK) << 16;
+}
+
+# exact IEEE-754 RNE binary32 to bfloat16 matching smll.dist.rendezvous f32_to_bfloat
+fun f32_to_bf16_bits(bits: u32) u32 {
+    if ((bits & F32_EXP) == F32_EXP && (bits & F32_MANT) != 0) {
+        ret ((bits >> 16) | BF16_QUIET) & F16_MASK;
+    }
+    val bias: u32 = BF16_HALF + ((bits >> 16) & 1u32);
+    ret ((bits + bias) >> 16) & F16_MASK;
+}
+
+# exact IEEE-754 binary32 to software binary64 conversion
+fun f32_to_f64(bits: u32) U64 {
+    val sign: u32 = bits & F32_SIGN;
+    val exp:  u32 = (bits >> 23) & 0xffu32;
+    val mant: u32 = bits & F32_MANT;
+    if (exp == 0xffu32) {
+        if (mant != 0) { ret U64{lo: mant << 29, hi: sign | F64_QNAN | (mant >> 3)}; }
+        ret U64{lo: 0, hi: sign | F64_INF};
+    }
+    if (exp == 0) {
+        if (mant == 0) { ret U64{lo: 0, hi: sign}; }
+        var m: u32 = mant;
+        var e: u32 = 897;
+        for ((m & 0x00800000u32) == 0) {
+            m = m << 1;
+            e = e - 1;
+        }
+        val nm: u32 = m & F32_MANT;
+        ret U64{lo: nm << 29, hi: sign | (e << 20) | (nm >> 3)};
+    }
+    val e: u32 = exp + 896;
+    ret U64{lo: mant << 29, hi: sign | (e << 20) | (mant >> 3)};
+}
+
+fun f64_is_nan(a: U64) u1 {
+    val exp:  u32 = (a.hi >> 20) & 0x7ffu32;
+    val mant: u32 = (a.hi & F64_MANT) | a.lo;
+    ret exp == 0x7ffu32 && mant != 0;
+}
+
+# round and pack a 56-bit significand (bit 55 hidden 1 when normal, 3 GRS bits at bottom)
+fun f64_round_pack(sign: u32, exp_in: u32, sig_in: U64) U64 {
+    var exp: u32 = exp_in;
+    var sig: U64 = sig_in;
+    val rem: u32 = sig.lo & 7u32;
+    var q:   U64 = u64_shr(sig, 3);
+    if (rem > 4 || (rem == 4 && (q.lo & 1u32) != 0)) {
+        q = u64_add(q, U64{lo: 1, hi: 0});
+    }
+    if (exp == 1 && (sig.hi & 0x00800000u32) == 0) {
+        if ((q.hi & F64_HID) != 0) { ret U64{lo: 0, hi: sign | F64_HID}; }
+        ret U64{lo: q.lo, hi: sign | (q.hi & F64_MANT)};
+    }
+    if ((q.hi & 0x00200000u32) != 0) {
+        q   = u64_shr(q, 1);
+        exp = exp + 1;
+    }
+    if (exp >= 0x7ffu32) { ret U64{lo: 0, hi: sign | F64_INF}; }
+    ret U64{lo: q.lo, hi: sign | (exp << 20) | (q.hi & F64_MANT)};
+}
+
+# exact IEEE-754 RNE software binary64 addition
+fun f64_add(a_in: U64, b_in: U64) U64 {
+    val ea_raw: u32 = (a_in.hi >> 20) & 0x7ffu32;
+    val eb_raw: u32 = (b_in.hi >> 20) & 0x7ffu32;
+    if (ea_raw == 0x7ffu32 || eb_raw == 0x7ffu32) {
+        if (f64_is_nan(a_in)) { ret U64{lo: a_in.lo, hi: a_in.hi | F64_QNAN}; }
+        if (f64_is_nan(b_in)) { ret U64{lo: b_in.lo, hi: b_in.hi | F64_QNAN}; }
+        if (ea_raw == 0x7ffu32 && eb_raw == 0x7ffu32) {
+            if ((a_in.hi & F64_SIGN) != (b_in.hi & F64_SIGN)) { ret U64{lo: 0, hi: F64_QNAN}; }
+            ret a_in;
+        }
+        if (ea_raw == 0x7ffu32) { ret a_in; }
+        ret b_in;
+    }
+
+    var a:      U64 = a_in;
+    var b:      U64 = b_in;
+    val ma_mag: u32 = a.hi & 0x7fffffffu32;
+    val mb_mag: u32 = b.hi & 0x7fffffffu32;
+    if (ma_mag < mb_mag || (ma_mag == mb_mag && a.lo < b.lo)) {
+        val tmp: U64 = a;
+        a = b;
+        b = tmp;
+    }
+
+    val sa: u32 = a.hi & F64_SIGN;
+    val sb: u32 = b.hi & F64_SIGN;
+    var ea: u32 = (a.hi >> 20) & 0x7ffu32;
+    var eb: u32 = (b.hi >> 20) & 0x7ffu32;
+    var ma: U64 = U64{lo: a.lo, hi: a.hi & F64_MANT};
+    var mb: U64 = U64{lo: b.lo, hi: b.hi & F64_MANT};
+
+    if (ea == 0) {
+        if (u64_is_zero(ma)) {
+            # both magnitudes are zero: -0 + -0 = -0, else +0
+            if (sa != 0 && sb != 0) { ret U64{lo: 0, hi: F64_SIGN}; }
+            ret U64{lo: 0, hi: 0};
+        }
+        ea = 1;
+        ma = u64_shl(ma, 3);
+    }
+    or {
+        ma = u64_shl(U64{lo: ma.lo, hi: ma.hi | F64_HID}, 3);
+    }
+
+    if (eb == 0) {
+        eb = 1;
+        mb = u64_shl(mb, 3);
+    }
+    or {
+        mb = u64_shl(U64{lo: mb.lo, hi: mb.hi | F64_HID}, 3);
+    }
+
+    mb = u64_shr_jam(mb, ea - eb);
+
+    if (sa == sb) {
+        var sig: U64 = u64_add(ma, mb);
+        var exp: u32 = ea;
+        if ((sig.hi & 0x01000000u32) != 0) {
+            sig = u64_shr_jam(sig, 1);
+            exp = exp + 1;
+        }
+        ret f64_round_pack(sa, exp, sig);
+    }
+
+    var sig: U64 = u64_sub(ma, mb);
+    if (u64_is_zero(sig)) { ret U64{lo: 0, hi: 0}; }
+    var exp: u32 = ea;
+    val lz:  u32 = u64_clz(sig);
+    if (lz > 8) {
+        var shift: u32 = lz - 8;
+        if (shift >= exp) { shift = exp - 1; }
+        sig = u64_shl(sig, shift);
+        exp = exp - shift;
+    }
+    ret f64_round_pack(sa, exp, sig);
+}
+
+# one restoring division step for (2 * rem + bit) vs d, safe up to d = 0xffffffff
+fun div_step(rem_ptr: *u32, bit: u32, d: u32) u32 {
+    val r:    u32 = @rem_ptr;
+    val r_hi: u32 = r >> 31;
+    val r_lo: u32 = (r << 1) | bit;
+    if (r_hi != 0 || r_lo >= d) {
+        @rem_ptr = r_lo - d;
+        ret 1;
+    }
+    @rem_ptr = r_lo;
+    ret 0;
+}
+
+# exact IEEE-754 RNE software binary64 division by positive integer d
+fun f64_div_u32(a: U64, d: u32) U64 {
+    val sa: u32 = a.hi & F64_SIGN;
+    val ea: u32 = (a.hi >> 20) & 0x7ffu32;
+    var ma: U64 = U64{lo: a.lo, hi: a.hi & F64_MANT};
+    if (ea == 0x7ffu32) {
+        if (!u64_is_zero(ma)) { ret U64{lo: a.lo, hi: a.hi | F64_QNAN}; }
+        ret a;
+    }
+    if (ea == 0 && u64_is_zero(ma)) { ret a; }
+    if (d <= 1)                     { ret a; }
+
+    var exp: i32 = ea::i32;
+    if (ea == 0) {
+        val lz:    u32 = u64_clz(ma);
+        val shift: u32 = lz - 11;
+        ma  = u64_shl(ma, shift);
+        exp = 1 - shift::i32;
+    }
+    or {
+        ma.hi = ma.hi | F64_HID;
+    }
+
+    var rem:     u32 = 0;
+    var pos:     i32 = 52;
+    var started: u1  = 0;
+    var qexp:    i32 = exp;
+    var q:       U64 = U64{lo: 0, hi: 0};
+    var count:   u32 = 0;
+
+    for (count < 54) {
+        var bit: u32 = 0;
+        if (pos >= 32) {
+            bit = (ma.hi >> (pos - 32)::u32) & 1u32;
+        }
+        or (pos >= 0) {
+            bit = (ma.lo >> pos::u32) & 1u32;
+        }
+        pos = pos - 1;
+
+        val qb: u32 = div_step(?rem, bit, d);
+        if (!started) {
+            if (qb != 0) {
+                started = 1;
+                q       = U64{lo: 1, hi: 0};
+                count   = 1;
+            }
+            or {
+                qexp = qexp - 1;
+            }
+        }
+        or {
+            q     = u64_shl(q, 1);
+            q.lo  = q.lo | qb;
+            count = count + 1;
+        }
+    }
+
+    # q now holds 54 bits: top 53 are significand, bit 0 is guard/round bit
+    var sticky: u32 = 0;
+    if (rem != 0) { sticky = 1; }
+    var sig: U64 = u64_shl(q, 2);
+    sig.lo = sig.lo | sticky;
+
+    if (qexp <= 0) {
+        val sh: u32 = (1 - qexp)::u32;
+        sig  = u64_shr_jam(sig, sh);
+        qexp = 1;
+    }
+    if (qexp >= 0x7ff) { ret U64{lo: 0, hi: sa | F64_INF}; }
+    ret f64_round_pack(sa, qexp::u32, sig);
+}
+
+# exact IEEE-754 RNE software binary64 to binary32 conversion
+fun f64_to_f32_bits(a: U64) u32 {
+    val sa: u32 = a.hi & F64_SIGN;
+    val ea: u32 = (a.hi >> 20) & 0x7ffu32;
+    val ma: U64 = U64{lo: a.lo, hi: a.hi & F64_MANT};
+    if (ea == 0x7ffu32) {
+        if (!u64_is_zero(ma)) { ret sa | F32_QNAN | ((ma.hi & F64_MANT) << 3) | (ma.lo >> 29); }
+        ret sa | F32_EXP;
+    }
+    if (ea == 0 && u64_is_zero(ma)) { ret sa; }
+    if (ea >= 1151)                 { ret sa | F32_EXP; }
+    if (ea < 873)                   { ret sa; }
+
+    var f32_exp: i32 = ea::i32 - 896;
+    var sig:     U64 = U64{lo: ma.lo, hi: ma.hi | F64_HID};
+    if (f32_exp <= 0) {
+        sig     = u64_shr_jam(sig, (1 - f32_exp)::u32);
+        f32_exp = 0;
+    }
+
+    var q:        u32 = (sig.hi << 3) | (sig.lo >> 29);
+    val half_bit: u32 = (sig.lo >> 28) & 1u32;
+    val sticky:   u32 = ((sig.lo & 0x0fffffffu32) != 0)::u32;
+    if (half_bit != 0 && (sticky != 0 || (q & 1u32) != 0)) {
+        q = q + 1;
+        if ((q & 0x01000000u32) != 0) {
+            q       = q >> 1;
+            f32_exp = f32_exp + 1;
+        }
+    }
+    if (f32_exp >= 255) { ret sa | F32_EXP; }
+    if (f32_exp == 0)   { ret sa | (q & F32_MANT); }
+    ret sa | (f32_exp::u32 << 23) | (q & F32_MANT);
+}
+
+# software signed 64-bit addition
+fun i64_add_i32(a: U64, v: i32) U64 {
+    val v_lo: u32 = v:~u32;
+    var v_hi: u32 = 0;
+    if (v < 0) { v_hi = 0xffffffffu32; }
+    ret u64_add(a, U64{lo: v_lo, hi: v_hi});
+}
+
+# clamp signed 64-bit (lo, hi) to [INT32_MIN, INT32_MAX]
+fun i64_clamp_i32_bits(a: U64) u32 {
+    val shi: i32 = a.hi:~i32;
+    if (shi > 0 || (shi == 0 && a.lo > I32_MAX_U32))   { ret I32_MAX_U32; }
+    if (shi < -1 || (shi == -1 && a.lo < I32_MIN_U32)) { ret I32_MIN_U32; }
+    ret a.lo;
+}
+
+# exact sign-magnitude signed 64-bit division by positive u32 truncating toward zero
+fun i64_div_u32_bits(a: U64, d: u32) u32 {
+    if (d <= 1) { ret a.lo; }
+    val neg: u1  = (a.hi & F64_SIGN) != 0;
+    var mag: U64 = a;
+    if (neg) {
+        val lo: u32 = (~a.lo) + 1;
+        var c:  u32 = 0;
+        if (lo == 0) { c = 1; }
+        mag = U64{lo: lo, hi: (~a.hi) + c};
+    }
+
+    var rem:  u32 = mag.hi % d;
+    var q_lo: u32 = 0;
+    var i:    u32 = 32;
+    for (i > 0) {
+        i = i - 1;
+        val bit: u32 = (mag.lo >> i) & 1u32;
+        val qb:  u32 = div_step(?rem, bit, d);
+        q_lo = (q_lo << 1) | qb;
+    }
+
+    if (neg) { ret 0u32 - q_lo; }
+    ret q_lo;
+}
+
+fun read_elem16(elem_idx: u32) u32 {
+    val w: u32 = peer.values[elem_idx >> 1];
+    if ((elem_idx & 1u32) == 0) { ret w & F16_MASK; }
+    ret (w >> 16) & F16_MASK;
+}
+
+fun finish_half_or_bfloat(word_idx: u32) {
+    val e0: u32 = word_idx * 2;
+    if (e0 >= p.count) { ret; }
+
+    val is_mean:   u1  = p.op == OP_MEAN;
+    val is_bfloat: u1  = p.dtype == DTYPE_BFLOAT;
+    val wf:        f32 = p.world::f32;
+
+    var v0: u32 = acc.values[e0];
+    if (is_mean && p.world > 1 && !f32_is_nan_bits(v0)) { v0 = (v0:~f32 / wf):~u32; }
+    var lo: u32 = 0;
+    if (is_bfloat) { lo = f32_to_bf16_bits(v0); }
+    or             { lo = f32_to_f16_bits(v0); }
+
+    var hi: u32 = 0;
+    val e1: u32 = e0 + 1;
+    if (e1 < p.count) {
+        var v1: u32 = acc.values[e1];
+        if (is_mean && p.world > 1 && !f32_is_nan_bits(v1)) { v1 = (v1:~f32 / wf):~u32; }
+        if (is_bfloat)                                      { hi = f32_to_bf16_bits(v1); }
+        or                                                  { hi = f32_to_f16_bits(v1); }
+    }
+
+    out.values[(p.out_elem_offset >> 1) + word_idx] = lo | (hi << 16);
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(64, 1, 1)]
+fun main() {
+    val i: u32 = gid[0];
+
+    if (p.phase == PHASE_FINISH && (p.dtype == DTYPE_HALF || p.dtype == DTYPE_BFLOAT)) {
+        finish_half_or_bfloat(i);
+        ret;
+    }
+
+    if (i >= p.count) { ret; }
+    val in_idx:  u32 = p.in_elem_offset + i;
+    val out_idx: u32 = p.out_elem_offset + i;
+
+    if (p.dtype == DTYPE_SINGLE) {
+        if (p.op == OP_SUM || p.op == OP_MEAN) {
+            if (p.phase == PHASE_INIT) {
+                val v: U64 = f32_to_f64(peer.values[in_idx]);
+                acc.values[i * 2]     = v.lo;
+                acc.values[i * 2 + 1] = v.hi;
+            }
+            or (p.phase == PHASE_FOLD) {
+                val cur: U64 = U64{lo: acc.values[i * 2], hi: acc.values[i * 2 + 1]};
+                val v:   U64 = f32_to_f64(peer.values[in_idx]);
+                val sum: U64 = f64_add(cur, v);
+                acc.values[i * 2]     = sum.lo;
+                acc.values[i * 2 + 1] = sum.hi;
+            }
+            or {
+                var cur: U64 = U64{lo: acc.values[i * 2], hi: acc.values[i * 2 + 1]};
+                if (p.op == OP_MEAN) { cur = f64_div_u32(cur, p.world); }
+                out.values[out_idx] = f64_to_f32_bits(cur);
+            }
+        }
+        or {
+            if (p.phase == PHASE_INIT) {
+                val v: u32 = peer.values[in_idx];
+                if (p.op == OP_MIN) { acc.values[i] = min_f32_bits(v, v); }
+                or                  { acc.values[i] = max_f32_bits(v, v); }
+            }
+            or (p.phase == PHASE_FOLD) {
+                val cur: u32 = acc.values[i];
+                val v:   u32 = peer.values[in_idx];
+                if (p.op == OP_MIN) { acc.values[i] = min_f32_bits(cur, v); }
+                or                  { acc.values[i] = max_f32_bits(cur, v); }
+            }
+            or {
+                out.values[out_idx] = acc.values[i];
+            }
+        }
+        ret;
+    }
+
+    if (p.dtype == DTYPE_INT32) {
+        if (p.op == OP_SUM || p.op == OP_MEAN) {
+            if (p.phase == PHASE_INIT) {
+                val v:  i32 = peer.values[in_idx]:~i32;
+                var hi: u32 = 0;
+                if (v < 0) { hi = 0xffffffffu32; }
+                acc.values[i * 2]     = v:~u32;
+                acc.values[i * 2 + 1] = hi;
+            }
+            or (p.phase == PHASE_FOLD) {
+                val cur: U64 = U64{lo: acc.values[i * 2], hi: acc.values[i * 2 + 1]};
+                val sum: U64 = i64_add_i32(cur, peer.values[in_idx]:~i32);
+                acc.values[i * 2]     = sum.lo;
+                acc.values[i * 2 + 1] = sum.hi;
+            }
+            or {
+                val cur: U64 = U64{lo: acc.values[i * 2], hi: acc.values[i * 2 + 1]};
+                if (p.op == OP_MEAN) { out.values[out_idx] = i64_div_u32_bits(cur, p.world); }
+                or                   { out.values[out_idx] = i64_clamp_i32_bits(cur); }
+            }
+        }
+        or {
+            if (p.phase == PHASE_INIT) {
+                acc.values[i] = peer.values[in_idx];
+            }
+            or (p.phase == PHASE_FOLD) {
+                val cur: i32 = acc.values[i]:~i32;
+                val v:   i32 = peer.values[in_idx]:~i32;
+                if (p.op == OP_MIN) {
+                    if (v < cur) { acc.values[i] = v:~u32; }
+                }
+                or {
+                    if (v > cur) { acc.values[i] = v:~u32; }
+                }
+            }
+            or {
+                out.values[out_idx] = acc.values[i];
+            }
+        }
+        ret;
+    }
+
+    # half and bfloat init/fold accumulate in f32 words
+    val raw: u32 = read_elem16(in_idx);
+    var v:   u32 = 0;
+    if (p.dtype == DTYPE_HALF) { v = f16_to_f32_bits(raw); }
+    or                         { v = bf16_to_f32_bits(raw); }
+
+    if (p.phase == PHASE_INIT) {
+        if (p.op == OP_MIN) { acc.values[i] = min_f32_bits(v, v); }
+        or (p.op == OP_MAX) { acc.values[i] = max_f32_bits(v, v); }
+        or                  { acc.values[i] = v; }
+    }
+    or {
+        val cur: u32 = acc.values[i];
+        if (p.op == OP_MIN)       { acc.values[i] = min_f32_bits(cur, v); }
+        or (p.op == OP_MAX)       { acc.values[i] = max_f32_bits(cur, v); }
+        or (f32_is_nan_bits(cur)) { acc.values[i] = cur | 0x00400000u32; }
+        or (f32_is_nan_bits(v))   { acc.values[i] = v | 0x00400000u32; }
+        or                        { acc.values[i] = (cur:~f32 + v:~f32):~u32; }
+    }
+}

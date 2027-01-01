@@ -1,0 +1,3775 @@
+# in-process single-host Vulkan peer-to-peer transport implementing smll.dist.Group
+#
+# coordinates world ranks inside one process over exportable Vulkan devices
+# using opaque-FD buffer and timeline-semaphore handoff with strict one-to-one
+# VK_QUEUE_FAMILY_EXTERNAL ownership transfers and the pure Vulkan 1.1
+# p2p_reduce shader. falls back transparently to host-staged collectives and
+# point-to-point transfers matching smll.dist.rendezvous bit-for-bit whenever
+# any participating device is non-exportable or peer FD import fails. designed
+# so multi-process bootstrap (#144) can reuse p2p.math, p2p.pipeline, the peer
+# handle table, GPU execution engine, and timeout quarantine directly
+
+use B:   smll.backend;
+use D:   smll.dist;
+use T:   smll.tensor;
+use Dev: smll_be_vk.device;
+use I:   smll_be_vk.interop;
+use PM:  smll_be_vk.p2p.math;
+use PP:  smll_be_vk.p2p.pipeline;
+use A:   std.allocator;
+use std.chrono.duration;
+use clock: std.chrono.time;
+use std.memory;
+use std.sync.condition;
+use std.sync.condition.Condition;
+use std.sync.mutex;
+use std.sync.mutex.Mutex;
+use std.system.os;
+use std.types.result.res;
+use std.types.size.usize;
+use vk.lib.vk;
+
+#[testing]
+use std.allocator.testing;
+#[testing]
+use std.sync.thread;
+#[testing]
+use std.types.error.err;
+
+# default chunk size in bytes for GPU and host-staged collective and P2P transfers
+pub val COMM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+# transport mode selected lazily on the first collective or full-world P2P setup
+# ---
+# pending:     no full-world transport probe has completed yet
+# peer_gpu:    GPU-to-GPU opaque-FD transport with p2p_reduce is active
+# host_staged: transparent host-staged fallback matching smll.dist.rendezvous
+pub tag Mode: u8 {
+    pending;
+    peer_gpu;
+    host_staged;
+}
+
+val NSEC_PER_SEC:  i64   = 1000000000;
+val MAX_USIZE:     usize = ~(0::usize);
+val WAIT_SLICE_NS: u64   = 10000000;
+val MIN_SB_ALIGN:  usize = 256;
+
+val PHASE_IDLE:      u8 = 0;
+val PHASE_PREFLIGHT: u8 = 1;
+val PHASE_REDUCING:  u8 = 2;
+val PHASE_GPU_EXEC:  u8 = 3;
+val PHASE_WRITING:   u8 = 4;
+val PHASE_DONE:      u8 = 5;
+
+val OUTCOME_PENDING:  u8 = 0;
+val OUTCOME_OK:       u8 = 1;
+val OUTCOME_REJECTED: u8 = 2;
+val OUTCOME_FAULT:    u8 = 3;
+
+val OP_ALL_REDUCE:     u8 = 1;
+val OP_ALL_GATHER:     u8 = 2;
+val OP_REDUCE_SCATTER: u8 = 3;
+val OP_BROADCAST:      u8 = 4;
+
+val P2P_PHASE_IDLE:      u8 = 0;
+val P2P_PHASE_PREFLIGHT: u8 = 1;
+val P2P_PHASE_STREAMING: u8 = 2;
+val P2P_PHASE_UPLOADING: u8 = 3;
+val P2P_PHASE_GPU_EXEC:  u8 = 4;
+val P2P_PHASE_DONE:      u8 = 5;
+
+val DEADLINE_OK:        u8 = 0;
+val DEADLINE_EXPIRED:   u8 = 1;
+val DEADLINE_CLOCK_ERR: u8 = 2;
+
+# local and imported GPU handles owned by one rank for collective communication
+rec RankGpu {
+    pipe:             PP.Pipeline;
+    comm_buf:         I.ExternalBuffer;
+    acc_buf:          I.ExternalBuffer;
+    reduced_buf:      I.ExternalBuffer;
+    ring_buf:         I.ExternalBuffer;
+    ready_sem:        *I.ExternalSemaphore;
+    done_sem:         *I.ExternalSemaphore;
+    imp_comm_buf:     *I.ExternalBuffer;
+    imp_ready_sem:    *I.ExternalSemaphore;
+    imp_done_sem:     *I.ExternalSemaphore;
+    ring_ready_sem:   I.ExternalSemaphore;
+    ring_done_sem:    I.ExternalSemaphore;
+    imp_ring_buf:     I.ExternalBuffer;
+    imp_ring_ready:   I.ExternalSemaphore;
+    imp_ring_done:    I.ExternalSemaphore;
+    coll_send_val:    *u64;
+    coll_recv_val:    *u64;
+    ring_send_val:    u64;
+    ring_recv_val:    u64;
+    comm_quarantined: u1;
+    ring_quarantined: u1;
+    local_ready:      u1;
+    slot_stride:      usize;
+}
+
+# directed GPU P2P buffer and timeline semaphore handles for one (src_rank, dst_rank) pair
+rec P2PGpuPair {
+    attempted:       u1;
+    ready:           u1;
+    buf_bytes:       usize;
+    src_buf:         I.ExternalBuffer;
+    dst_imp_buf:     I.ExternalBuffer;
+    ready_sem:       I.ExternalSemaphore;
+    imp_ready_sem:   I.ExternalSemaphore;
+    done_sem:        I.ExternalSemaphore;
+    imp_done_sem:    I.ExternalSemaphore;
+    sem_val:         u64;
+    src_quarantined: u1;
+    dst_quarantined: u1;
+}
+
+rec RankSlot {
+    claimed:    u1;
+    active:     u1;
+    exportable: u1;
+    device:     *B.Device;
+    sb_align:   usize;
+    gpu:        RankGpu;
+}
+
+rec RankEntry {
+    entered:        u1;
+    op:             u8;
+    reduce_op:      u8;
+    root:           usize;
+    meta_valid:     u1;
+    src_dtype:      B.DType;
+    dst_dtype:      B.DType;
+    per_rank_count: usize;
+    local_error:    D.Error;
+    staged:         *u64;
+    staged_words:   usize;
+    wrote:          u1;
+    write_error:    u1;
+}
+
+rec Generation {
+    seq:            u64;
+    phase:          u8;
+    outcome:        u8;
+    fault_error:    D.Error;
+    retired:        u1;
+    writes_started: u1;
+    use_gpu:        u1;
+    op:             u8;
+    reduce_op:      u8;
+    root:           usize;
+    has_deadline:   u1;
+    deadline:       clock.Instant;
+    arrived:        usize;
+    completed:      usize;
+    bar_count:      usize;
+    bar_step:       u64;
+    refs:           usize;
+    result:         *u64;
+    entries:        *RankEntry;
+}
+
+rec P2PTransfer {
+    src_rank:         usize;
+    dst_rank:         usize;
+    seq:              u64;
+    phase:            u8;
+    outcome:          u8;
+    fault_error:      D.Error;
+    retired:          u1;
+    writes_started:   u1;
+    use_gpu:          u1;
+    has_deadline:     u1;
+    deadline:         clock.Instant;
+    sender_entered:   u1;
+    receiver_entered: u1;
+    sender_error:     D.Error;
+    receiver_error:   D.Error;
+    src_dtype:        B.DType;
+    dst_dtype:        B.DType;
+    src_count:        usize;
+    dst_count:        usize;
+    total_bytes:      usize;
+    staged_bytes:     usize;
+    recv_scratch:     *u64;
+    recv_words:       usize;
+    refs:             usize;
+}
+
+rec P2PCounter {
+    used:     u1;
+    src_rank: usize;
+    dst_rank: usize;
+    send_seq: u64;
+    recv_seq: u64;
+    next_seq: u64;
+}
+
+rec TensorDesc {
+    dtype: B.DType;
+    first: usize;
+    last:  usize;
+    bytes: usize;
+}
+
+# shared in-process Vulkan P2P fabric coordinating world ranks. keep its address stable until close succeeds
+# ---
+# alloc:           allocator owning rank tables, generations, P2P state, and staging buffers
+# world:           number of ranks coordinated by this fabric
+# chunk_bytes:     chunk byte size rounded up to a multiple of four
+# slot_stride:     common storage-buffer-aligned stride between per-peer comm_buf shards
+# mode:            current transport mode (pending, peer_gpu, or host_staged)
+# coll_probed:     nonzero once full-world collective FD export/import probing ran
+# ranks:           per-rank claim, device, and GPU handle table
+# entries:         backing per-generation entry matrix (2 * world)
+# gens:            double-buffered collective generations
+# next_seq:        sequence number assigned to the next collective
+# active_groups:   count of joined groups preventing close
+# lock:            mutex protecting all mutable fabric state
+# changed:         condition broadcast on phase, barrier, fault, and completion changes
+# initialized:     set once init succeeds
+# closed:          set on close or group departure
+# faulted:         sticky fatal-failure latch
+# fault_error:     first fatal error latched on the fabric
+# fault_seq:       sequence number at which fault_error occurred
+# p2p_pool:        world-sized pool of in-flight directed P2P transfers
+# p2p_gpu:         world * world matrix of lazy directed GPU P2P pair handles (nil when world == 1)
+# p2p_counters:    open-addressed table of directed (src_rank, dst_rank) sequence counters
+# p2p_counter_len: used slots in p2p_counters
+# p2p_counter_cap: total capacity of p2p_counters
+# active_p2p_refs: active caller references across p2p_pool preventing close
+# fault_is_p2p:    set when the first fatal fault originated from P2P
+# fault_src:       source rank of the faulting P2P transfer
+# fault_dst:       destination rank of the faulting P2P transfer
+pub rec Fabric {
+    alloc:           A.Allocator;
+    world:           usize;
+    chunk_bytes:     usize;
+    slot_stride:     usize;
+    mode:            Mode;
+    coll_probed:     u1;
+    ranks:           *RankSlot;
+    entries:         *RankEntry;
+    gens:            [2]Generation;
+    next_seq:        u64;
+    active_groups:   usize;
+    lock:            Mutex;
+    changed:         Condition;
+    initialized:     u1;
+    closed:          u1;
+    faulted:         u1;
+    fault_error:     D.Error;
+    fault_seq:       u64;
+    p2p_pool:        *P2PTransfer;
+    p2p_gpu:         *P2PGpuPair;
+    p2p_counters:    *P2PCounter;
+    p2p_counter_len: usize;
+    p2p_counter_cap: usize;
+    active_p2p_refs: usize;
+    fault_is_p2p:    u1;
+    fault_src:       usize;
+    fault_dst:       usize;
+}
+
+fun align_up(n: usize, a: usize) usize {
+    if (a <= 1) { ret n; }
+    val rem: usize = n % a;
+    if (rem == 0)                  { ret n; }
+    if (n > MAX_USIZE - (a - rem)) { ret 0; }
+    ret n + (a - rem);
+}
+
+fun bytes_to_words(bytes: usize) usize {
+    ret bytes / 8 + ((bytes & 7) != 0)::usize;
+}
+
+fun group_is_empty(g: *D.Group) u1 {
+    ret g.context == nil &&
+        g.device == nil &&
+        g.world == 0 &&
+        g.rank == 0 &&
+        g.timeout_ms == 0 &&
+        g.seq == 0 &&
+        g.faulted == 0 &&
+        sel g.last_error.ok &&
+        g.busy == 0 &&
+        g.all_reduce == nil &&
+        g.all_gather == nil &&
+        g.reduce_scatter == nil &&
+        g.broadcast == nil &&
+        g.send == nil &&
+        g.recv == nil &&
+        g.leave == nil;
+}
+
+fun close_fd(fd: *i32) {
+    if (fd != nil && @fd >= 0) {
+        os.close((@fd)::usize);
+        @fd = -1;
+    }
+}
+
+# initialize f to coordinate world ranks using COMM_CHUNK_BYTES
+# ---
+# f:     destination fabric at a stable address
+# alloc: allocator whose backing outlives f
+# world: positive rank count
+# ret:   ok on success, configuration on invalid arguments or overflow, or allocation on failure
+pub fun init(f: *Fabric, alloc: *A.Allocator, world: usize) D.Error {
+    ret init_with_chunk(f, alloc, world, COMM_CHUNK_BYTES);
+}
+
+# initialize f to coordinate world ranks with a custom chunk size in bytes
+# ---
+# f:           destination fabric at a stable address
+# alloc:       allocator whose backing outlives f
+# world:       positive rank count
+# chunk_bytes: positive chunk size in bytes, rounded up to a multiple of four
+# ret:         ok on success, configuration on invalid arguments or overflow, or allocation on failure
+pub fun init_with_chunk(f: *Fabric, alloc: *A.Allocator, world: usize, chunk_bytes: usize) D.Error {
+    if (f == nil) { ret D.Error.configuration{}; }
+    @f = Fabric{};
+    if (alloc == nil || alloc.fn_allocate == nil || alloc.fn_deallocate == nil || world == 0 || chunk_bytes == 0) {
+        ret D.Error.configuration{};
+    }
+    val aligned_chunk: usize = align_up(chunk_bytes, 4);
+    if (aligned_chunk == 0) { ret D.Error.configuration{}; }
+    if (world > MAX_USIZE / $size_of(RankSlot) || world > MAX_USIZE / 2) {
+        ret D.Error.configuration{};
+    }
+    val entry_count: usize = 2 * world;
+    if (entry_count > MAX_USIZE / $size_of(RankEntry)) {
+        ret D.Error.configuration{};
+    }
+    if (world > 1 && (world > MAX_USIZE / $size_of(P2PTransfer) || world > MAX_USIZE / world)) {
+        ret D.Error.configuration{};
+    }
+    val pair_count: usize = world * world;
+    if (world > 1 && pair_count > MAX_USIZE / $size_of(P2PGpuPair)) {
+        ret D.Error.configuration{};
+    }
+
+    val ranks_res: res[*RankSlot, A.Error] = A.zallocate[RankSlot](alloc, world);
+    if (sel ranks_res.err) { ret D.Error.allocation{}; }
+    val entries_res: res[*RankEntry, A.Error] = A.zallocate[RankEntry](alloc, entry_count);
+    if (sel entries_res.err) {
+        A.deallocate[RankSlot](alloc, ranks_res.ok, world);
+        ret D.Error.allocation{};
+    }
+
+    var p2p_pool: *P2PTransfer = nil;
+    var p2p_gpu:  *P2PGpuPair  = nil;
+    if (world > 1) {
+        val p2p_res: res[*P2PTransfer, A.Error] = A.zallocate[P2PTransfer](alloc, world);
+        if (sel p2p_res.err) {
+            A.deallocate[RankEntry](alloc, entries_res.ok, entry_count);
+            A.deallocate[RankSlot](alloc, ranks_res.ok, world);
+            ret D.Error.allocation{};
+        }
+        p2p_pool = p2p_res.ok;
+
+        val pair_res: res[*P2PGpuPair, A.Error] = A.zallocate[P2PGpuPair](alloc, pair_count);
+        if (sel pair_res.err) {
+            A.deallocate[P2PTransfer](alloc, p2p_pool, world);
+            A.deallocate[RankEntry](alloc, entries_res.ok, entry_count);
+            A.deallocate[RankSlot](alloc, ranks_res.ok, world);
+            ret D.Error.allocation{};
+        }
+        p2p_gpu = pair_res.ok;
+    }
+
+    f.alloc           = @alloc;
+    f.world           = world;
+    f.chunk_bytes     = aligned_chunk;
+    f.mode            = Mode.pending{};
+    f.ranks           = ranks_res.ok;
+    f.entries         = entries_res.ok;
+    f.p2p_pool        = p2p_pool;
+    f.p2p_gpu         = p2p_gpu;
+    f.gens[0].entries = ?f.entries[0];
+    f.gens[1].entries = ?f.entries[world];
+    f.lock            = mutex.make();
+    f.changed         = condition.make();
+    f.initialized     = 1;
+    ret D.Error.ok{};
+}
+
+# release imported GPU collective handles held by one rank (caller holds f.lock or owns teardown)
+fun destroy_rank_imports(f: *Fabric, rank: usize) {
+    val slot: *RankSlot = ?f.ranks[rank];
+    val dev:  *B.Device = slot.device;
+    val g:    *RankGpu  = ?slot.gpu;
+    if (dev != nil) {
+        if (g.imp_comm_buf != nil) {
+            var k: usize = 0;
+            for (k < f.world) {
+                if (g.imp_comm_buf[k].alloc != nil && !g.imp_comm_buf[k].quarantined) {
+                    I.free_external_buffer(dev, ?g.imp_comm_buf[k]);
+                }
+                k = k + 1;
+            }
+        }
+        if (g.imp_ready_sem != nil) {
+            var k: usize = 0;
+            for (k < f.world) {
+                if (g.imp_ready_sem[k].semaphore != nil) { I.destroy_semaphore(dev, ?g.imp_ready_sem[k]); }
+                k = k + 1;
+            }
+        }
+        if (g.imp_done_sem != nil) {
+            var k: usize = 0;
+            for (k < f.world) {
+                if (g.imp_done_sem[k].semaphore != nil) { I.destroy_semaphore(dev, ?g.imp_done_sem[k]); }
+                k = k + 1;
+            }
+        }
+        if (g.imp_ring_buf.alloc != nil && !g.imp_ring_buf.quarantined) { I.free_external_buffer(dev, ?g.imp_ring_buf); }
+        if (g.imp_ring_ready.semaphore != nil)                          { I.destroy_semaphore(dev, ?g.imp_ring_ready); }
+        if (g.imp_ring_done.semaphore != nil)                           { I.destroy_semaphore(dev, ?g.imp_ring_done); }
+    }
+}
+
+# release local GPU collective handles and host arrays owned by one rank
+fun destroy_rank_gpu(f: *Fabric, rank: usize) {
+    val slot: *RankSlot = ?f.ranks[rank];
+    val dev:  *B.Device = slot.device;
+    val g:    *RankGpu  = ?slot.gpu;
+    destroy_rank_imports(f, rank);
+
+    if (dev != nil) {
+        if (g.ready_sem != nil) {
+            var p: usize = 0;
+            for (p < f.world) {
+                if (g.ready_sem[p].semaphore != nil) { I.destroy_semaphore(dev, ?g.ready_sem[p]); }
+                p = p + 1;
+            }
+        }
+        if (g.done_sem != nil) {
+            var p: usize = 0;
+            for (p < f.world) {
+                if (g.done_sem[p].semaphore != nil) { I.destroy_semaphore(dev, ?g.done_sem[p]); }
+                p = p + 1;
+            }
+        }
+        if (g.ring_ready_sem.semaphore != nil)                        { I.destroy_semaphore(dev, ?g.ring_ready_sem); }
+        if (g.ring_done_sem.semaphore != nil)                         { I.destroy_semaphore(dev, ?g.ring_done_sem); }
+        if (g.comm_buf.alloc != nil && !g.comm_buf.quarantined)       { I.free_external_buffer(dev, ?g.comm_buf); }
+        if (g.acc_buf.alloc != nil && !g.acc_buf.quarantined)         { I.free_external_buffer(dev, ?g.acc_buf); }
+        if (g.reduced_buf.alloc != nil && !g.reduced_buf.quarantined) { I.free_external_buffer(dev, ?g.reduced_buf); }
+        if (g.ring_buf.alloc != nil && !g.ring_buf.quarantined)       { I.free_external_buffer(dev, ?g.ring_buf); }
+        if (g.pipe.ready != 0)                                        { PP.destroy(?g.pipe, dev); }
+    }
+
+    if (g.ready_sem != nil)     { A.deallocate[I.ExternalSemaphore](?f.alloc, g.ready_sem, f.world); }
+    if (g.done_sem != nil)      { A.deallocate[I.ExternalSemaphore](?f.alloc, g.done_sem, f.world); }
+    if (g.imp_comm_buf != nil)  { A.deallocate[I.ExternalBuffer](?f.alloc, g.imp_comm_buf, f.world); }
+    if (g.imp_ready_sem != nil) { A.deallocate[I.ExternalSemaphore](?f.alloc, g.imp_ready_sem, f.world); }
+    if (g.imp_done_sem != nil)  { A.deallocate[I.ExternalSemaphore](?f.alloc, g.imp_done_sem, f.world); }
+    if (g.coll_send_val != nil) { A.deallocate[u64](?f.alloc, g.coll_send_val, f.world); }
+    if (g.coll_recv_val != nil) { A.deallocate[u64](?f.alloc, g.coll_recv_val, f.world); }
+    @g = RankGpu{};
+}
+
+# release GPU handles owned by one directed P2P pair
+fun destroy_p2p_pair(f: *Fabric, sr: usize, dr: usize) {
+    if (f.p2p_gpu == nil || sr >= f.world || dr >= f.world) { ret; }
+    val pair: *P2PGpuPair = ?f.p2p_gpu[sr * f.world + dr];
+    val sdev: *B.Device   = f.ranks[sr].device;
+    val ddev: *B.Device   = f.ranks[dr].device;
+
+    if (sdev != nil) {
+        if (pair.src_buf.alloc != nil && !pair.src_buf.quarantined) { I.free_external_buffer(sdev, ?pair.src_buf); }
+        if (pair.ready_sem.semaphore != nil)                        { I.destroy_semaphore(sdev, ?pair.ready_sem); }
+        if (pair.imp_done_sem.semaphore != nil)                     { I.destroy_semaphore(sdev, ?pair.imp_done_sem); }
+    }
+    if (ddev != nil) {
+        if (pair.dst_imp_buf.alloc != nil && !pair.dst_imp_buf.quarantined) { I.free_external_buffer(ddev, ?pair.dst_imp_buf); }
+        if (pair.imp_ready_sem.semaphore != nil)                            { I.destroy_semaphore(ddev, ?pair.imp_ready_sem); }
+        if (pair.done_sem.semaphore != nil)                                 { I.destroy_semaphore(ddev, ?pair.done_sem); }
+    }
+    @pair = P2PGpuPair{};
+}
+
+# create local exportable buffers, semaphores, and compute pipeline for one rank
+fun init_local_gpu(f: *Fabric, rank: usize, device: *B.Device, sb_align: usize) u1 {
+    val g:      *RankGpu = ?f.ranks[rank].gpu;
+    val w:      usize    = f.world;
+    val stride: usize    = align_up(f.chunk_bytes, sb_align);
+    if (stride == 0 || w > MAX_USIZE / stride) { ret 0; }
+    val comm_size: usize = stride * w;
+    if (f.chunk_bytes > MAX_USIZE / 2) { ret 0; }
+    var acc_size: usize = f.chunk_bytes * 2;
+    if (acc_size < 16) { acc_size = 16; }
+
+    g.slot_stride = stride;
+    if (!PP.init(?g.pipe, device, ?f.alloc, w)) { ret 0; }
+    if (!I.alloc_exportable(device, comm_size, 0, 0, ?g.comm_buf)) {
+        destroy_rank_gpu(f, rank);
+        ret 0;
+    }
+    if (!I.alloc_exportable(device, acc_size, 0, 0, ?g.acc_buf)) {
+        destroy_rank_gpu(f, rank);
+        ret 0;
+    }
+    if (!I.alloc_exportable(device, stride, 0, 0, ?g.reduced_buf)) {
+        destroy_rank_gpu(f, rank);
+        ret 0;
+    }
+    if (!I.alloc_exportable(device, f.chunk_bytes, 0, 0, ?g.ring_buf)) {
+        destroy_rank_gpu(f, rank);
+        ret 0;
+    }
+
+    if (w > 1) {
+        val rs: res[*I.ExternalSemaphore, A.Error] = A.zallocate[I.ExternalSemaphore](?f.alloc, w);
+        if (sel rs.err) {
+            destroy_rank_gpu(f, rank);
+            ret 0;
+        }
+        g.ready_sem = rs.ok;
+        val ds: res[*I.ExternalSemaphore, A.Error] = A.zallocate[I.ExternalSemaphore](?f.alloc, w);
+        if (sel ds.err) {
+            destroy_rank_gpu(f, rank);
+            ret 0;
+        }
+        g.done_sem = ds.ok;
+        val ic: res[*I.ExternalBuffer, A.Error] = A.zallocate[I.ExternalBuffer](?f.alloc, w);
+        if (sel ic.err) {
+            destroy_rank_gpu(f, rank);
+            ret 0;
+        }
+        g.imp_comm_buf = ic.ok;
+        val ir: res[*I.ExternalSemaphore, A.Error] = A.zallocate[I.ExternalSemaphore](?f.alloc, w);
+        if (sel ir.err) {
+            destroy_rank_gpu(f, rank);
+            ret 0;
+        }
+        g.imp_ready_sem = ir.ok;
+        val id: res[*I.ExternalSemaphore, A.Error] = A.zallocate[I.ExternalSemaphore](?f.alloc, w);
+        if (sel id.err) {
+            destroy_rank_gpu(f, rank);
+            ret 0;
+        }
+        g.imp_done_sem = id.ok;
+        val sv: res[*u64, A.Error] = A.zallocate[u64](?f.alloc, w);
+        if (sel sv.err) {
+            destroy_rank_gpu(f, rank);
+            ret 0;
+        }
+        g.coll_send_val = sv.ok;
+        val rv: res[*u64, A.Error] = A.zallocate[u64](?f.alloc, w);
+        if (sel rv.err) {
+            destroy_rank_gpu(f, rank);
+            ret 0;
+        }
+        g.coll_recv_val = rv.ok;
+
+        var p: usize = 0;
+        for (p < w) {
+            g.coll_send_val[p] = 1;
+            g.coll_recv_val[p] = 1;
+            if (p != rank) {
+                if (!I.create_exportable_semaphore(device, 1, 0, ?g.ready_sem[p]) ||
+                    !I.create_exportable_semaphore(device, 1, 0, ?g.done_sem[p])) {
+                    destroy_rank_gpu(f, rank);
+                    ret 0;
+                }
+            }
+            p = p + 1;
+        }
+        if (!I.create_exportable_semaphore(device, 1, 0, ?g.ring_ready_sem) ||
+            !I.create_exportable_semaphore(device, 1, 0, ?g.ring_done_sem)) {
+            destroy_rank_gpu(f, rank);
+            ret 0;
+        }
+    }
+
+    g.ring_send_val = 1;
+    g.ring_recv_val = 1;
+    g.local_ready   = 1;
+    ret 1;
+}
+
+fun device_is_exportable(d: *B.Device, out_align: *usize) u1 {
+    val info: I.Info = I.info(d);
+    if (!info.exportable || !info.external_memory_fd || !info.external_semaphore_fd || !info.timeline_semaphore) {
+        ret 0;
+    }
+    if (!info.buffer_exportable || !info.buffer_importable ||
+        !info.semaphore_timeline_exportable || !info.semaphore_timeline_importable) {
+        ret 0;
+    }
+    val dev: *Dev.Device = Dev.resolve_device(d);
+    var sb:  usize       = MIN_SB_ALIGN;
+    if (dev != nil && dev.limits.minStorageBufferOffsetAlignment::usize > sb) {
+        sb = dev.limits.minStorageBufferOffsetAlignment::usize;
+    }
+    @out_align = sb;
+    ret 1;
+}
+
+# attach g to rank on f bound to device with per-call timeout_ms
+#
+# non-blocking: inspects interop.info(device) and creates local exportable
+# resources when available, deferring peer FD exchange until the first
+# collective or P2P operation. allows distinct B.Device handles opened on the
+# same physical GPU
+# ---
+# f:          initialized open fabric
+# g:          empty/zeroed destination group handle, left untouched on refusal
+# rank:       unclaimed rank index in 0..world
+# device:     live device supporting transfer (and synchronize when pending), unique across active ranks
+# timeout_ms: per-call timeout in 1..=MAX_TIMEOUT_MS
+# ret:        ok on success, faulted when f is already faulted, or configuration on invalid arguments
+pub fun join(f: *Fabric, g: *D.Group, rank: usize, device: *B.Device, timeout_ms: u64) D.Error {
+    if (g == nil || !group_is_empty(g)) { ret D.Error.configuration{}; }
+    if (f == nil || device == nil || device.transfer == nil ||
+        (device.pending != 0 && device.synchronize == nil) ||
+        timeout_ms == 0 || timeout_ms > D.MAX_TIMEOUT_MS) {
+        ret D.Error.configuration{};
+    }
+
+    mutex.lock(?f.lock);
+    if (!f.initialized) {
+        mutex.unlock(?f.lock);
+        ret D.Error.configuration{};
+    }
+    if (f.faulted != 0) {
+        mutex.unlock(?f.lock);
+        ret D.Error.faulted{};
+    }
+    if (f.closed != 0 || rank >= f.world || f.ranks[rank].claimed != 0) {
+        mutex.unlock(?f.lock);
+        ret D.Error.configuration{};
+    }
+    var i: usize = 0;
+    for (i < f.world) {
+        if (f.ranks[i].active != 0 && f.ranks[i].device == device) {
+            mutex.unlock(?f.lock);
+            ret D.Error.configuration{};
+        }
+        i = i + 1;
+    }
+    if (!B.attach(device)) {
+        mutex.unlock(?f.lock);
+        ret D.Error.configuration{};
+    }
+
+    var sb_align: usize = MIN_SB_ALIGN;
+    val exp:      u1    = device_is_exportable(device, ?sb_align);
+    f.ranks[rank]   = RankSlot{claimed: 1, active: 1, exportable: exp, device: device, sb_align: sb_align};
+    f.active_groups = f.active_groups + 1;
+
+    if (exp != 0) {
+        if (!init_local_gpu(f, rank, device, sb_align)) {
+            f.ranks[rank].exportable = 0;
+        }
+    }
+    val w: usize = f.world;
+    mutex.unlock(?f.lock);
+
+    @g = D.Group{
+        context:        f,
+        device:         device,
+        world:          w,
+        rank:           rank,
+        timeout_ms:     timeout_ms,
+        all_reduce:     fabric_all_reduce,
+        all_gather:     fabric_all_gather,
+        reduce_scatter: fabric_reduce_scatter,
+        broadcast:      fabric_broadcast,
+        send:           fabric_send,
+        recv:           fabric_recv,
+        leave:          fabric_leave,
+    };
+    ret D.Error.ok{};
+}
+
+# mark f closed, fault pending operations with peer_lost, and release backing resources once idle
+# ---
+# f:   fabric to close, safe on nil
+# ret: one when released and zeroed, zero when nil, uninitialized, or groups/refs remain active
+pub fun close(f: *Fabric) u1 {
+    if (f == nil) { ret 0; }
+    mutex.lock(?f.lock);
+    if (!f.initialized) {
+        mutex.unlock(?f.lock);
+        ret 0;
+    }
+
+    f.closed = 1;
+    fault_pending_all(f, D.Error.peer_lost{}, D.Error.peer_lost{});
+
+    if (f.active_groups != 0 || f.gens[0].refs != 0 || f.gens[1].refs != 0 || f.active_p2p_refs != 0) {
+        mutex.unlock(?f.lock);
+        ret 0;
+    }
+
+    if (f.p2p_gpu != nil) {
+        var sr: usize = 0;
+        for (sr < f.world) {
+            var dr: usize = 0;
+            for (dr < f.world) {
+                destroy_p2p_pair(f, sr, dr);
+                dr = dr + 1;
+            }
+            sr = sr + 1;
+        }
+    }
+    var r: usize = 0;
+    for (r < f.world) {
+        destroy_rank_gpu(f, r);
+        r = r + 1;
+    }
+
+    var alloc:       A.Allocator  = f.alloc;
+    val ranks:       *RankSlot    = f.ranks;
+    val entries:     *RankEntry   = f.entries;
+    val p2p_pool:    *P2PTransfer = f.p2p_pool;
+    val p2p_gpu:     *P2PGpuPair  = f.p2p_gpu;
+    val p2p_ctrs:    *P2PCounter  = f.p2p_counters;
+    val p2p_ctr_cap: usize        = f.p2p_counter_cap;
+    val w:           usize        = f.world;
+    mutex.unlock(?f.lock);
+
+    if (p2p_ctrs != nil && p2p_ctr_cap != 0) { A.deallocate[P2PCounter](?alloc, p2p_ctrs, p2p_ctr_cap); }
+    if (p2p_gpu != nil && w > 1)             { A.deallocate[P2PGpuPair](?alloc, p2p_gpu, w * w); }
+    if (p2p_pool != nil && w > 1)            { A.deallocate[P2PTransfer](?alloc, p2p_pool, w); }
+    A.deallocate[RankEntry](?alloc, entries, 2 * w);
+    A.deallocate[RankSlot](?alloc, ranks, w);
+    @f = Fabric{};
+    ret 1;
+}
+
+# number of ranks configured on f
+# ---
+# f:   fabric to inspect, nil reports zero
+# ret: configured world size, or zero when nil or uninitialized
+pub fun world(f: *Fabric) usize {
+    if (f == nil) { ret 0; }
+    mutex.lock(?f.lock);
+    var out: usize = 0;
+    if (f.initialized != 0) { out = f.world; }
+    mutex.unlock(?f.lock);
+    ret out;
+}
+
+# whether f is permanently faulted
+# ---
+# f:   fabric to inspect, nil reports zero
+# ret: one when non-nil, initialized, and faulted, zero otherwise
+pub fun faulted(f: *Fabric) u1 {
+    if (f == nil) { ret 0; }
+    mutex.lock(?f.lock);
+    var out: u1 = 0;
+    if (f.initialized != 0) { out = f.faulted; }
+    mutex.unlock(?f.lock);
+    ret out;
+}
+
+# current transport mode selected on f
+# ---
+# f:   fabric to inspect, nil reports pending
+# ret: active Mode tag
+pub fun mode(f: *Fabric) Mode {
+    if (f == nil) { ret Mode.pending{}; }
+    mutex.lock(?f.lock);
+    var out: Mode = Mode.pending{};
+    if (f.initialized != 0) { out = f.mode; }
+    mutex.unlock(?f.lock);
+    ret out;
+}
+
+# whether GPU-to-GPU peer transport is active on f
+# ---
+# f:   fabric to inspect, nil reports zero
+# ret: one when Mode.peer_gpu is active, zero otherwise
+pub fun peer_gpu_active(f: *Fabric) u1 {
+    val m: Mode = mode(f);
+    ret sel m.peer_gpu;
+}
+
+# lazily probe export/import across all world ranks for collective GPU P2P (caller holds f.lock)
+fun probe_collective_gpu(f: *Fabric) u1 {
+    if (f.coll_probed != 0) { ret sel f.mode.peer_gpu; }
+    f.coll_probed = 1;
+
+    var max_align: usize = MIN_SB_ALIGN;
+    var r:         usize = 0;
+    for (r < f.world) {
+        if (!f.ranks[r].active || !f.ranks[r].exportable || !f.ranks[r].gpu.local_ready) {
+            f.mode = Mode.host_staged{};
+            ret 0;
+        }
+        if (f.ranks[r].sb_align > max_align) { max_align = f.ranks[r].sb_align; }
+        r = r + 1;
+    }
+
+    if (f.world == 1) {
+        f.slot_stride = f.ranks[0].gpu.slot_stride;
+        f.mode        = Mode.peer_gpu{};
+        ret 1;
+    }
+
+    # require matching shard strides across all ranks
+    val stride: usize = f.ranks[0].gpu.slot_stride;
+    r = 1;
+    for (r < f.world) {
+        if (f.ranks[r].gpu.slot_stride != stride || stride % max_align != 0) {
+            f.mode = Mode.host_staged{};
+            ret 0;
+        }
+        r = r + 1;
+    }
+    f.slot_stride = stride;
+
+    val w: usize = f.world;
+    var k: usize = 0;
+    for (k < w) {
+        val kdev:      *B.Device = f.ranks[k].device;
+        val kg:        *RankGpu  = ?f.ranks[k].gpu;
+        val comm_size: usize     = kg.comm_buf.size;
+
+        # export comm_buf[k] and ready_sem[k][p] to every peer p != k, plus done_sem[p][k] back to k
+        var p: usize = 0;
+        for (p < w) {
+            if (p != k) {
+                val pdev: *B.Device = f.ranks[p].device;
+                val pg:   *RankGpu  = ?f.ranks[p].gpu;
+
+                var fd: i32 = -1;
+                if (!I.export_memory_fd(kdev, ?kg.comm_buf, ?fd)) {
+                    cleanup_failed_collective_probe(f);
+                    ret 0;
+                }
+                val ok_mem: u1 = I.import_memory_fd(pdev, ?fd, comm_size, 0, ?pg.imp_comm_buf[k]);
+                close_fd(?fd);
+                if (!ok_mem) {
+                    cleanup_failed_collective_probe(f);
+                    ret 0;
+                }
+
+                if (!I.export_semaphore_fd(kdev, ?kg.ready_sem[p], ?fd)) {
+                    cleanup_failed_collective_probe(f);
+                    ret 0;
+                }
+                val ok_rs: u1 = I.import_semaphore_fd(pdev, ?fd, 1, ?pg.imp_ready_sem[k]);
+                close_fd(?fd);
+                if (!ok_rs) {
+                    cleanup_failed_collective_probe(f);
+                    ret 0;
+                }
+
+                if (!I.export_semaphore_fd(pdev, ?pg.done_sem[k], ?fd)) {
+                    cleanup_failed_collective_probe(f);
+                    ret 0;
+                }
+                val ok_ds: u1 = I.import_semaphore_fd(kdev, ?fd, 1, ?kg.imp_done_sem[p]);
+                close_fd(?fd);
+                if (!ok_ds) {
+                    cleanup_failed_collective_probe(f);
+                    ret 0;
+                }
+            }
+            p = p + 1;
+        }
+
+        # export ring_buf[k] and ring_ready_sem[k] to next, and ring_done_sem[next] back to k
+        val next: usize     = (k + 1) % w;
+        val ndev: *B.Device = f.ranks[next].device;
+        val ng:   *RankGpu  = ?f.ranks[next].gpu;
+
+        var fd: i32 = -1;
+        if (!I.export_memory_fd(kdev, ?kg.ring_buf, ?fd)) {
+            cleanup_failed_collective_probe(f);
+            ret 0;
+        }
+        val ok_rm: u1 = I.import_memory_fd(ndev, ?fd, kg.ring_buf.size, 0, ?ng.imp_ring_buf);
+        close_fd(?fd);
+        if (!ok_rm) {
+            cleanup_failed_collective_probe(f);
+            ret 0;
+        }
+
+        if (!I.export_semaphore_fd(kdev, ?kg.ring_ready_sem, ?fd)) {
+            cleanup_failed_collective_probe(f);
+            ret 0;
+        }
+        val ok_rr: u1 = I.import_semaphore_fd(ndev, ?fd, 1, ?ng.imp_ring_ready);
+        close_fd(?fd);
+        if (!ok_rr) {
+            cleanup_failed_collective_probe(f);
+            ret 0;
+        }
+
+        if (!I.export_semaphore_fd(ndev, ?ng.ring_done_sem, ?fd)) {
+            cleanup_failed_collective_probe(f);
+            ret 0;
+        }
+        val ok_rd: u1 = I.import_semaphore_fd(kdev, ?fd, 1, ?kg.imp_ring_done);
+        close_fd(?fd);
+        if (!ok_rd) {
+            cleanup_failed_collective_probe(f);
+            ret 0;
+        }
+
+        k = k + 1;
+    }
+
+    f.mode = Mode.peer_gpu{};
+    ret 1;
+}
+
+fun cleanup_failed_collective_probe(f: *Fabric) {
+    var r: usize = 0;
+    for (r < f.world) {
+        destroy_rank_imports(f, r);
+        r = r + 1;
+    }
+    f.mode = Mode.host_staged{};
+}
+
+# lazily establish directed GPU P2P buffer and semaphore imports for (sr, dr) (caller holds f.lock)
+fun ensure_p2p_pair_gpu(f: *Fabric, sr: usize, dr: usize) u1 {
+    if (f.p2p_gpu == nil || sr >= f.world || dr >= f.world || sr == dr) { ret 0; }
+    val pair: *P2PGpuPair = ?f.p2p_gpu[sr * f.world + dr];
+    if (pair.attempted != 0) { ret pair.ready; }
+    pair.attempted = 1;
+
+    if (!f.ranks[sr].active || !f.ranks[dr].active ||
+        !f.ranks[sr].exportable || !f.ranks[dr].exportable) {
+        if (f.active_groups == f.world) { f.mode = Mode.host_staged{}; }
+        ret 0;
+    }
+
+    val sdev: *B.Device = f.ranks[sr].device;
+    val ddev: *B.Device = f.ranks[dr].device;
+    if (!I.alloc_exportable(sdev, f.chunk_bytes, 0, 0, ?pair.src_buf)) {
+        destroy_p2p_pair(f, sr, dr);
+        pair.attempted = 1;
+        ret 0;
+    }
+    if (!I.create_exportable_semaphore(sdev, 1, 0, ?pair.ready_sem) ||
+        !I.create_exportable_semaphore(ddev, 1, 0, ?pair.done_sem)) {
+        destroy_p2p_pair(f, sr, dr);
+        pair.attempted = 1;
+        ret 0;
+    }
+
+    var fd: i32 = -1;
+    if (!I.export_memory_fd(sdev, ?pair.src_buf, ?fd)) {
+        destroy_p2p_pair(f, sr, dr);
+        pair.attempted = 1;
+        ret 0;
+    }
+    val ok_mem: u1 = I.import_memory_fd(ddev, ?fd, pair.src_buf.size, 0, ?pair.dst_imp_buf);
+    close_fd(?fd);
+    if (!ok_mem) {
+        destroy_p2p_pair(f, sr, dr);
+        pair.attempted = 1;
+        ret 0;
+    }
+
+    if (!I.export_semaphore_fd(sdev, ?pair.ready_sem, ?fd)) {
+        destroy_p2p_pair(f, sr, dr);
+        pair.attempted = 1;
+        ret 0;
+    }
+    val ok_rs: u1 = I.import_semaphore_fd(ddev, ?fd, 1, ?pair.imp_ready_sem);
+    close_fd(?fd);
+    if (!ok_rs) {
+        destroy_p2p_pair(f, sr, dr);
+        pair.attempted = 1;
+        ret 0;
+    }
+
+    if (!I.export_semaphore_fd(ddev, ?pair.done_sem, ?fd)) {
+        destroy_p2p_pair(f, sr, dr);
+        pair.attempted = 1;
+        ret 0;
+    }
+    val ok_ds: u1 = I.import_semaphore_fd(sdev, ?fd, 1, ?pair.imp_done_sem);
+    close_fd(?fd);
+    if (!ok_ds) {
+        destroy_p2p_pair(f, sr, dr);
+        pair.attempted = 1;
+        ret 0;
+    }
+
+    pair.buf_bytes = f.chunk_bytes;
+    pair.sem_val   = 1;
+    pair.ready     = 1;
+
+    # promote pending fabric once all ranks are joined and collective setup also succeeds
+    if (sel f.mode.pending && f.active_groups == f.world) {
+        probe_collective_gpu(f);
+    }
+    ret 1;
+}
+
+fun latch_generation_fault(f: *Fabric, gen: *Generation, err: D.Error) {
+    if (gen.outcome == OUTCOME_PENDING) {
+        gen.outcome     = OUTCOME_FAULT;
+        gen.fault_error = err;
+        gen.phase       = PHASE_DONE;
+        gen.retired     = 1;
+    }
+    if (!f.faulted) {
+        f.faulted      = 1;
+        f.fault_error  = err;
+        f.fault_is_p2p = 0;
+        f.fault_seq    = gen.seq;
+    }
+}
+
+fun latch_p2p_fault(f: *Fabric, tr: *P2PTransfer, err: D.Error) {
+    if (tr.outcome == OUTCOME_PENDING) {
+        tr.outcome     = OUTCOME_FAULT;
+        tr.fault_error = err;
+        tr.phase       = P2P_PHASE_DONE;
+        tr.retired     = 1;
+    }
+    if (!f.faulted) {
+        f.faulted      = 1;
+        f.fault_error  = err;
+        f.fault_is_p2p = 1;
+        f.fault_src    = tr.src_rank;
+        f.fault_dst    = tr.dst_rank;
+        f.fault_seq    = tr.seq;
+    }
+}
+
+fun fault_pending_all(f: *Fabric, coll_err: D.Error, p2p_err: D.Error) {
+    var s: usize = 0;
+    for (s < 2) {
+        val gen: *Generation = ?f.gens[s];
+        if (gen.phase != PHASE_IDLE && gen.outcome == OUTCOME_PENDING) {
+            latch_generation_fault(f, gen, coll_err);
+        }
+        s = s + 1;
+    }
+    if (f.p2p_pool != nil) {
+        var i: usize = 0;
+        for (i < f.world) {
+            val tr: *P2PTransfer = ?f.p2p_pool[i];
+            if (tr.phase != P2P_PHASE_IDLE && tr.outcome == OUTCOME_PENDING) {
+                latch_p2p_fault(f, tr, p2p_err);
+            }
+            i = i + 1;
+        }
+    }
+    condition.broadcast(?f.changed);
+}
+
+fun fault_generation(f: *Fabric, gen: *Generation, err: D.Error) {
+    latch_generation_fault(f, gen, err);
+    var other: D.Error = D.Error.faulted{};
+    if (sel err.peer_lost) { other = D.Error.peer_lost{}; }
+    fault_pending_all(f, other, other);
+}
+
+fun fault_p2p(f: *Fabric, tr: *P2PTransfer, err: D.Error) {
+    latch_p2p_fault(f, tr, err);
+    var other: D.Error = D.Error.faulted{};
+    if (sel err.peer_lost) { other = D.Error.peer_lost{}; }
+    fault_pending_all(f, other, other);
+}
+
+fun fabric_leave(ctx: ptr, g: *D.Group) {
+    val f: *Fabric = ctx;
+    if (f == nil) { ret; }
+    mutex.lock(?f.lock);
+    if (f.initialized != 0 && g != nil && g.rank < f.world && f.ranks[g.rank].active != 0) {
+        # tear down any GPU handles referencing this rank's device before detaching it
+        val r: usize = g.rank;
+        if (f.p2p_gpu != nil) {
+            var p: usize = 0;
+            for (p < f.world) {
+                if (p != r) {
+                    destroy_p2p_pair(f, r, p);
+                    destroy_p2p_pair(f, p, r);
+                }
+                p = p + 1;
+            }
+        }
+        var p: usize = 0;
+        for (p < f.world) {
+            destroy_rank_imports(f, p);
+            p = p + 1;
+        }
+        destroy_rank_gpu(f, r);
+
+        val dev: *B.Device = f.ranks[r].device;
+        B.detach(dev);
+        f.ranks[r].active = 0;
+        f.ranks[r].device = nil;
+        f.active_groups   = f.active_groups - 1;
+        f.closed          = 1;
+        fault_pending_all(f, D.Error.peer_lost{}, D.Error.peer_lost{});
+    }
+    mutex.unlock(?f.lock);
+}
+
+fun release_gen(f: *Fabric, gen: *Generation) {
+    gen.refs = gen.refs - 1;
+    if (gen.refs != 0) { ret; }
+    var i: usize = 0;
+    for (i < f.world) {
+        val e: *RankEntry = ?gen.entries[i];
+        if (e.staged != nil) {
+            A.deallocate[u64](?f.alloc, e.staged, e.staged_words);
+        }
+        i = i + 1;
+    }
+    val ep: *RankEntry = gen.entries;
+    memory.zero[RankEntry](ep, f.world);
+    @gen = Generation{entries: ep};
+}
+
+fun free_staged(f: *Fabric, staged: *u64, staged_words: usize) {
+    if (staged != nil) {
+        A.deallocate[u64](?f.alloc, staged, staged_words);
+    }
+}
+
+fun check_deadline(deadline: clock.Instant) u8 {
+    val now: clock.InstantClock = clock.instant();
+    if (sel now.err)                                                      { ret DEADLINE_CLOCK_ERR; }
+    if (now.ok.sec < 0 || now.ok.nsec < 0 || now.ok.nsec >= NSEC_PER_SEC) { ret DEADLINE_CLOCK_ERR; }
+    if (!clock.instant_before(now.ok, deadline))                          { ret DEADLINE_EXPIRED; }
+    ret DEADLINE_OK;
+}
+
+fun remaining_wait_ns(deadline: clock.Instant, out_ns: *u64) u8 {
+    val now: clock.InstantClock = clock.instant();
+    if (sel now.err)                                                      { ret DEADLINE_CLOCK_ERR; }
+    if (now.ok.sec < 0 || now.ok.nsec < 0 || now.ok.nsec >= NSEC_PER_SEC) { ret DEADLINE_CLOCK_ERR; }
+    if (!clock.instant_before(now.ok, deadline))                          { ret DEADLINE_EXPIRED; }
+
+    var dsec:  i64 = deadline.sec - now.ok.sec;
+    var dnsec: i64 = deadline.nsec - now.ok.nsec;
+    if (dnsec < 0) {
+        dsec  = dsec - 1;
+        dnsec = dnsec + NSEC_PER_SEC;
+    }
+    if (dsec < 0 || (dsec == 0 && dnsec <= 0)) { ret DEADLINE_EXPIRED; }
+    if (dsec > 0 || dnsec::u64 > WAIT_SLICE_NS) {
+        @out_ns = WAIT_SLICE_NS;
+    }
+    or {
+        @out_ns = dnsec::u64;
+    }
+    ret DEADLINE_OK;
+}
+
+# wait on a peer timeline semaphore in bounded slices until deadline or fabric fault
+fun wait_peer_sem(f: *Fabric, dev: *B.Device, sem: *I.ExternalSemaphore, value: u64, deadline: clock.Instant) D.Error {
+    for {
+        mutex.lock(?f.lock);
+        if (f.faulted != 0 || f.closed != 0) {
+            val err: D.Error = cross_fault_or_lost(f);
+            mutex.unlock(?f.lock);
+            ret err;
+        }
+        mutex.unlock(?f.lock);
+
+        var slice_ns: u64 = 0;
+        val st:       u8  = remaining_wait_ns(deadline, ?slice_ns);
+        if (st == DEADLINE_EXPIRED)   { ret D.Error.timeout{}; }
+        if (st == DEADLINE_CLOCK_ERR) { ret D.Error.backend{}; }
+
+        if (I.wait_semaphore(dev, sem, value, slice_ns)) {
+            ret D.Error.ok{};
+        }
+    }
+}
+
+fun cross_fault_or_lost(f: *Fabric) D.Error {
+    if (f.closed != 0 && (f.faulted == 0 || sel f.fault_error.peer_lost)) { ret D.Error.peer_lost{}; }
+    ret D.Error.faulted{};
+}
+
+fun arrival_fault_error(f: *Fabric, seq: u64) D.Error {
+    if (f.fault_is_p2p == 0 && f.fault_seq == seq && sel f.fault_error.mismatch) { ret D.Error.mismatch{}; }
+    if (f.closed != 0 && sel f.fault_error.peer_lost)                            { ret D.Error.peer_lost{}; }
+    ret D.Error.faulted{};
+}
+
+fun arrival_p2p_fault_error(f: *Fabric, sr: usize, dr: usize, seq: u64) D.Error {
+    if (f.fault_is_p2p != 0 && f.fault_src == sr && f.fault_dst == dr &&
+        f.fault_seq == seq && sel f.fault_error.mismatch) {
+        ret D.Error.mismatch{};
+    }
+    if (f.closed != 0 && sel f.fault_error.peer_lost) { ret D.Error.peer_lost{}; }
+    ret D.Error.faulted{};
+}
+
+fun check_tensor_desc(x: *T.Tensor, device: *B.Device, out: *TensorDesc) D.Error {
+    if (x.store == nil || x.store.buffer == nil || x.store.root == nil || x.store.root.store == nil) {
+        ret D.Error.shape{};
+    }
+    if (x.store.released != 0 || x.store.unloaded != 0 ||
+        x.store.root.store.released != 0 || x.store.root.store.unloaded != 0) {
+        ret D.Error.shape{};
+    }
+    val buf: *B.Buffer = x.store.buffer;
+    if (buf.device != device)                               { ret D.Error.device{}; }
+    if (x.rank > T.MAX_RANK)                                { ret D.Error.shape{}; }
+    if (x.rank != 0 && (x.dims == nil || x.strides == nil)) { ret D.Error.shape{}; }
+
+    val elem_size: usize = B.size(buf.dtype);
+    if (elem_size == 0) { ret D.Error.shape{}; }
+
+    var prod: usize = 1;
+    var span: usize = 0;
+    var i:    usize = 0;
+    for (i < x.rank) {
+        val d: usize = x.dims[i];
+        if (d == 0 || prod > MAX_USIZE / d) { ret D.Error.shape{}; }
+        prod = prod * d;
+        val step: usize = d - 1;
+        val st:   usize = x.strides[i];
+        if (step != 0 && st > MAX_USIZE / step) { ret D.Error.shape{}; }
+        val term: usize = step * st;
+        if (term > MAX_USIZE - span) { ret D.Error.shape{}; }
+        span = span + term;
+        i    = i + 1;
+    }
+
+    if (prod == 0 || prod != x.count || span > MAX_USIZE - x.offset) { ret D.Error.shape{}; }
+    val last:  usize = x.offset + span;
+    var bytes: usize;
+    if (!memory.range_scaled(x.count, elem_size, ?bytes)) { ret D.Error.shape{}; }
+    if (last >= buf.bytes / elem_size)                    { ret D.Error.shape{}; }
+
+    @out = TensorDesc{dtype: buf.dtype, first: x.offset, last: last, bytes: bytes};
+    ret D.Error.ok{};
+}
+
+fun reduce_op_code(op: D.ReduceOp) u8 {
+    if (sel op.mean) { ret PM.OP_MEAN::u8; }
+    if (sel op.min)  { ret PM.OP_MIN::u8; }
+    if (sel op.max)  { ret PM.OP_MAX::u8; }
+    ret PM.OP_SUM::u8;
+}
+
+fun is_arith_dtype(dt: B.DType) u1 {
+    ret !(sel dt.int8 || sel dt.uint8);
+}
+
+fun preflight_local(op: u8, rank: usize, world: usize, root: usize,
+    src: *T.Tensor, dst: *T.Tensor, device: *B.Device,
+    src_desc: *TensorDesc, dst_desc: *TensorDesc, per_rank_count: *usize) D.Error {
+    if (world == 0 || (op == OP_BROADCAST && root >= world)) { ret D.Error.configuration{}; }
+    val needs_src: u1 = op != OP_BROADCAST || rank == root;
+    if ((needs_src != 0 && src == nil) || dst == nil) { ret D.Error.configuration{}; }
+
+    if (needs_src != 0) {
+        val src_err: D.Error = check_tensor_desc(src, device, src_desc);
+        if (!sel src_err.ok) { ret src_err; }
+    }
+    val dst_err: D.Error = check_tensor_desc(dst, device, dst_desc);
+    if (!sel dst_err.ok) { ret dst_err; }
+    if (needs_src == 0)  { @src_desc = @dst_desc; }
+
+    if (op == OP_ALL_REDUCE || op == OP_REDUCE_SCATTER) {
+        if (!is_arith_dtype(dst_desc.dtype) || (needs_src != 0 && !is_arith_dtype(src_desc.dtype))) {
+            ret D.Error.dtype{};
+        }
+    }
+    if (needs_src != 0 && !B.same(src_desc.dtype, dst_desc.dtype)) {
+        ret D.Error.dtype{};
+    }
+
+    if (needs_src != 0) {
+        val src_buf: *B.Buffer = src.store.buffer;
+        val dst_buf: *B.Buffer = dst.store.buffer;
+        if (src_buf != dst_buf) {
+            if (src_buf.mapped != nil && dst_buf.mapped != nil &&
+                memory.ranges_overlap(src_buf.mapped::*u8, src_buf.bytes, dst_buf.mapped::*u8, dst_buf.bytes)) {
+                ret D.Error.alias{};
+            }
+        }
+        or (op == OP_ALL_GATHER || op == OP_REDUCE_SCATTER) {
+            ret D.Error.alias{};
+        }
+        or {
+            val exact_in_place: u1 = src.offset == 0 && dst.offset == 0 && src.count == dst.count &&
+                T.dense(src) && T.dense(dst);
+            if (!exact_in_place) {
+                val same_span: u1 = src.offset == dst.offset && src.count == dst.count;
+                val overlaps:  u1 = src_desc.first <= dst_desc.last && dst_desc.first <= src_desc.last;
+                if (overlaps && !same_span) { ret D.Error.alias{}; }
+            }
+        }
+    }
+
+    val dst_root: *T.Storage = dst.store.root.store;
+    if (dst_root.owner == nil || dst_root.slot == nil || dst_root.binding != nil) {
+        ret D.Error.shape{};
+    }
+    if (needs_src != 0 && (!T.dense(src) || src_desc.bytes > src.store.buffer.bytes)) { ret D.Error.shape{}; }
+    if (!T.dense(dst) || dst_desc.bytes > dst.store.buffer.bytes)                     { ret D.Error.shape{}; }
+    if ((needs_src != 0 && src_desc.bytes > MAX_USIZE - 7) || dst_desc.bytes > MAX_USIZE - 7) {
+        ret D.Error.shape{};
+    }
+
+    if (op == OP_ALL_REDUCE || op == OP_BROADCAST) {
+        if (needs_src != 0 && src.count != dst.count) { ret D.Error.shape{}; }
+        @per_rank_count = dst.count;
+    }
+    or (op == OP_ALL_GATHER) {
+        if (src.count > MAX_USIZE / world || src.count * world != dst.count) { ret D.Error.shape{}; }
+        @per_rank_count = src.count;
+    }
+    or {
+        if (dst.count > MAX_USIZE / world || dst.count * world != src.count) { ret D.Error.shape{}; }
+        @per_rank_count = dst.count;
+    }
+    ret D.Error.ok{};
+}
+
+fun mark_unusable(dst: *T.Tensor) {
+    if (dst == nil || dst.store == nil) { ret; }
+    dst.store.unloaded = 1;
+    if (dst.store.root == nil || dst.store.root.store == nil) { ret; }
+    val root_s: *T.Storage = dst.store.root.store;
+    root_s.unloaded = 1;
+    var cur: *T.Storage = root_s.severed;
+    for (cur != nil) {
+        cur.unloaded = 1;
+        cur          = cur.severed;
+    }
+}
+
+fun bump_storage_version(s: *T.Storage) {
+    if (s == nil) { ret; }
+    s.version = s.version + 1;
+    if (s.root != nil && s.root.store != nil && s.root.store != s) {
+        s.root.store.version = s.root.store.version + 1;
+    }
+}
+
+fun any_local_rejection(gen: *Generation, world: usize) u1 {
+    var i: usize = 0;
+    for (i < world) {
+        if (!sel gen.entries[i].local_error.ok) { ret 1; }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+fun metadata_agrees(gen: *Generation, world: usize) u1 {
+    val s0: B.DType = gen.entries[0].src_dtype;
+    val d0: B.DType = gen.entries[0].dst_dtype;
+    val c0: usize   = gen.entries[0].per_rank_count;
+    var i:  usize   = 1;
+    for (i < world) {
+        if (!B.same(s0, gen.entries[i].src_dtype) ||
+            !B.same(d0, gen.entries[i].dst_dtype) ||
+            c0 != gen.entries[i].per_rank_count) {
+            ret 0;
+        }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+fun wait_preflight_or_reduce(f: *Fabric, gen: *Generation) {
+    for (gen.phase == PHASE_PREFLIGHT || gen.phase == PHASE_REDUCING) {
+        val dl:    clock.Instant = gen.deadline;
+        val dl_st: u8            = check_deadline(dl);
+        if (dl_st == DEADLINE_EXPIRED) {
+            fault_generation(f, gen, D.Error.timeout{});
+            ret;
+        }
+        if (dl_st == DEADLINE_CLOCK_ERR) {
+            fault_generation(f, gen, D.Error.backend{});
+            ret;
+        }
+        val ws: condition.WaitStatus = condition.wait_until(?f.changed, ?f.lock, dl);
+        if (gen.phase != PHASE_PREFLIGHT && gen.phase != PHASE_REDUCING) { ret; }
+        if (sel ws.timed_out) {
+            fault_generation(f, gen, D.Error.timeout{});
+            ret;
+        }
+        if (sel ws.invalid || sel ws.failed) {
+            fault_generation(f, gen, D.Error.backend{});
+            ret;
+        }
+    }
+}
+
+fun wait_completion(f: *Fabric, gen: *Generation) {
+    for (gen.outcome == OUTCOME_PENDING) {
+        val dl:    clock.Instant = gen.deadline;
+        val dl_st: u8            = check_deadline(dl);
+        if (dl_st == DEADLINE_EXPIRED) {
+            fault_generation(f, gen, D.Error.timeout{});
+            ret;
+        }
+        if (dl_st == DEADLINE_CLOCK_ERR) {
+            fault_generation(f, gen, D.Error.backend{});
+            ret;
+        }
+        val ws: condition.WaitStatus = condition.wait_until(?f.changed, ?f.lock, dl);
+        if (gen.outcome != OUTCOME_PENDING) { ret; }
+        if (sel ws.timed_out) {
+            fault_generation(f, gen, D.Error.timeout{});
+            ret;
+        }
+        if (sel ws.invalid || sel ws.failed) {
+            fault_generation(f, gen, D.Error.backend{});
+            ret;
+        }
+    }
+}
+
+# synchronized barrier across all world ranks within one GPU collective generation
+fun gpu_barrier(f: *Fabric, gen: *Generation, set_writes_started: u1) D.Error {
+    mutex.lock(?f.lock);
+    if (gen.outcome != OUTCOME_PENDING) {
+        val err: D.Error = gen.fault_error;
+        mutex.unlock(?f.lock);
+        ret err;
+    }
+    if (f.faulted != 0 || f.closed != 0) {
+        val err: D.Error = cross_fault_or_lost(f);
+        fault_generation(f, gen, err);
+        mutex.unlock(?f.lock);
+        ret err;
+    }
+    val dl_st: u8 = check_deadline(gen.deadline);
+    if (dl_st == DEADLINE_EXPIRED) {
+        fault_generation(f, gen, D.Error.timeout{});
+        mutex.unlock(?f.lock);
+        ret D.Error.timeout{};
+    }
+    if (dl_st == DEADLINE_CLOCK_ERR) {
+        fault_generation(f, gen, D.Error.backend{});
+        mutex.unlock(?f.lock);
+        ret D.Error.backend{};
+    }
+
+    val my_step: u64 = gen.bar_step;
+    gen.bar_count = gen.bar_count + 1;
+    if (gen.bar_count == f.world) {
+        gen.bar_count = 0;
+        gen.bar_step  = my_step + 1;
+        if (set_writes_started != 0) { gen.writes_started = 1; }
+        condition.broadcast(?f.changed);
+        mutex.unlock(?f.lock);
+        ret D.Error.ok{};
+    }
+
+    for (gen.bar_step == my_step && gen.outcome == OUTCOME_PENDING) {
+        val dl: clock.Instant = gen.deadline;
+        val st: u8            = check_deadline(dl);
+        if (st == DEADLINE_EXPIRED) {
+            fault_generation(f, gen, D.Error.timeout{});
+            mutex.unlock(?f.lock);
+            ret D.Error.timeout{};
+        }
+        if (st == DEADLINE_CLOCK_ERR) {
+            fault_generation(f, gen, D.Error.backend{});
+            mutex.unlock(?f.lock);
+            ret D.Error.backend{};
+        }
+        val ws: condition.WaitStatus = condition.wait_until(?f.changed, ?f.lock, dl);
+        if (gen.bar_step != my_step || gen.outcome != OUTCOME_PENDING) { brk; }
+        if (sel ws.timed_out) {
+            fault_generation(f, gen, D.Error.timeout{});
+            mutex.unlock(?f.lock);
+            ret D.Error.timeout{};
+        }
+        if (sel ws.invalid || sel ws.failed) {
+            fault_generation(f, gen, D.Error.backend{});
+            mutex.unlock(?f.lock);
+            ret D.Error.backend{};
+        }
+    }
+
+    var ret_err: D.Error = D.Error.ok{};
+    if (gen.outcome != OUTCOME_PENDING) { ret_err = gen.fault_error; }
+    mutex.unlock(?f.lock);
+    ret ret_err;
+}
+
+# compute aligned shard start and element count for shard p of count elements in all_reduce
+fun shard_range_balanced(count: usize, world: usize, elem_size: usize, p: usize, out_start: *usize, out_len: *usize) {
+    var elem_align: usize = 1;
+    if (elem_size == 2) { elem_align = 2; }
+    val units: usize = (count + elem_align - 1) / elem_align;
+    if (count < world || units < world) {
+        if (p == 0) {
+            @out_start = 0;
+            @out_len   = count;
+        }
+        or {
+            @out_start = count;
+            @out_len   = 0;
+        }
+        ret;
+    }
+
+    val base:    usize = units / world;
+    val rem:     usize = units % world;
+    var u_start: usize = 0;
+    if (p < rem) { u_start = p * (base + 1); }
+    or           { u_start = rem * (base + 1) + (p - rem) * base; }
+    var u_len: usize = base;
+    if (p < rem) { u_len = base + 1; }
+
+    val start: usize = u_start * elem_align;
+    var len:   usize = u_len * elem_align;
+    if (start >= count) {
+        @out_start = count;
+        @out_len   = 0;
+        ret;
+    }
+    if (len > count - start) { len = count - start; }
+    @out_start = start;
+    @out_len   = len;
+}
+
+fun quarantine_rank_comm(dev: *B.Device, g: *RankGpu, w: usize, comm_out: u1, comm_in_mask: *u1, ring_out: u1, ring_in: u1) {
+    if (comm_out != 0 && !g.comm_quarantined) {
+        g.comm_quarantined = 1;
+        I.quarantine_external(dev, ?g.comm_buf, nil, 0);
+    }
+    if (comm_in_mask != nil && g.imp_comm_buf != nil) {
+        var k: usize = 0;
+        for (k < w) {
+            if (comm_in_mask[k] != 0) {
+                I.quarantine_external(dev, ?g.imp_comm_buf[k], nil, 0);
+            }
+            k = k + 1;
+        }
+    }
+    if (ring_out != 0 && !g.ring_quarantined) {
+        g.ring_quarantined = 1;
+        I.quarantine_external(dev, ?g.ring_buf, nil, 0);
+    }
+    if (ring_in != 0) {
+        I.quarantine_external(dev, ?g.imp_ring_buf, nil, 0);
+    }
+}
+
+# execute one ring hop sending origin_bytes from dst/reduced_buf to next and receiving recv_bytes into dst
+fun exec_ring_hop(
+    f: *Fabric,
+    gen: *Generation,
+    g: *D.Group,
+    rg: *RankGpu,
+    dst: *T.Tensor,
+    send_from_reduced: u1,
+    send_off: usize,
+    send_bytes: usize,
+    recv_off: usize,
+    recv_bytes: usize,
+    deadline: clock.Instant,
+    ring_out_inflight: *u1,
+    ring_in_inflight: *u1) D.Error {
+    val dev: *B.Device   = g.device;
+    val d:   *Dev.Device = Dev.resolve_device(dev);
+    if (d == nil) { ret D.Error.backend{}; }
+
+    val sv:           u64   = rg.ring_send_val;
+    val rv:           u64   = rg.ring_recv_val;
+    val send_aligned: usize = align_up(send_bytes, 4);
+    val recv_aligned: usize = align_up(recv_bytes, 4);
+
+    if (send_bytes > 0) {
+        var ok_cp: u1 = 0;
+        if (send_from_reduced != 0) {
+            ok_cp = I.copy_external_to_external(dev, ?rg.ring_buf, 0, ?rg.reduced_buf, 0, send_bytes);
+        }
+        or {
+            ok_cp = I.copy_to_external(dev, ?rg.ring_buf, 0, dst.store.buffer, send_off, send_bytes);
+        }
+        if (!ok_cp || !I.release_external_buffer(dev, ?rg.ring_buf, 0, send_aligned, ?rg.ring_ready_sem, sv, 1)) {
+            ret D.Error.backend{};
+        }
+        @ring_out_inflight = 1;
+    }
+
+    if (recv_bytes > 0) {
+        val werr: D.Error = wait_peer_sem(f, dev, ?rg.imp_ring_ready, rv, deadline);
+        if (!sel werr.ok) { ret werr; }
+        if (!I.acquire_external_buffer(dev, ?rg.imp_ring_buf, 0, recv_aligned, ?rg.imp_ring_ready, rv, 1)) {
+            ret D.Error.backend{};
+        }
+        @ring_in_inflight = 1;
+        if (!I.copy_from_external(dev, ?rg.imp_ring_buf, 0, dst.store.buffer, recv_off, recv_bytes)) {
+            ret D.Error.backend{};
+        }
+        if (!I.release_external_buffer(dev, ?rg.imp_ring_buf, 0, recv_aligned, ?rg.ring_done_sem, rv, 1)) {
+            ret D.Error.backend{};
+        }
+        @ring_in_inflight = 0;
+        rg.ring_recv_val  = rv + 1;
+    }
+
+    if (send_bytes > 0) {
+        val werr: D.Error = wait_peer_sem(f, dev, ?rg.imp_ring_done, sv, deadline);
+        if (!sel werr.ok) { ret werr; }
+        if (!I.acquire_external_buffer(dev, ?rg.ring_buf, 0, send_aligned, ?rg.imp_ring_done, sv, 1)) {
+            ret D.Error.backend{};
+        }
+        @ring_out_inflight = 0;
+        rg.ring_send_val   = sv + 1;
+    }
+
+    ret D.Error.ok{};
+}
+
+# execute GPU all_reduce or reduce_scatter for one collective generation
+fun exec_gpu_reduce(
+    f: *Fabric,
+    gen: *Generation,
+    g: *D.Group,
+    src: *T.Tensor,
+    dst: *T.Tensor,
+    op: u8,
+    rop: u8,
+    dtype: B.DType,
+    per_count: usize,
+    deadline: clock.Instant) D.Error {
+    val rank:      usize     = g.rank;
+    val w:         usize     = f.world;
+    val dev:       *B.Device = g.device;
+    val rg:        *RankGpu  = ?f.ranks[rank].gpu;
+    val elem_size: usize     = B.size(dtype);
+    val stride:    usize     = f.slot_stride;
+    var sh_dt:     u32       = 0;
+    if (!PM.shader_dtype_code(dtype, ?sh_dt)) { ret D.Error.dtype{}; }
+
+    var chunk_elems: usize = f.chunk_bytes / elem_size;
+    if (elem_size == 2 && chunk_elems > 2 && (chunk_elems & 1) != 0) {
+        chunk_elems = chunk_elems - 1;
+    }
+    if (chunk_elems == 0) { ret D.Error.configuration{}; }
+
+    var comm_in_res: res[*u1, A.Error] = A.zallocate[u1](?f.alloc, w);
+    if (sel comm_in_res.err) { ret D.Error.allocation{}; }
+    val comm_in: *u1 = comm_in_res.ok;
+    fin { A.deallocate[u1](?f.alloc, comm_in, w); }
+
+    var comm_out_inflight: u1 = 0;
+    var ring_out_inflight: u1 = 0;
+    var ring_in_inflight:  u1 = 0;
+
+    var off: usize = 0;
+    for (off < per_count) {
+        var cur_elems: usize = per_count - off;
+        if (cur_elems > chunk_elems) { cur_elems = chunk_elems; }
+        val chunk_byte_off: usize = off * elem_size;
+
+        # compute shard boundaries for this chunk
+        var my_start:   usize = 0;
+        var my_len:     usize = 0;
+        var my_src_off: usize = 0;
+        if (op == OP_REDUCE_SCATTER) {
+            my_start   = 0;
+            my_len     = cur_elems;
+            my_src_off = (rank * per_count + off) * elem_size;
+        }
+        or {
+            shard_range_balanced(cur_elems, w, elem_size, rank, ?my_start, ?my_len);
+            my_src_off = chunk_byte_off + my_start * elem_size;
+        }
+        val my_bytes:   usize = my_len * elem_size;
+        val my_aligned: usize = align_up(my_bytes, 4);
+
+        # copy every non-empty shard into comm_buf[rank] and release peer shards
+        var p: usize = 0;
+        for (p < w) {
+            var p_start:   usize = 0;
+            var p_len:     usize = 0;
+            var p_src_off: usize = 0;
+            if (op == OP_REDUCE_SCATTER) {
+                p_start   = 0;
+                p_len     = cur_elems;
+                p_src_off = (p * per_count + off) * elem_size;
+            }
+            or {
+                shard_range_balanced(cur_elems, w, elem_size, p, ?p_start, ?p_len);
+                p_src_off = chunk_byte_off + p_start * elem_size;
+            }
+            val p_bytes:   usize = p_len * elem_size;
+            val p_aligned: usize = align_up(p_bytes, 4);
+            if (p_bytes > 0) {
+                if (!I.copy_to_external(dev, ?rg.comm_buf, p * stride, src.store.buffer, p_src_off, p_bytes)) {
+                    quarantine_rank_comm(dev, rg, w, comm_out_inflight, comm_in, ring_out_inflight, ring_in_inflight);
+                    ret D.Error.backend{};
+                }
+                if (p != rank) {
+                    val sv: u64 = rg.coll_send_val[p];
+                    if (!I.release_external_buffer(dev, ?rg.comm_buf, p * stride, p_aligned, ?rg.ready_sem[p], sv, 1)) {
+                        quarantine_rank_comm(dev, rg, w, comm_out_inflight, comm_in, ring_out_inflight, ring_in_inflight);
+                        ret D.Error.backend{};
+                    }
+                    comm_out_inflight = 1;
+                }
+            }
+            p = p + 1;
+        }
+
+        # ensure every rank copied src before any rank begins writing dst
+        val b_err: D.Error = gpu_barrier(f, gen, 0);
+        if (!sel b_err.ok) {
+            quarantine_rank_comm(dev, rg, w, comm_out_inflight, comm_in, ring_out_inflight, ring_in_inflight);
+            ret b_err;
+        }
+
+        # acquire this rank's shard from every peer
+        if (my_bytes > 0) {
+            var k: usize = 0;
+            for (k < w) {
+                if (k != rank) {
+                    val rv:   u64     = rg.coll_recv_val[k];
+                    val werr: D.Error = wait_peer_sem(f, dev, ?rg.imp_ready_sem[k], rv, deadline);
+                    if (!sel werr.ok) {
+                        quarantine_rank_comm(dev, rg, w, comm_out_inflight, comm_in, ring_out_inflight, ring_in_inflight);
+                        ret werr;
+                    }
+                    if (!I.acquire_external_buffer(dev, ?rg.imp_comm_buf[k], rank * stride, my_aligned, ?rg.imp_ready_sem[k], rv, 1)) {
+                        quarantine_rank_comm(dev, rg, w, comm_out_inflight, comm_in, ring_out_inflight, ring_in_inflight);
+                        ret D.Error.backend{};
+                    }
+                    comm_in[k] = 1;
+                }
+                k = k + 1;
+            }
+
+            # run init -> fold (fixed rank order 0..world-1) -> finish
+            var k2: usize = 0;
+            for (k2 < w) {
+                var peer_ptr: *I.ExternalBuffer = ?rg.comm_buf;
+                if (k2 != rank) { peer_ptr = ?rg.imp_comm_buf[k2]; }
+                var phase: u32 = PP.PHASE_FOLD;
+                if (k2 == 0) { phase = PP.PHASE_INIT; }
+                var pc: PP.Push = PP.Push{
+                    count:           my_len::u32,
+                    op:              rop::u32,
+                    dtype:           sh_dt,
+                    phase:           phase,
+                    world:           w::u32,
+                    in_elem_offset:  0,
+                    out_elem_offset: 0
+                };
+                if (!PP.dispatch(?rg.pipe, dev, peer_ptr, rank * stride, my_aligned, ?rg.acc_buf, ?rg.reduced_buf, my_aligned, ?pc)) {
+                    quarantine_rank_comm(dev, rg, w, comm_out_inflight, comm_in, ring_out_inflight, ring_in_inflight);
+                    ret D.Error.backend{};
+                }
+                k2 = k2 + 1;
+            }
+            var pc_fin: PP.Push = PP.Push{
+                count:           my_len::u32,
+                op:              rop::u32,
+                dtype:           sh_dt,
+                phase:           PP.PHASE_FINISH,
+                world:           w::u32,
+                in_elem_offset:  0,
+                out_elem_offset: 0
+            };
+            if (!PP.dispatch(?rg.pipe, dev, ?rg.comm_buf, rank * stride, my_aligned, ?rg.acc_buf, ?rg.reduced_buf, my_aligned, ?pc_fin)) {
+                quarantine_rank_comm(dev, rg, w, comm_out_inflight, comm_in, ring_out_inflight, ring_in_inflight);
+                ret D.Error.backend{};
+            }
+
+            # release every peer shard back to its owner
+            k = 0;
+            for (k < w) {
+                if (k != rank) {
+                    val rv: u64 = rg.coll_recv_val[k];
+                    if (!I.release_external_buffer(dev, ?rg.imp_comm_buf[k], rank * stride, my_aligned, ?rg.done_sem[k], rv, 1)) {
+                        quarantine_rank_comm(dev, rg, w, comm_out_inflight, comm_in, ring_out_inflight, ring_in_inflight);
+                        ret D.Error.backend{};
+                    }
+                    comm_in[k]          = 0;
+                    rg.coll_recv_val[k] = rv + 1;
+                }
+                k = k + 1;
+            }
+        }
+
+        # reclaim every shard this rank released to peers
+        p = 0;
+        for (p < w) {
+            if (p != rank) {
+                var p_start: usize = 0;
+                var p_len:   usize = 0;
+                if (op == OP_REDUCE_SCATTER) {
+                    p_len = cur_elems;
+                }
+                or {
+                    shard_range_balanced(cur_elems, w, elem_size, p, ?p_start, ?p_len);
+                }
+                val p_bytes:   usize = p_len * elem_size;
+                val p_aligned: usize = align_up(p_bytes, 4);
+                if (p_bytes > 0) {
+                    val sv:   u64     = rg.coll_send_val[p];
+                    val werr: D.Error = wait_peer_sem(f, dev, ?rg.imp_done_sem[p], sv, deadline);
+                    if (!sel werr.ok) {
+                        quarantine_rank_comm(dev, rg, w, comm_out_inflight, comm_in, ring_out_inflight, ring_in_inflight);
+                        ret werr;
+                    }
+                    if (!I.acquire_external_buffer(dev, ?rg.comm_buf, p * stride, p_aligned, ?rg.imp_done_sem[p], sv, 1)) {
+                        quarantine_rank_comm(dev, rg, w, comm_out_inflight, comm_in, ring_out_inflight, ring_in_inflight);
+                        ret D.Error.backend{};
+                    }
+                    rg.coll_send_val[p] = sv + 1;
+                }
+            }
+            p = p + 1;
+        }
+        comm_out_inflight = 0;
+
+        # mark writes_started across all ranks before writing reduced shards into dst
+        val w_err: D.Error = gpu_barrier(f, gen, 1);
+        if (!sel w_err.ok) {
+            quarantine_rank_comm(dev, rg, w, comm_out_inflight, comm_in, ring_out_inflight, ring_in_inflight);
+            ret w_err;
+        }
+
+        if (op == OP_REDUCE_SCATTER) {
+            if (my_bytes > 0 && !I.copy_from_external(dev, ?rg.reduced_buf, 0, dst.store.buffer, chunk_byte_off, my_bytes)) {
+                quarantine_rank_comm(dev, rg, w, comm_out_inflight, comm_in, ring_out_inflight, ring_in_inflight);
+                ret D.Error.backend{};
+            }
+        }
+        or {
+            if (my_bytes > 0 && !I.copy_from_external(dev, ?rg.reduced_buf, 0, dst.store.buffer, my_src_off, my_bytes)) {
+                quarantine_rank_comm(dev, rg, w, comm_out_inflight, comm_in, ring_out_inflight, ring_in_inflight);
+                ret D.Error.backend{};
+            }
+            if (w > 1) {
+                var s: usize = 0;
+                for (s < w - 1) {
+                    val send_orig: usize = (rank + w - s) % w;
+                    val recv_orig: usize = (rank + w - s - 1) % w;
+                    var ss:        usize = 0;
+                    var sl:        usize = 0;
+                    var rs:        usize = 0;
+                    var rl:        usize = 0;
+                    shard_range_balanced(cur_elems, w, elem_size, send_orig, ?ss, ?sl);
+                    shard_range_balanced(cur_elems, w, elem_size, recv_orig, ?rs, ?rl);
+                    val hop_err: D.Error = exec_ring_hop(
+                        f, gen, g, rg, dst,
+                        (s == 0)::u1,
+                        chunk_byte_off + ss * elem_size,
+                        sl * elem_size,
+                        chunk_byte_off + rs * elem_size,
+                        rl * elem_size,
+                        deadline,
+                        ?ring_out_inflight,
+                        ?ring_in_inflight);
+                    if (!sel hop_err.ok) {
+                        quarantine_rank_comm(dev, rg, w, comm_out_inflight, comm_in, ring_out_inflight, ring_in_inflight);
+                        ret hop_err;
+                    }
+                    s = s + 1;
+                }
+            }
+        }
+
+        off = off + cur_elems;
+    }
+
+    if (!B.sync(dev)) { ret D.Error.backend{}; }
+    ret D.Error.ok{};
+}
+
+# execute GPU ring all_gather for one collective generation (raw byte-preserving across all 7 dtypes)
+fun exec_gpu_all_gather(
+    f: *Fabric,
+    gen: *Generation,
+    g: *D.Group,
+    src: *T.Tensor,
+    dst: *T.Tensor,
+    dtype: B.DType,
+    per_count: usize,
+    deadline: clock.Instant) D.Error {
+    val rank:        usize     = g.rank;
+    val w:           usize     = f.world;
+    val dev:         *B.Device = g.device;
+    val rg:          *RankGpu  = ?f.ranks[rank].gpu;
+    val elem_size:   usize     = B.size(dtype);
+    val chunk_elems: usize     = f.chunk_bytes / elem_size;
+    if (chunk_elems == 0) { ret D.Error.configuration{}; }
+
+    val w_err: D.Error = gpu_barrier(f, gen, 1);
+    if (!sel w_err.ok) { ret w_err; }
+
+    var ring_out_inflight: u1 = 0;
+    var ring_in_inflight:  u1 = 0;
+
+    var off: usize = 0;
+    for (off < per_count) {
+        var cur_elems: usize = per_count - off;
+        if (cur_elems > chunk_elems) { cur_elems = chunk_elems; }
+        val cbytes:  usize = cur_elems * elem_size;
+        val src_off: usize = off * elem_size;
+        val my_dst:  usize = (rank * per_count + off) * elem_size;
+
+        if (!I.copy_to_external(dev, ?rg.ring_buf, 0, src.store.buffer, src_off, cbytes) ||
+            !I.copy_from_external(dev, ?rg.ring_buf, 0, dst.store.buffer, my_dst, cbytes)) {
+            quarantine_rank_comm(dev, rg, w, 0, nil, ring_out_inflight, ring_in_inflight);
+            ret D.Error.backend{};
+        }
+
+        if (w > 1) {
+            var s: usize = 0;
+            for (s < w - 1) {
+                val send_orig: usize   = (rank + w - s) % w;
+                val recv_orig: usize   = (rank + w - s - 1) % w;
+                val hop_err:   D.Error = exec_ring_hop(
+                    f, gen, g, rg, dst,
+                    0,
+                    (send_orig * per_count + off) * elem_size,
+                    cbytes,
+                    (recv_orig * per_count + off) * elem_size,
+                    cbytes,
+                    deadline,
+                    ?ring_out_inflight,
+                    ?ring_in_inflight);
+                if (!sel hop_err.ok) {
+                    quarantine_rank_comm(dev, rg, w, 0, nil, ring_out_inflight, ring_in_inflight);
+                    ret hop_err;
+                }
+                s = s + 1;
+            }
+        }
+        off = off + cur_elems;
+    }
+
+    if (!B.sync(dev)) { ret D.Error.backend{}; }
+    ret D.Error.ok{};
+}
+
+# execute GPU ring broadcast starting at root (raw byte-preserving across all 7 dtypes)
+fun exec_gpu_broadcast(
+    f: *Fabric,
+    gen: *Generation,
+    g: *D.Group,
+    src: *T.Tensor,
+    dst: *T.Tensor,
+    root: usize,
+    total_bytes: usize,
+    deadline: clock.Instant) D.Error {
+    val rank: usize     = g.rank;
+    val w:    usize     = f.world;
+    val dev:  *B.Device = g.device;
+    val rg:   *RankGpu  = ?f.ranks[rank].gpu;
+
+    # stage root's src chunk before marking writes_started so root in-place src == dst is safe
+    val b_err: D.Error = gpu_barrier(f, gen, 1);
+    if (!sel b_err.ok) { ret b_err; }
+
+    var ring_out_inflight: u1 = 0;
+    var ring_in_inflight:  u1 = 0;
+
+    var off: usize = 0;
+    for (off < total_bytes) {
+        var cbytes: usize = total_bytes - off;
+        if (cbytes > f.chunk_bytes) { cbytes = f.chunk_bytes; }
+        val aligned: usize = align_up(cbytes, 4);
+
+        if (rank == root) {
+            if (!I.copy_to_external(dev, ?rg.ring_buf, 0, src.store.buffer, off, cbytes) ||
+                !I.copy_from_external(dev, ?rg.ring_buf, 0, dst.store.buffer, off, cbytes)) {
+                quarantine_rank_comm(dev, rg, w, 0, nil, ring_out_inflight, ring_in_inflight);
+                ret D.Error.backend{};
+            }
+        }
+
+        if (w > 1) {
+            var s: usize = 0;
+            for (s < w - 1) {
+                val sender:   usize = (root + s) % w;
+                val receiver: usize = (root + s + 1) % w;
+                if (rank == sender) {
+                    val sv: u64 = rg.ring_send_val;
+                    if (!I.release_external_buffer(dev, ?rg.ring_buf, 0, aligned, ?rg.ring_ready_sem, sv, 1)) {
+                        quarantine_rank_comm(dev, rg, w, 0, nil, ring_out_inflight, ring_in_inflight);
+                        ret D.Error.backend{};
+                    }
+                    ring_out_inflight = 1;
+                    val werr: D.Error = wait_peer_sem(f, dev, ?rg.imp_ring_done, sv, deadline);
+                    if (!sel werr.ok) {
+                        quarantine_rank_comm(dev, rg, w, 0, nil, ring_out_inflight, ring_in_inflight);
+                        ret werr;
+                    }
+                    if (!I.acquire_external_buffer(dev, ?rg.ring_buf, 0, aligned, ?rg.imp_ring_done, sv, 1)) {
+                        quarantine_rank_comm(dev, rg, w, 0, nil, ring_out_inflight, ring_in_inflight);
+                        ret D.Error.backend{};
+                    }
+                    ring_out_inflight = 0;
+                    rg.ring_send_val  = sv + 1;
+                }
+                or (rank == receiver) {
+                    val rv:   u64     = rg.ring_recv_val;
+                    val werr: D.Error = wait_peer_sem(f, dev, ?rg.imp_ring_ready, rv, deadline);
+                    if (!sel werr.ok) {
+                        quarantine_rank_comm(dev, rg, w, 0, nil, ring_out_inflight, ring_in_inflight);
+                        ret werr;
+                    }
+                    if (!I.acquire_external_buffer(dev, ?rg.imp_ring_buf, 0, aligned, ?rg.imp_ring_ready, rv, 1)) {
+                        quarantine_rank_comm(dev, rg, w, 0, nil, ring_out_inflight, ring_in_inflight);
+                        ret D.Error.backend{};
+                    }
+                    ring_in_inflight = 1;
+                    if (!I.copy_from_external(dev, ?rg.imp_ring_buf, 0, dst.store.buffer, off, cbytes)) {
+                        quarantine_rank_comm(dev, rg, w, 0, nil, ring_out_inflight, ring_in_inflight);
+                        ret D.Error.backend{};
+                    }
+                    if (s + 1 < w - 1 &&
+                        !I.copy_external_to_external(dev, ?rg.ring_buf, 0, ?rg.imp_ring_buf, 0, cbytes)) {
+                        quarantine_rank_comm(dev, rg, w, 0, nil, ring_out_inflight, ring_in_inflight);
+                        ret D.Error.backend{};
+                    }
+                    if (!I.release_external_buffer(dev, ?rg.imp_ring_buf, 0, aligned, ?rg.ring_done_sem, rv, 1)) {
+                        quarantine_rank_comm(dev, rg, w, 0, nil, ring_out_inflight, ring_in_inflight);
+                        ret D.Error.backend{};
+                    }
+                    ring_in_inflight = 0;
+                    rg.ring_recv_val = rv + 1;
+                }
+                s = s + 1;
+            }
+        }
+        off = off + cbytes;
+    }
+
+    if (!B.sync(dev)) { ret D.Error.backend{}; }
+    ret D.Error.ok{};
+}
+
+fun finish_early_exit(f: *Fabric, gen: *Generation, g: *D.Group, dst: *T.Tensor, local_error: D.Error) D.Error {
+    val out:     u8      = gen.outcome;
+    val ferr:    D.Error = gen.fault_error;
+    val ws_flag: u1      = gen.writes_started;
+    release_gen(f, gen);
+    mutex.unlock(?f.lock);
+
+    if (out == OUTCOME_REJECTED) {
+        var ret_err: D.Error = D.Error.peer_rejected{};
+        if (!sel local_error.ok) { ret_err = local_error; }
+        g.seq        = g.seq + 1;
+        g.last_error = ret_err;
+        ret ret_err;
+    }
+    if (ws_flag != 0) { mark_unusable(dst); }
+    g.faulted    = 1;
+    g.last_error = ferr;
+    ret ferr;
+}
+
+fun fabric_collective(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
+    op: u8, rop: u8, root: usize, deadline: clock.Instant) D.Error {
+    val f:         *Fabric = ctx;
+    val rank:      usize   = g.rank;
+    val seq:       u64     = g.seq;
+    val needs_src: u1      = op != OP_BROADCAST || rank == root;
+
+    # stage 1: local preflight and device sync (always performed before arrival)
+    var src_desc:    TensorDesc;
+    var dst_desc:    TensorDesc;
+    var per_rank:    usize   = 0;
+    var local_error: D.Error = preflight_local(op, rank, g.world, root, src, dst, g.device, ?src_desc, ?dst_desc, ?per_rank);
+    val meta_valid:  u1      = sel local_error.ok;
+    var stage_ok:    u1      = meta_valid;
+
+    if (stage_ok != 0 && !B.sync(g.device)) {
+        local_error = D.Error.backend{};
+        stage_ok    = 0;
+    }
+
+    # stage 2: enter generation and decide GPU P2P vs host-staged mode once all ranks arrive
+    var staged:       *u64  = nil;
+    var staged_words: usize = 0;
+
+    mutex.lock(?f.lock);
+    if (f.initialized == 0 || g.world != f.world || rank >= f.world ||
+        f.ranks[rank].active == 0 || f.ranks[rank].device != g.device) {
+        mutex.unlock(?f.lock);
+        g.last_error = D.Error.configuration{};
+        ret D.Error.configuration{};
+    }
+    if (f.faulted != 0) {
+        val ret_err: D.Error = arrival_fault_error(f, seq);
+        mutex.unlock(?f.lock);
+        g.faulted    = 1;
+        g.last_error = ret_err;
+        ret ret_err;
+    }
+    if (f.closed != 0) {
+        f.faulted      = 1;
+        f.fault_error  = D.Error.peer_lost{};
+        f.fault_is_p2p = 0;
+        f.fault_seq    = seq;
+        mutex.unlock(?f.lock);
+        g.faulted    = 1;
+        g.last_error = D.Error.peer_lost{};
+        ret D.Error.peer_lost{};
+    }
+
+    val gen: *Generation = ?f.gens[(seq & 1)::usize];
+    if (gen.phase == PHASE_IDLE) {
+        if (seq != f.next_seq) {
+            f.faulted      = 1;
+            f.fault_error  = D.Error.mismatch{};
+            f.fault_is_p2p = 0;
+            f.fault_seq    = seq;
+            fault_pending_all(f, D.Error.mismatch{}, D.Error.faulted{});
+            mutex.unlock(?f.lock);
+            g.faulted    = 1;
+            g.last_error = D.Error.mismatch{};
+            ret D.Error.mismatch{};
+        }
+        gen.seq     = seq;
+        gen.phase   = PHASE_PREFLIGHT;
+        gen.outcome = OUTCOME_PENDING;
+    }
+    or (gen.seq != seq || gen.phase != PHASE_PREFLIGHT || gen.retired != 0 || gen.entries[rank].entered != 0) {
+        fault_generation(f, gen, D.Error.mismatch{});
+        mutex.unlock(?f.lock);
+        g.faulted    = 1;
+        g.last_error = D.Error.mismatch{};
+        ret D.Error.mismatch{};
+    }
+
+    gen.refs          = gen.refs + 1;
+    gen.entries[rank] = RankEntry{
+        entered:        1,
+        op:             op,
+        reduce_op:      rop,
+        root:           root,
+        meta_valid:     meta_valid,
+        src_dtype:      src_desc.dtype,
+        dst_dtype:      dst_desc.dtype,
+        per_rank_count: 0,
+        local_error:    local_error
+    };
+    if (meta_valid != 0) { gen.entries[rank].per_rank_count = per_rank; }
+    gen.arrived = gen.arrived + 1;
+
+    if (gen.has_deadline == 0 || clock.instant_before(deadline, gen.deadline)) {
+        val tightened: u1 = gen.has_deadline != 0;
+        gen.has_deadline = 1;
+        gen.deadline     = deadline;
+        if (tightened != 0) { condition.broadcast(?f.changed); }
+    }
+
+    if (gen.op == 0) {
+        gen.op        = op;
+        gen.reduce_op = rop;
+        gen.root      = root;
+    }
+    or (gen.op != op || gen.reduce_op != rop || gen.root != root) {
+        fault_generation(f, gen, D.Error.mismatch{});
+    }
+
+    if (gen.outcome == OUTCOME_PENDING && gen.arrived == f.world) {
+        val dl_pre: u8 = check_deadline(gen.deadline);
+        if (dl_pre == DEADLINE_EXPIRED)   { fault_generation(f, gen, D.Error.timeout{}); }
+        or (dl_pre == DEADLINE_CLOCK_ERR) { fault_generation(f, gen, D.Error.backend{}); }
+        or (any_local_rejection(gen, f.world) != 0) {
+            gen.outcome = OUTCOME_REJECTED;
+            gen.phase   = PHASE_DONE;
+            gen.retired = 1;
+            f.next_seq  = seq + 1;
+            condition.broadcast(?f.changed);
+        }
+        or (!metadata_agrees(gen, f.world)) {
+            fault_generation(f, gen, D.Error.mismatch{});
+        }
+        or {
+            val gpu_ok:        u1      = probe_collective_gpu(f);
+            val dt:            B.DType = gen.entries[0].dst_dtype;
+            val is_double_red: u1      = (op == OP_ALL_REDUCE || op == OP_REDUCE_SCATTER) && sel dt.double;
+            if (gpu_ok != 0 && !is_double_red) {
+                gen.use_gpu = 1;
+                gen.phase   = PHASE_GPU_EXEC;
+            }
+            or {
+                gen.use_gpu = 0;
+                gen.phase   = PHASE_REDUCING;
+            }
+            condition.broadcast(?f.changed);
+        }
+    }
+
+    # wait until preflight resolves into PHASE_GPU_EXEC, PHASE_REDUCING, or PHASE_DONE
+    for (gen.phase == PHASE_PREFLIGHT) {
+        val dl: clock.Instant = gen.deadline;
+        val st: u8            = check_deadline(dl);
+        if (st == DEADLINE_EXPIRED) {
+            fault_generation(f, gen, D.Error.timeout{});
+            brk;
+        }
+        if (st == DEADLINE_CLOCK_ERR) {
+            fault_generation(f, gen, D.Error.backend{});
+            brk;
+        }
+        val ws: condition.WaitStatus = condition.wait_until(?f.changed, ?f.lock, dl);
+        if (gen.phase != PHASE_PREFLIGHT) { brk; }
+        if (sel ws.timed_out) {
+            fault_generation(f, gen, D.Error.timeout{});
+            brk;
+        }
+        if (sel ws.invalid || sel ws.failed) {
+            fault_generation(f, gen, D.Error.backend{});
+            brk;
+        }
+    }
+    if (gen.phase == PHASE_DONE) {
+        ret finish_early_exit(f, gen, g, dst, local_error);
+    }
+
+    val use_gpu:   u1            = gen.use_gpu;
+    val eff_dl:    clock.Instant = gen.deadline;
+    val com_dtype: B.DType       = gen.entries[0].dst_dtype;
+    val com_count: usize         = gen.entries[0].per_rank_count;
+    val com_root:  usize         = gen.root;
+
+    if (use_gpu != 0) {
+        mutex.unlock(?f.lock);
+        var exec_err: D.Error = D.Error.ok{};
+        if (op == OP_ALL_REDUCE || op == OP_REDUCE_SCATTER) {
+            exec_err = exec_gpu_reduce(f, gen, g, src, dst, op, rop, com_dtype, com_count, eff_dl);
+        }
+        or (op == OP_ALL_GATHER) {
+            exec_err = exec_gpu_all_gather(f, gen, g, src, dst, com_dtype, com_count, eff_dl);
+        }
+        or {
+            exec_err = exec_gpu_broadcast(f, gen, g, src, dst, com_root, dst_desc.bytes, eff_dl);
+        }
+
+        mutex.lock(?f.lock);
+        if (gen.outcome == OUTCOME_PENDING) {
+            if (f.faulted != 0 || f.closed != 0) {
+                fault_generation(f, gen, cross_fault_or_lost(f));
+            }
+            or (!sel exec_err.ok) {
+                fault_generation(f, gen, exec_err);
+            }
+            or {
+                val dl_done: u8 = check_deadline(gen.deadline);
+                if (dl_done == DEADLINE_EXPIRED)   { fault_generation(f, gen, D.Error.timeout{}); }
+                or (dl_done == DEADLINE_CLOCK_ERR) { fault_generation(f, gen, D.Error.backend{}); }
+                or {
+                    gen.completed = gen.completed + 1;
+                    if (gen.completed == f.world) {
+                        gen.outcome = OUTCOME_OK;
+                        gen.phase   = PHASE_DONE;
+                        gen.retired = 1;
+                        f.next_seq  = gen.seq + 1;
+                        condition.broadcast(?f.changed);
+                    }
+                }
+            }
+        }
+        wait_completion(f, gen);
+        val final_outcome:  u8      = gen.outcome;
+        val final_err:      D.Error = gen.fault_error;
+        val writes_started: u1      = gen.writes_started;
+        release_gen(f, gen);
+        mutex.unlock(?f.lock);
+
+        if (final_outcome == OUTCOME_OK) {
+            bump_storage_version(dst.store);
+            g.seq        = g.seq + 1;
+            g.last_error = D.Error.ok{};
+            ret D.Error.ok{};
+        }
+        if (writes_started != 0) { mark_unusable(dst); }
+        g.faulted    = 1;
+        g.last_error = final_err;
+        ret final_err;
+    }
+
+    # host-staged fallback matching smll.dist.rendezvous bit-for-bit
+    var alloc_bytes: usize = 0;
+    if (op == OP_ALL_GATHER && rank == 0) {
+        alloc_bytes = dst_desc.bytes;
+    }
+    or (op == OP_BROADCAST && rank != com_root) {
+        alloc_bytes = 0;
+    }
+    or {
+        alloc_bytes = src_desc.bytes;
+    }
+
+    var host_err: D.Error = D.Error.ok{};
+    if (alloc_bytes != 0) {
+        val want_words: usize              = bytes_to_words(alloc_bytes);
+        val sres:       res[*u64, A.Error] = A.allocate[u64](?f.alloc, want_words);
+        if (sel sres.err) {
+            host_err = D.Error.allocation{};
+        }
+        or {
+            staged       = sres.ok;
+            staged_words = want_words;
+        }
+    }
+    if (sel host_err.ok && needs_src != 0 && staged != nil) {
+        gen.entries[rank].staged       = staged;
+        gen.entries[rank].staged_words = staged_words;
+        staged                         = nil;
+        staged_words                   = 0;
+        val buf_ptr: *u64 = gen.entries[rank].staged;
+        mutex.unlock(?f.lock);
+        if (!B.transfer(src.store.buffer, 0, buf_ptr::ptr, src_desc.bytes, 0)) {
+            host_err = D.Error.backend{};
+        }
+        mutex.lock(?f.lock);
+    }
+    or (staged != nil) {
+        free_staged(f, staged, staged_words);
+        staged       = nil;
+        staged_words = 0;
+    }
+
+    if (!sel host_err.ok && gen.outcome == OUTCOME_PENDING) {
+        fault_generation(f, gen, host_err);
+    }
+
+    # reuse bar_count to wait until all ranks finish downloading into host staging
+    if (gen.outcome == OUTCOME_PENDING) {
+        gen.bar_count = gen.bar_count + 1;
+        if (gen.bar_count == f.world) {
+            val dl_pre: u8 = check_deadline(gen.deadline);
+            if (dl_pre == DEADLINE_EXPIRED)   { fault_generation(f, gen, D.Error.timeout{}); }
+            or (dl_pre == DEADLINE_CLOCK_ERR) { fault_generation(f, gen, D.Error.backend{}); }
+            or (op == OP_BROADCAST) {
+                gen.result         = gen.entries[com_root].staged;
+                gen.phase          = PHASE_WRITING;
+                gen.writes_started = 1;
+                condition.broadcast(?f.changed);
+            }
+            or {
+                val red_w:    usize               = f.world;
+                val ptrs_res: res[**u64, A.Error] = A.allocate[*u64](?f.alloc, red_w);
+                if (sel ptrs_res.err) {
+                    fault_generation(f, gen, D.Error.allocation{});
+                }
+                or {
+                    val ptrs: **u64 = ptrs_res.ok;
+                    var k:    usize = 0;
+                    for (k < red_w) {
+                        ptrs[k] = gen.entries[k].staged;
+                        k       = k + 1;
+                    }
+                    mutex.unlock(?f.lock);
+                    if (op == OP_ALL_GATHER) {
+                        val shard_bytes: usize = com_count * B.size(com_dtype);
+                        val out_bytes:   *u8   = ptrs[0]::*u8;
+                        var k2:          usize = 1;
+                        for (k2 < red_w) {
+                            memory.raw_copy(?out_bytes[k2 * shard_bytes], ptrs[k2]::*u8, shard_bytes);
+                            k2 = k2 + 1;
+                        }
+                    }
+                    or {
+                        var total_count: usize = com_count;
+                        if (op == OP_REDUCE_SCATTER) { total_count = com_count * red_w; }
+                        PM.reduce_staged(ptrs, red_w, total_count, com_dtype, rop::u32);
+                    }
+                    mutex.lock(?f.lock);
+                    A.deallocate[*u64](?f.alloc, ptrs, red_w);
+                    if (gen.retired == 0 && f.faulted == 0 && f.closed == 0) {
+                        val dl_post: u8 = check_deadline(gen.deadline);
+                        if (dl_post == DEADLINE_EXPIRED)   { fault_generation(f, gen, D.Error.timeout{}); }
+                        or (dl_post == DEADLINE_CLOCK_ERR) { fault_generation(f, gen, D.Error.backend{}); }
+                        or {
+                            gen.result         = gen.entries[0].staged;
+                            gen.phase          = PHASE_WRITING;
+                            gen.writes_started = 1;
+                            condition.broadcast(?f.changed);
+                        }
+                    }
+                    or (gen.outcome == OUTCOME_PENDING) {
+                        fault_generation(f, gen, cross_fault_or_lost(f));
+                    }
+                }
+            }
+        }
+    }
+
+    wait_preflight_or_reduce(f, gen);
+    if (gen.phase == PHASE_DONE) {
+        ret finish_early_exit(f, gen, g, dst, local_error);
+    }
+
+    if (gen.outcome == OUTCOME_PENDING && (f.faulted != 0 || f.closed != 0)) {
+        fault_generation(f, gen, cross_fault_or_lost(f));
+    }
+    if (gen.outcome == OUTCOME_PENDING) {
+        val dl_wr: u8 = check_deadline(gen.deadline);
+        if (dl_wr == DEADLINE_EXPIRED)   { fault_generation(f, gen, D.Error.timeout{}); }
+        or (dl_wr == DEADLINE_CLOCK_ERR) { fault_generation(f, gen, D.Error.backend{}); }
+    }
+    if (gen.outcome == OUTCOME_PENDING) {
+        val result_ptr: *u64 = gen.result;
+        mutex.unlock(?f.lock);
+        var write_ok: u1 = 0;
+        if (result_ptr != nil) {
+            val base_bytes: *u8 = result_ptr::*u8;
+            var upload_ptr: ptr = result_ptr::ptr;
+            if (op == OP_REDUCE_SCATTER) {
+                upload_ptr = ?base_bytes[rank * dst_desc.bytes];
+            }
+            write_ok = B.transfer(dst.store.buffer, 0, upload_ptr, dst_desc.bytes, 1);
+        }
+        if (write_ok) { write_ok = B.sync(g.device); }
+        mutex.lock(?f.lock);
+        gen.entries[rank].wrote = 1;
+        if (!write_ok) { gen.entries[rank].write_error = 1; }
+        if (gen.outcome == OUTCOME_PENDING) {
+            if (f.faulted != 0 || f.closed != 0) {
+                fault_generation(f, gen, cross_fault_or_lost(f));
+            }
+            or {
+                val dl_done: u8 = check_deadline(gen.deadline);
+                if (dl_done == DEADLINE_EXPIRED)   { fault_generation(f, gen, D.Error.timeout{}); }
+                or (dl_done == DEADLINE_CLOCK_ERR) { fault_generation(f, gen, D.Error.backend{}); }
+                or (!write_ok)                     { fault_generation(f, gen, D.Error.backend{}); }
+                or {
+                    gen.completed = gen.completed + 1;
+                    if (gen.completed == f.world) {
+                        gen.outcome = OUTCOME_OK;
+                        gen.phase   = PHASE_DONE;
+                        gen.retired = 1;
+                        f.next_seq  = gen.seq + 1;
+                        condition.broadcast(?f.changed);
+                    }
+                }
+            }
+        }
+    }
+
+    wait_completion(f, gen);
+    val final_outcome:  u8      = gen.outcome;
+    val final_err:      D.Error = gen.fault_error;
+    val writes_started: u1      = gen.writes_started;
+    release_gen(f, gen);
+    mutex.unlock(?f.lock);
+
+    if (final_outcome == OUTCOME_OK) {
+        bump_storage_version(dst.store);
+        g.seq        = g.seq + 1;
+        g.last_error = D.Error.ok{};
+        ret D.Error.ok{};
+    }
+    if (writes_started != 0) { mark_unusable(dst); }
+    g.faulted    = 1;
+    g.last_error = final_err;
+    ret final_err;
+}
+
+fun fabric_all_reduce(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor, op: D.ReduceOp, deadline: clock.Instant) D.Error {
+    ret fabric_collective(ctx, g, src, dst, OP_ALL_REDUCE, reduce_op_code(op), 0, deadline);
+}
+
+fun fabric_all_gather(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor, deadline: clock.Instant) D.Error {
+    ret fabric_collective(ctx, g, src, dst, OP_ALL_GATHER, 0, 0, deadline);
+}
+
+fun fabric_reduce_scatter(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor, op: D.ReduceOp, deadline: clock.Instant) D.Error {
+    ret fabric_collective(ctx, g, src, dst, OP_REDUCE_SCATTER, reduce_op_code(op), 0, deadline);
+}
+
+fun fabric_broadcast(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor, root: usize, deadline: clock.Instant) D.Error {
+    ret fabric_collective(ctx, g, src, dst, OP_BROADCAST, 0, root, deadline);
+}
+
+fun p2p_hash(sr: usize, dr: usize) usize {
+    var h: u64 = (sr::u64 * 0x9e3779b97f4a7c15u64) ^ (dr::u64 + 0xbf58476d1ce4e5b9u64);
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9u64;
+    h = (h ^ (h >> 27)) * 0x94d049bb133111ebu64;
+    h = h ^ (h >> 31);
+    ret h::usize;
+}
+
+fun find_p2p_counter(f: *Fabric, sr: usize, dr: usize) *P2PCounter {
+    if (f.p2p_counters == nil || f.p2p_counter_cap == 0) { ret nil; }
+    val mask: usize = f.p2p_counter_cap - 1;
+    var idx:  usize = p2p_hash(sr, dr) & mask;
+    for (f.p2p_counters[idx].used != 0) {
+        if (f.p2p_counters[idx].src_rank == sr && f.p2p_counters[idx].dst_rank == dr) {
+            ret ?f.p2p_counters[idx];
+        }
+        idx = (idx + 1) & mask;
+    }
+    ret nil;
+}
+
+fun ensure_p2p_counter(f: *Fabric, sr: usize, dr: usize) *P2PCounter {
+    val existing: *P2PCounter = find_p2p_counter(f, sr, dr);
+    if (existing != nil) { ret existing; }
+
+    if (f.p2p_counter_cap == 0 || f.p2p_counter_len >= f.p2p_counter_cap / 2) {
+        var new_cap: usize = 8;
+        if (f.p2p_counter_cap != 0) {
+            if (f.p2p_counter_cap > MAX_USIZE / 2) { ret nil; }
+            new_cap = f.p2p_counter_cap * 2;
+        }
+        if (new_cap > MAX_USIZE / $size_of(P2PCounter)) { ret nil; }
+        val nres: res[*P2PCounter, A.Error] = A.zallocate[P2PCounter](?f.alloc, new_cap);
+        if (sel nres.err) { ret nil; }
+        val ntab:  *P2PCounter = nres.ok;
+        val nmask: usize       = new_cap - 1;
+        if (f.p2p_counters != nil) {
+            var i: usize = 0;
+            for (i < f.p2p_counter_cap) {
+                if (f.p2p_counters[i].used != 0) {
+                    var j: usize = p2p_hash(f.p2p_counters[i].src_rank, f.p2p_counters[i].dst_rank) & nmask;
+                    for (ntab[j].used != 0) { j = (j + 1) & nmask; }
+                    ntab[j] = f.p2p_counters[i];
+                }
+                i = i + 1;
+            }
+            A.deallocate[P2PCounter](?f.alloc, f.p2p_counters, f.p2p_counter_cap);
+        }
+        f.p2p_counters    = ntab;
+        f.p2p_counter_cap = new_cap;
+    }
+
+    val mask: usize = f.p2p_counter_cap - 1;
+    var idx:  usize = p2p_hash(sr, dr) & mask;
+    for (f.p2p_counters[idx].used != 0) { idx = (idx + 1) & mask; }
+    f.p2p_counters[idx] = P2PCounter{used: 1, src_rank: sr, dst_rank: dr};
+    f.p2p_counter_len   = f.p2p_counter_len + 1;
+    ret ?f.p2p_counters[idx];
+}
+
+fun preflight_p2p_src(src: *T.Tensor, device: *B.Device, out_desc: *TensorDesc) D.Error {
+    if (src == nil) { ret D.Error.configuration{}; }
+    val desc_err: D.Error = check_tensor_desc(src, device, out_desc);
+    if (!sel desc_err.ok) { ret desc_err; }
+    if (!T.dense(src) || out_desc.bytes > src.store.buffer.bytes || out_desc.bytes > MAX_USIZE - 7) {
+        ret D.Error.shape{};
+    }
+    ret D.Error.ok{};
+}
+
+fun preflight_p2p_dst(dst: *T.Tensor, device: *B.Device, out_desc: *TensorDesc) D.Error {
+    val src_err: D.Error = preflight_p2p_src(dst, device, out_desc);
+    if (!sel src_err.ok) { ret src_err; }
+    val dst_root: *T.Storage = dst.store.root.store;
+    if (dst_root.owner == nil || dst_root.slot == nil || dst_root.binding != nil) {
+        ret D.Error.shape{};
+    }
+    ret D.Error.ok{};
+}
+
+fun release_p2p(f: *Fabric, tr: *P2PTransfer) {
+    tr.refs           = tr.refs - 1;
+    f.active_p2p_refs = f.active_p2p_refs - 1;
+    if (tr.refs != 0) { ret; }
+    if (tr.recv_scratch != nil) {
+        A.deallocate[u64](?f.alloc, tr.recv_scratch, tr.recv_words);
+    }
+    @tr = P2PTransfer{};
+}
+
+fun wait_p2p_preflight(f: *Fabric, tr: *P2PTransfer) {
+    for (tr.phase == P2P_PHASE_PREFLIGHT) {
+        val dl: clock.Instant = tr.deadline;
+        val st: u8            = check_deadline(dl);
+        if (st == DEADLINE_EXPIRED) {
+            fault_p2p(f, tr, D.Error.timeout{});
+            ret;
+        }
+        if (st == DEADLINE_CLOCK_ERR) {
+            fault_p2p(f, tr, D.Error.backend{});
+            ret;
+        }
+        val ws: condition.WaitStatus = condition.wait_until(?f.changed, ?f.lock, dl);
+        if (tr.phase != P2P_PHASE_PREFLIGHT) { ret; }
+        if (sel ws.timed_out) {
+            fault_p2p(f, tr, D.Error.timeout{});
+            ret;
+        }
+        if (sel ws.invalid || sel ws.failed) {
+            fault_p2p(f, tr, D.Error.backend{});
+            ret;
+        }
+    }
+}
+
+fun wait_p2p_preflight_or_streaming(f: *Fabric, tr: *P2PTransfer) {
+    for (tr.phase == P2P_PHASE_PREFLIGHT || tr.phase == P2P_PHASE_STREAMING) {
+        val dl: clock.Instant = tr.deadline;
+        val st: u8            = check_deadline(dl);
+        if (st == DEADLINE_EXPIRED) {
+            fault_p2p(f, tr, D.Error.timeout{});
+            ret;
+        }
+        if (st == DEADLINE_CLOCK_ERR) {
+            fault_p2p(f, tr, D.Error.backend{});
+            ret;
+        }
+        val ws: condition.WaitStatus = condition.wait_until(?f.changed, ?f.lock, dl);
+        if (tr.phase != P2P_PHASE_PREFLIGHT && tr.phase != P2P_PHASE_STREAMING) { ret; }
+        if (sel ws.timed_out) {
+            fault_p2p(f, tr, D.Error.timeout{});
+            ret;
+        }
+        if (sel ws.invalid || sel ws.failed) {
+            fault_p2p(f, tr, D.Error.backend{});
+            ret;
+        }
+    }
+}
+
+fun wait_p2p_completion(f: *Fabric, tr: *P2PTransfer) {
+    for (tr.outcome == OUTCOME_PENDING) {
+        val dl: clock.Instant = tr.deadline;
+        val st: u8            = check_deadline(dl);
+        if (st == DEADLINE_EXPIRED) {
+            fault_p2p(f, tr, D.Error.timeout{});
+            ret;
+        }
+        if (st == DEADLINE_CLOCK_ERR) {
+            fault_p2p(f, tr, D.Error.backend{});
+            ret;
+        }
+        val ws: condition.WaitStatus = condition.wait_until(?f.changed, ?f.lock, dl);
+        if (tr.outcome != OUTCOME_PENDING) { ret; }
+        if (sel ws.timed_out) {
+            fault_p2p(f, tr, D.Error.timeout{});
+            ret;
+        }
+        if (sel ws.invalid || sel ws.failed) {
+            fault_p2p(f, tr, D.Error.backend{});
+            ret;
+        }
+    }
+}
+
+fun exec_gpu_p2p(f: *Fabric, tr: *P2PTransfer, g: *D.Group, tensor: *T.Tensor,
+    sr: usize, dr: usize, is_recv: u1, total_bytes: usize, deadline: clock.Instant) D.Error {
+    val pair:     *P2PGpuPair = ?f.p2p_gpu[sr * f.world + dr];
+    val dev:      *B.Device   = g.device;
+    var inflight: u1          = 0;
+
+    var off: usize = 0;
+    var v:   u64   = 1;
+    mutex.lock(?f.lock);
+    v = pair.sem_val;
+    mutex.unlock(?f.lock);
+
+    for (off < total_bytes) {
+        var cbytes: usize = total_bytes - off;
+        if (cbytes > pair.buf_bytes) { cbytes = pair.buf_bytes; }
+        val aligned: usize = align_up(cbytes, 4);
+
+        if (is_recv == 0) {
+            if (!I.copy_to_external(dev, ?pair.src_buf, 0, tensor.store.buffer, off, cbytes) ||
+                !I.release_external_buffer(dev, ?pair.src_buf, 0, aligned, ?pair.ready_sem, v, 1)) {
+                if (inflight != 0 && !pair.src_quarantined) {
+                    pair.src_quarantined = 1;
+                    I.quarantine_external(dev, ?pair.src_buf, nil, 0);
+                }
+                ret D.Error.backend{};
+            }
+            inflight = 1;
+            val werr: D.Error = wait_peer_sem(f, dev, ?pair.imp_done_sem, v, deadline);
+            if (!sel werr.ok) {
+                pair.src_quarantined = 1;
+                I.quarantine_external(dev, ?pair.src_buf, nil, 0);
+                ret werr;
+            }
+            if (!I.acquire_external_buffer(dev, ?pair.src_buf, 0, aligned, ?pair.imp_done_sem, v, 1)) {
+                pair.src_quarantined = 1;
+                I.quarantine_external(dev, ?pair.src_buf, nil, 0);
+                ret D.Error.backend{};
+            }
+            inflight = 0;
+        }
+        or {
+            val werr: D.Error = wait_peer_sem(f, dev, ?pair.imp_ready_sem, v, deadline);
+            if (!sel werr.ok) { ret werr; }
+            if (!I.acquire_external_buffer(dev, ?pair.dst_imp_buf, 0, aligned, ?pair.imp_ready_sem, v, 1)) {
+                pair.dst_quarantined = 1;
+                I.quarantine_external(dev, ?pair.dst_imp_buf, nil, 0);
+                ret D.Error.backend{};
+            }
+            inflight = 1;
+            mutex.lock(?f.lock);
+            tr.writes_started = 1;
+            mutex.unlock(?f.lock);
+
+            if (!I.copy_from_external(dev, ?pair.dst_imp_buf, 0, tensor.store.buffer, off, cbytes) ||
+                !I.release_external_buffer(dev, ?pair.dst_imp_buf, 0, aligned, ?pair.done_sem, v, 1)) {
+                pair.dst_quarantined = 1;
+                I.quarantine_external(dev, ?pair.dst_imp_buf, nil, 0);
+                ret D.Error.backend{};
+            }
+            inflight = 0;
+        }
+
+        v   = v + 1;
+        off = off + cbytes;
+    }
+
+    if (!B.sync(dev)) { ret D.Error.backend{}; }
+    if (is_recv == 0) {
+        mutex.lock(?f.lock);
+        pair.sem_val = v;
+        mutex.unlock(?f.lock);
+    }
+    ret D.Error.ok{};
+}
+
+fun fabric_p2p(ctx: ptr, g: *D.Group, tensor: *T.Tensor, peer: usize, is_recv: u1, deadline: clock.Instant) D.Error {
+    val f: *Fabric = ctx;
+    if (f == nil) {
+        g.last_error = D.Error.configuration{};
+        ret D.Error.configuration{};
+    }
+    val rank: usize = g.rank;
+    var sr:   usize = rank;
+    var dr:   usize = peer;
+    if (is_recv != 0) {
+        sr = peer;
+        dr = rank;
+    }
+
+    var desc:        TensorDesc;
+    var local_error: D.Error;
+    if (is_recv != 0) { local_error = preflight_p2p_dst(tensor, g.device, ?desc); }
+    or                { local_error = preflight_p2p_src(tensor, g.device, ?desc); }
+    var stage_ok: u1 = sel local_error.ok;
+    if (stage_ok != 0 && !B.sync(g.device)) {
+        local_error = D.Error.backend{};
+        stage_ok    = 0;
+    }
+
+    mutex.lock(?f.lock);
+    if (f.initialized == 0 || g.world != f.world || rank >= f.world || peer >= f.world || peer == rank ||
+        f.ranks[rank].active == 0 || f.ranks[rank].device != g.device) {
+        mutex.unlock(?f.lock);
+        g.last_error = D.Error.configuration{};
+        ret D.Error.configuration{};
+    }
+
+    var ctr:      *P2PCounter = find_p2p_counter(f, sr, dr);
+    var seq:      u64         = 0;
+    var next_seq: u64         = 0;
+    if (ctr != nil) {
+        if (is_recv != 0) { seq = ctr.recv_seq; }
+        or                { seq = ctr.send_seq; }
+        next_seq = ctr.next_seq;
+    }
+
+    if (f.faulted != 0) {
+        val ret_err: D.Error = arrival_p2p_fault_error(f, sr, dr, seq);
+        mutex.unlock(?f.lock);
+        g.faulted    = 1;
+        g.last_error = ret_err;
+        ret ret_err;
+    }
+    if (f.closed != 0) {
+        f.faulted      = 1;
+        f.fault_error  = D.Error.peer_lost{};
+        f.fault_is_p2p = 1;
+        f.fault_src    = sr;
+        f.fault_dst    = dr;
+        f.fault_seq    = seq;
+        mutex.unlock(?f.lock);
+        g.faulted    = 1;
+        g.last_error = D.Error.peer_lost{};
+        ret D.Error.peer_lost{};
+    }
+
+    if (ctr == nil) {
+        ctr = ensure_p2p_counter(f, sr, dr);
+        if (ctr == nil) {
+            val local_ok: u1 = sel local_error.ok;
+            if (local_ok != 0) { local_error = D.Error.allocation{}; }
+            stage_ok = 0;
+        }
+    }
+
+    var found:       *P2PTransfer = nil;
+    var free_slot:   *P2PTransfer = nil;
+    var retired_dup: u1           = 0;
+    if (f.p2p_pool != nil) {
+        var i: usize = 0;
+        for (i < f.world) {
+            val slot: *P2PTransfer = ?f.p2p_pool[i];
+            if (slot.refs != 0) {
+                if (slot.src_rank == sr && slot.dst_rank == dr && slot.seq == seq) {
+                    if (slot.retired != 0) { retired_dup = 1; }
+                    or                     { found = slot; }
+                }
+            }
+            or (slot.phase == P2P_PHASE_IDLE && free_slot == nil) {
+                free_slot = slot;
+            }
+            i = i + 1;
+        }
+    }
+
+    if (retired_dup != 0 || (found == nil && (seq != next_seq || free_slot == nil))) {
+        f.faulted      = 1;
+        f.fault_error  = D.Error.mismatch{};
+        f.fault_is_p2p = 1;
+        f.fault_src    = sr;
+        f.fault_dst    = dr;
+        f.fault_seq    = seq;
+        fault_pending_all(f, D.Error.faulted{}, D.Error.faulted{});
+        mutex.unlock(?f.lock);
+        g.faulted    = 1;
+        g.last_error = D.Error.mismatch{};
+        ret D.Error.mismatch{};
+    }
+
+    var tr: *P2PTransfer = found;
+    if (tr != nil) {
+        var own_entered: u1 = tr.sender_entered;
+        if (is_recv != 0) { own_entered = tr.receiver_entered; }
+        if (tr.phase != P2P_PHASE_PREFLIGHT || own_entered != 0) {
+            fault_p2p(f, tr, D.Error.mismatch{});
+            mutex.unlock(?f.lock);
+            g.faulted    = 1;
+            g.last_error = D.Error.mismatch{};
+            ret D.Error.mismatch{};
+        }
+    }
+    or {
+        tr  = free_slot;
+        @tr = P2PTransfer{src_rank: sr, dst_rank: dr, seq: seq, phase: P2P_PHASE_PREFLIGHT, outcome: OUTCOME_PENDING};
+    }
+
+    tr.refs           = tr.refs + 1;
+    f.active_p2p_refs = f.active_p2p_refs + 1;
+    if (is_recv != 0) {
+        tr.receiver_entered = 1;
+        tr.receiver_error   = local_error;
+        if (stage_ok != 0) {
+            tr.dst_dtype = desc.dtype;
+            tr.dst_count = tensor.count;
+        }
+    }
+    or {
+        tr.sender_entered = 1;
+        tr.sender_error   = local_error;
+        if (stage_ok != 0) {
+            tr.src_dtype = desc.dtype;
+            tr.src_count = tensor.count;
+        }
+    }
+
+    if (tr.has_deadline == 0 || clock.instant_before(deadline, tr.deadline)) {
+        val tightened: u1 = tr.has_deadline != 0;
+        tr.has_deadline = 1;
+        tr.deadline     = deadline;
+        if (tightened != 0) { condition.broadcast(?f.changed); }
+    }
+
+    if (tr.sender_entered != 0 && tr.receiver_entered != 0) {
+        val dl_st: u8 = check_deadline(tr.deadline);
+        if (dl_st == DEADLINE_EXPIRED)   { fault_p2p(f, tr, D.Error.timeout{}); }
+        or (dl_st == DEADLINE_CLOCK_ERR) { fault_p2p(f, tr, D.Error.backend{}); }
+        or (!sel tr.sender_error.ok || !sel tr.receiver_error.ok) {
+            val c: *P2PCounter = find_p2p_counter(f, sr, dr);
+            if (c == nil) { fault_p2p(f, tr, D.Error.allocation{}); }
+            or {
+                tr.outcome = OUTCOME_REJECTED;
+                tr.phase   = P2P_PHASE_DONE;
+                tr.retired = 1;
+                c.next_seq = tr.seq + 1;
+                condition.broadcast(?f.changed);
+            }
+        }
+        or (!B.same(tr.src_dtype, tr.dst_dtype) || tr.src_count != tr.dst_count) {
+            fault_p2p(f, tr, D.Error.mismatch{});
+        }
+        or {
+            tr.total_bytes = desc.bytes;
+            if (!sel f.mode.host_staged && ensure_p2p_pair_gpu(f, sr, dr)) {
+                tr.use_gpu = 1;
+                tr.phase   = P2P_PHASE_GPU_EXEC;
+            }
+            or {
+                val want_words: usize              = bytes_to_words(desc.bytes);
+                val sres:       res[*u64, A.Error] = A.allocate[u64](?f.alloc, want_words);
+                if (sel sres.err) {
+                    tr.receiver_error = D.Error.allocation{};
+                    val c: *P2PCounter = find_p2p_counter(f, sr, dr);
+                    if (c == nil) { fault_p2p(f, tr, D.Error.allocation{}); }
+                    or {
+                        tr.outcome = OUTCOME_REJECTED;
+                        tr.phase   = P2P_PHASE_DONE;
+                        tr.retired = 1;
+                        c.next_seq = tr.seq + 1;
+                    }
+                }
+                or {
+                    tr.recv_scratch = sres.ok;
+                    tr.recv_words   = want_words;
+                    tr.use_gpu      = 0;
+                    tr.phase        = P2P_PHASE_STREAMING;
+                }
+            }
+            condition.broadcast(?f.changed);
+        }
+    }
+
+    if (is_recv != 0) {
+        for (tr.phase == P2P_PHASE_PREFLIGHT) {
+            val dl: clock.Instant = tr.deadline;
+            val st: u8            = check_deadline(dl);
+            if (st == DEADLINE_EXPIRED) {
+                fault_p2p(f, tr, D.Error.timeout{});
+                brk;
+            }
+            if (st == DEADLINE_CLOCK_ERR) {
+                fault_p2p(f, tr, D.Error.backend{});
+                brk;
+            }
+            val ws: condition.WaitStatus = condition.wait_until(?f.changed, ?f.lock, dl);
+            if (tr.phase != P2P_PHASE_PREFLIGHT) { brk; }
+            if (sel ws.timed_out) {
+                fault_p2p(f, tr, D.Error.timeout{});
+                brk;
+            }
+            if (sel ws.invalid || sel ws.failed) {
+                fault_p2p(f, tr, D.Error.backend{});
+                brk;
+            }
+        }
+    }
+    or {
+        wait_p2p_preflight(f, tr);
+    }
+
+    if (tr.phase == P2P_PHASE_GPU_EXEC) {
+        val total:  usize         = tr.total_bytes;
+        val eff_dl: clock.Instant = tr.deadline;
+        mutex.unlock(?f.lock);
+        val p2p_err: D.Error = exec_gpu_p2p(f, tr, g, tensor, sr, dr, is_recv, total, eff_dl);
+        mutex.lock(?f.lock);
+        if (tr.outcome == OUTCOME_PENDING) {
+            if (f.faulted != 0 || f.closed != 0) { fault_p2p(f, tr, cross_fault_or_lost(f)); }
+            or (!sel p2p_err.ok)                 { fault_p2p(f, tr, p2p_err); }
+            or {
+                val dl_done: u8 = check_deadline(tr.deadline);
+                if (dl_done == DEADLINE_EXPIRED)   { fault_p2p(f, tr, D.Error.timeout{}); }
+                or (dl_done == DEADLINE_CLOCK_ERR) { fault_p2p(f, tr, D.Error.backend{}); }
+                or (is_recv != 0) {
+                    tr.outcome = OUTCOME_OK;
+                    tr.phase   = P2P_PHASE_DONE;
+                    tr.retired = 1;
+                    val c: *P2PCounter = find_p2p_counter(f, sr, dr);
+                    if (c != nil) { c.next_seq = tr.seq + 1; }
+                    condition.broadcast(?f.changed);
+                }
+            }
+        }
+        wait_p2p_completion(f, tr);
+    }
+    or (tr.phase == P2P_PHASE_STREAMING || tr.phase == P2P_PHASE_UPLOADING) {
+        if (is_recv != 0) {
+            wait_p2p_preflight_or_streaming(f, tr);
+            if (tr.phase == P2P_PHASE_UPLOADING && tr.outcome == OUTCOME_PENDING) {
+                val recv_bytes: *u8   = tr.recv_scratch::*u8;
+                val total:      usize = tr.total_bytes;
+                var off:        usize = 0;
+                var write_ok:   u1    = tr.recv_scratch != nil && tr.staged_bytes == total;
+                if (!write_ok) { fault_p2p(f, tr, D.Error.backend{}); }
+                for (write_ok != 0 && tr.outcome == OUTCOME_PENDING && off < total) {
+                    if (f.faulted != 0 || f.closed != 0) {
+                        fault_p2p(f, tr, cross_fault_or_lost(f));
+                        write_ok = 0;
+                        brk;
+                    }
+                    val dl_pre: u8 = check_deadline(tr.deadline);
+                    if (dl_pre == DEADLINE_EXPIRED) {
+                        fault_p2p(f, tr, D.Error.timeout{});
+                        write_ok = 0;
+                        brk;
+                    }
+                    if (dl_pre == DEADLINE_CLOCK_ERR) {
+                        fault_p2p(f, tr, D.Error.backend{});
+                        write_ok = 0;
+                        brk;
+                    }
+                    var chunk: usize = total - off;
+                    if (chunk > f.chunk_bytes) { chunk = f.chunk_bytes; }
+                    tr.writes_started = 1;
+                    mutex.unlock(?f.lock);
+                    val ok_c: u1 = B.transfer(tensor.store.buffer, off, (?recv_bytes[off])::ptr, chunk, 1);
+                    mutex.lock(?f.lock);
+                    if (!ok_c && tr.outcome == OUTCOME_PENDING) {
+                        fault_p2p(f, tr, D.Error.backend{});
+                        write_ok = 0;
+                        brk;
+                    }
+                    off = off + chunk;
+                }
+                if (write_ok != 0 && tr.outcome == OUTCOME_PENDING) {
+                    mutex.unlock(?f.lock);
+                    write_ok = B.sync(g.device);
+                    mutex.lock(?f.lock);
+                }
+                if (tr.outcome == OUTCOME_PENDING) {
+                    if (f.faulted != 0 || f.closed != 0) { fault_p2p(f, tr, cross_fault_or_lost(f)); }
+                    or {
+                        val dl_done: u8 = check_deadline(tr.deadline);
+                        if (dl_done == DEADLINE_EXPIRED)   { fault_p2p(f, tr, D.Error.timeout{}); }
+                        or (dl_done == DEADLINE_CLOCK_ERR) { fault_p2p(f, tr, D.Error.backend{}); }
+                        or (!write_ok)                     { fault_p2p(f, tr, D.Error.backend{}); }
+                        or {
+                            tr.outcome = OUTCOME_OK;
+                            tr.phase   = P2P_PHASE_DONE;
+                            tr.retired = 1;
+                            val c: *P2PCounter = find_p2p_counter(f, sr, dr);
+                            if (c != nil) { c.next_seq = tr.seq + 1; }
+                            condition.broadcast(?f.changed);
+                        }
+                    }
+                }
+            }
+        }
+        or (tr.phase == P2P_PHASE_STREAMING) {
+            if (tr.recv_scratch == nil) {
+                fault_p2p(f, tr, D.Error.backend{});
+            }
+            or {
+                val recv_bytes: *u8   = tr.recv_scratch::*u8;
+                val total:      usize = tr.total_bytes;
+                var off:        usize = 0;
+                for (tr.outcome == OUTCOME_PENDING && off < total) {
+                    if (f.faulted != 0 || f.closed != 0) {
+                        fault_p2p(f, tr, cross_fault_or_lost(f));
+                        brk;
+                    }
+                    val dl_pre: u8 = check_deadline(tr.deadline);
+                    if (dl_pre == DEADLINE_EXPIRED) {
+                        fault_p2p(f, tr, D.Error.timeout{});
+                        brk;
+                    }
+                    if (dl_pre == DEADLINE_CLOCK_ERR) {
+                        fault_p2p(f, tr, D.Error.backend{});
+                        brk;
+                    }
+                    var chunk: usize = total - off;
+                    if (chunk > f.chunk_bytes) { chunk = f.chunk_bytes; }
+                    mutex.unlock(?f.lock);
+                    val ok_c: u1 = B.transfer(tensor.store.buffer, off, (?recv_bytes[off])::ptr, chunk, 0);
+                    mutex.lock(?f.lock);
+                    if (!ok_c && tr.outcome == OUTCOME_PENDING) {
+                        fault_p2p(f, tr, D.Error.backend{});
+                        brk;
+                    }
+                    off             = off + chunk;
+                    tr.staged_bytes = off;
+                }
+                if (tr.outcome == OUTCOME_PENDING && tr.staged_bytes == total) {
+                    tr.phase = P2P_PHASE_UPLOADING;
+                    condition.broadcast(?f.changed);
+                }
+            }
+        }
+        wait_p2p_completion(f, tr);
+    }
+
+    val final_outcome:  u8          = tr.outcome;
+    val final_err:      D.Error     = tr.fault_error;
+    val writes_started: u1          = tr.writes_started;
+    val ctr_done:       *P2PCounter = find_p2p_counter(f, sr, dr);
+    if (final_outcome == OUTCOME_OK || final_outcome == OUTCOME_REJECTED) {
+        if (ctr_done != nil) {
+            if (is_recv != 0) { ctr_done.recv_seq = ctr_done.recv_seq + 1; }
+            or                { ctr_done.send_seq = ctr_done.send_seq + 1; }
+        }
+    }
+    release_p2p(f, tr);
+    mutex.unlock(?f.lock);
+
+    if (final_outcome == OUTCOME_OK) {
+        if (is_recv != 0) { bump_storage_version(tensor.store); }
+        g.last_error = D.Error.ok{};
+        ret D.Error.ok{};
+    }
+    if (final_outcome == OUTCOME_REJECTED) {
+        var ret_err: D.Error = D.Error.peer_rejected{};
+        if (!sel local_error.ok) { ret_err = local_error; }
+        g.last_error = ret_err;
+        ret ret_err;
+    }
+    if (is_recv != 0 && writes_started != 0) { mark_unusable(tensor); }
+    g.faulted    = 1;
+    g.last_error = final_err;
+    ret final_err;
+}
+
+fun fabric_send(ctx: ptr, g: *D.Group, src: *T.Tensor, dst_rank: usize, deadline: clock.Instant) D.Error {
+    ret fabric_p2p(ctx, g, src, dst_rank, 0, deadline);
+}
+
+fun fabric_recv(ctx: ptr, g: *D.Group, dst: *T.Tensor, src_rank: usize, deadline: clock.Instant) D.Error {
+    ret fabric_p2p(ctx, g, dst, src_rank, 1, deadline);
+}
+
+# ── tests ──────────────────────────────────────────────────────────────────────
+
+test p2p_math__dist_md_witnesses {
+    # single sum/mean in software f64
+    val flt_max:  u32    = 0x7f7fffffu32;
+    val fmax64:   PM.U64 = PM.f32_to_f64(flt_max);
+    val fmax_sum: PM.U64 = PM.f64_add(fmax64, fmax64);
+    if (PM.f64_to_f32_bits(PM.f64_div_u32(fmax_sum, 2)) != flt_max) { ret 1; }
+
+    # signed zeros
+    val nzero64: PM.U64 = PM.f32_to_f64(0x80000000u32);
+    val pzero64: PM.U64 = PM.f32_to_f64(0x00000000u32);
+    if (PM.f64_to_f32_bits(PM.f64_add(nzero64, nzero64)) != 0x80000000u32) { ret 2; }
+    if (PM.f64_to_f32_bits(PM.f64_add(nzero64, pzero64)) != 0x00000000u32) { ret 3; }
+    if (PM.f64_to_f32_bits(PM.f64_div_u32(nzero64, 3)) != 0x80000000u32)   { ret 4; }
+    val one64:  PM.U64 = PM.f32_to_f64(0x3f800000u32);
+    val none64: PM.U64 = PM.f32_to_f64(0xbf800000u32);
+    if (PM.f64_to_f32_bits(PM.f64_add(one64, none64)) != 0x00000000u32) { ret 5; }
+
+    # single min/max (-0.0 < +0.0 and sNaN canonicalization)
+    if (PM.min_f32_bits(0x80000000u32, 0x00000000u32) != 0x80000000u32) { ret 6; }
+    if (PM.max_f32_bits(0x80000000u32, 0x00000000u32) != 0x00000000u32) { ret 7; }
+    if (PM.min_f32_bits(0x7f800001u32, 0x7f800001u32) != 0x7fc00000u32) { ret 8; }
+    if (PM.max_f32_bits(0x7f800001u32, 0x3f800000u32) != 0x7fc00000u32) { ret 9; }
+
+    # half witnesses: 1.0 + 2^-11 + 2^-11 = 0x3c01, mean(49152.0, 49152.0) = 49152.0 (0x7a00)
+    val h_one: f32 = PM.f16_to_f32_bits(0x3c00u32):~f32;
+    val h_ulp: f32 = PM.f16_to_f32_bits(0x1000u32):~f32;
+    if (PM.f32_to_f16_bits((h_one + h_ulp + h_ulp):~u32) != 0x3c01u32) { ret 10; }
+    val h_49152: f32 = PM.f16_to_f32_bits(0x7a00u32):~f32;
+    if (PM.f32_to_f16_bits(((h_49152 + h_49152) / 2.0f32):~u32) != 0x7a00u32) { ret 11; }
+    # half subnormal round-trip (smallest subnormal 0x0001)
+    if (PM.f32_to_f16_bits(PM.f16_to_f32_bits(0x0001u32)) != 0x0001u32) { ret 12; }
+    # half canonical quiet NaN
+    if (PM.f32_to_f16_bits(PM.min_f32_bits(0x7f800001u32, 0x7f800001u32)) != 0x7e00u32) { ret 13; }
+
+    # bfloat witnesses: 1.0 + 2^-8 + 2^-8 = 0x3f81, mean(BF16_MAX, BF16_MAX) = +inf (0x7f80)
+    val b_one: f32 = PM.bf16_to_f32_bits(0x3f80u32):~f32;
+    val b_ulp: f32 = PM.bf16_to_f32_bits(0x3b80u32):~f32;
+    if (PM.f32_to_bf16_bits((b_one + b_ulp + b_ulp):~u32) != 0x3f81u32) { ret 14; }
+    val b_max: f32 = PM.bf16_to_f32_bits(0x7f7fu32):~f32;
+    if (PM.f32_to_bf16_bits(((b_max + b_max) / 2.0f32):~u32) != 0x7f80u32)               { ret 15; }
+    if (PM.f32_to_bf16_bits(PM.min_f32_bits(0x7f800001u32, 0x7f800001u32)) != 0x7fc0u32) { ret 16; }
+
+    # int32 witnesses: clamping and truncating sign-magnitude mean
+    var a: PM.U64 = PM.i64_add_i32(PM.i32_to_i64(0x7fffffffu32), 1);
+    if (PM.i64_clamp_i32_bits(a) != 0x7fffffffu32) { ret 17; }
+    a = PM.i64_add_i32(PM.i32_to_i64(0x80000000u32), -1);
+    if (PM.i64_clamp_i32_bits(a) != 0x80000000u32) { ret 18; }
+    a = PM.i64_add_i32(PM.i64_add_i32(PM.i32_to_i64(0x7fffffffu32), 10), -20);
+    if (PM.i64_clamp_i32_bits(a) != (0x7fffffffu32 - 10u32)) { ret 19; }
+    a = PM.i64_add_i32(PM.i32_to_i64(0x7fffffffu32), 0x7fffffffi32);
+    if (PM.i64_div_u32_bits(a, 2) != 0x7fffffffu32) { ret 20; }
+    a = PM.i64_add_i32(PM.i32_to_i64((-3i32):~u32), 0);
+    if (PM.i64_div_u32_bits(a, 2) != (-1i32):~u32) { ret 21; }
+    a = PM.i64_add_i32(PM.i32_to_i64((-1i32):~u32), 0);
+    if (PM.i64_div_u32_bits(a, 2) != 0u32) { ret 22; }
+    a = PM.i64_add_i32(PM.i32_to_i64((-4i32):~u32), 0);
+    if (PM.i64_div_u32_bits(a, 3) != (-1i32):~u32) { ret 23; }
+    a = PM.i64_add_i32(PM.i32_to_i64((-2i32):~u32), 0);
+    if (PM.i64_div_u32_bits(a, 3) != 0u32) { ret 24; }
+    ret 0;
+}
+
+#[testing]
+use smll.backend.cpu;
+
+test p2p_fabric__lifecycle_and_validation {
+    var t:     testing.Testing;
+    val began: err[A.Error] = testing.init(?t);
+    if (sel began.err) { ret 1; }
+    fin { testing.dnit(?t); }
+
+    var f:      Fabric;
+    val e_init: D.Error = init(?f, testing.allocator_of(?t), 2);
+    if (!sel e_init.ok)                                                 { ret 2; }
+    if (world(?f) != 2 || faulted(?f) != 0 || peer_gpu_active(?f) != 0) { ret 3; }
+
+    var d0:  B.Device = cpu.HOST;
+    var d1:  B.Device = cpu.HOST;
+    var g0:  D.Group;
+    var g1:  D.Group;
+    val ej0: D.Error  = join(?f, ?g0, 0, ?d0, 1000);
+    if (!sel ej0.ok) { ret 4; }
+    # duplicate live device refused
+    val ej_dup: D.Error = join(?f, ?g1, 1, ?d0, 1000);
+    if (!sel ej_dup.configuration) { ret 5; }
+    # non-empty group refused without modifying it
+    val ej_ne: D.Error = join(?f, ?g0, 1, ?d1, 1000);
+    if (!sel ej_ne.configuration)         { ret 6; }
+    if (g0.rank != 0 || g0.device != ?d0) { ret 7; }
+    val ej1: D.Error = join(?f, ?g1, 1, ?d1, 1000);
+    if (!sel ej1.ok) { ret 8; }
+    # close fails while groups remain active
+    if (close(?f) != 0) { ret 9; }
+
+    D.dnit(?g0);
+    D.dnit(?g1);
+    if (close(?f) != 1)     { ret 10; }
+    if (!testing.clean(?t)) { ret 11; }
+    ret 0;
+}
+
+#[testing]
+rec FallbackCtx {
+    f:     *Fabric;
+    g:     *D.Group;
+    src:   *T.Tensor;
+    dst:   *T.Tensor;
+    op:    u8;
+    err_o: D.Error;
+}
+
+#[testing]
+fun fallback_worker(raw: *u8) {
+    val c: *FallbackCtx = raw::*FallbackCtx;
+    if (c.op == 0) { c.err_o = D.all_reduce(c.g, c.src, c.dst, D.ReduceOp.sum{}); }
+    or (c.op == 1) { c.err_o = D.reduce_scatter(c.g, c.src, c.dst, D.ReduceOp.mean{}); }
+    or (c.op == 2) { c.err_o = D.all_gather(c.g, c.src, c.dst); }
+    or (c.op == 3) { c.err_o = D.broadcast(c.g, c.src, c.dst, 0); }
+    or (c.op == 4) { c.err_o = D.send(c.g, c.src, 1); }
+    or (c.op == 5) { c.err_o = D.recv(c.g, c.dst, 0); }
+}
+
+test p2p_fabric__host_staged_collectives_and_p2p {
+    var t:     testing.Testing;
+    val began: err[A.Error] = testing.init(?t);
+    if (sel began.err) { ret 1; }
+    fin { testing.dnit(?t); }
+
+    var f:      Fabric;
+    val e_init: D.Error = init_with_chunk(?f, testing.allocator_of(?t), 2, 8);
+    if (!sel e_init.ok) { ret 2; }
+    var d0:  B.Device = cpu.HOST;
+    var d1:  B.Device = cpu.HOST;
+    var g0:  D.Group;
+    var g1:  D.Group;
+    val ej0: D.Error  = join(?f, ?g0, 0, ?d0, 2000);
+    val ej1: D.Error  = join(?f, ?g1, 1, ?d1, 2000);
+    if (!sel ej0.ok) { ret 3; }
+    if (!sel ej1.ok) { ret 4; }
+
+    var t0: T.Tape;
+    var t1: T.Tape;
+    if (!T.init(?t0, 0) || !T.place(?t0, ?d0)) { ret 5; }
+    if (!T.init(?t1, 0) || !T.place(?t1, ?d1)) { ret 6; }
+    fin {
+        T.dnit(?t0);
+        T.dnit(?t1);
+    }
+
+    var dims4: [1]usize  = [1]usize{4};
+    val s0:    *T.Tensor = T.blank_as(?t0, ?dims4[0], 1, 0, B.DType.single{});
+    val s1:    *T.Tensor = T.blank_as(?t1, ?dims4[0], 1, 0, B.DType.single{});
+    val o0:    *T.Tensor = T.blank_as(?t0, ?dims4[0], 1, 0, B.DType.single{});
+    val o1:    *T.Tensor = T.blank_as(?t1, ?dims4[0], 1, 0, B.DType.single{});
+    if (s0 == nil || s1 == nil || o0 == nil || o1 == nil) { ret 7; }
+
+    var h0: [4]f32 = [4]f32{1.0, 2.0, 3.0, 4.0};
+    var h1: [4]f32 = [4]f32{10.0, 20.0, 30.0, 40.0};
+    if (!B.transfer(s0.store.buffer, 0, ?h0[0], 16, 1) || !B.transfer(s1.store.buffer, 0, ?h1[0], 16, 1)) { ret 8; }
+
+    var c0:  FallbackCtx      = FallbackCtx{f: ?f, g: ?g0, src: s0, dst: o0, op: 0};
+    var c1:  FallbackCtx      = FallbackCtx{f: ?f, g: ?g1, src: s1, dst: o1, op: 0};
+    var th1: thread.Thread;
+    val sp1: thread.Operation = thread.spawn_with(fallback_worker, (?c1)::*u8, ?th1);
+    if (sel sp1.err) { ret 9; }
+    fallback_worker((?c0)::*u8);
+    thread.join(?th1);
+    if (!sel c0.err_o.ok || !sel c1.err_o.ok) { ret 10; }
+    val m: Mode = mode(?f);
+    if (!sel m.host_staged || peer_gpu_active(?f) != 0) { ret 11; }
+
+    var out0: [4]f32;
+    if (!B.transfer(o0.store.buffer, 0, ?out0[0], 16, 0))                         { ret 12; }
+    if (out0[0] != 11.0 || out0[1] != 22.0 || out0[2] != 33.0 || out0[3] != 44.0) { ret 13; }
+
+    # send/recv
+    c0 = FallbackCtx{f: ?f, g: ?g0, src: s0, dst: o0, op: 4};
+    c1 = FallbackCtx{f: ?f, g: ?g1, src: s1, dst: o1, op: 5};
+    val sp2: thread.Operation = thread.spawn_with(fallback_worker, (?c1)::*u8, ?th1);
+    if (sel sp2.err) { ret 14; }
+    fallback_worker((?c0)::*u8);
+    thread.join(?th1);
+    if (!sel c0.err_o.ok || !sel c1.err_o.ok) { ret 15; }
+    var out1: [4]f32;
+    if (!B.transfer(o1.store.buffer, 0, ?out1[0], 16, 0)) { ret 16; }
+    if (out1[0] != 1.0 || out1[3] != 4.0)                 { ret 17; }
+
+    # recoverable preflight rejection leaves fabric healthy
+    c0 = FallbackCtx{f: ?f, g: ?g0, src: nil, dst: o0, op: 0};
+    c1 = FallbackCtx{f: ?f, g: ?g1, src: s1, dst: o1, op: 0};
+    val sp3: thread.Operation = thread.spawn_with(fallback_worker, (?c1)::*u8, ?th1);
+    if (sel sp3.err) { ret 18; }
+    fallback_worker((?c0)::*u8);
+    thread.join(?th1);
+    if (!sel c0.err_o.configuration || !sel c1.err_o.peer_rejected || faulted(?f) != 0) { ret 19; }
+
+    # mismatch latches fatal fault
+    c0 = FallbackCtx{f: ?f, g: ?g0, src: s0, dst: o0, op: 0};
+    c1 = FallbackCtx{f: ?f, g: ?g1, src: s1, dst: o1, op: 3};
+    val sp4: thread.Operation = thread.spawn_with(fallback_worker, (?c1)::*u8, ?th1);
+    if (sel sp4.err) { ret 20; }
+    fallback_worker((?c0)::*u8);
+    thread.join(?th1);
+    if (!sel c0.err_o.mismatch || !sel c1.err_o.mismatch || faulted(?f) != 1) { ret 21; }
+
+    D.dnit(?g0);
+    D.dnit(?g1);
+    if (close(?f) != 1)     { ret 22; }
+    if (!testing.clean(?t)) { ret 23; }
+    ret 0;
+}
+
+# mock-Vulkan test verifying FD export/import, Mode.peer_gpu activation, handoffs, and timeout quarantine
+#[testing]
+rec P2PMock {
+    next_handle:   usize;
+    next_buf:      usize;
+    next_mem:      usize;
+    next_sem:      usize;
+    export_mem:    u32;
+    import_mem:    u32;
+    export_sem:    u32;
+    import_sem:    u32;
+    release_bar:   u32;
+    acquire_bar:   u32;
+    timeout_waits: u1;
+    destroy_devs:  u32;
+}
+
+#[testing]
+var pm: P2PMock;
+
+#[testing]
+fun pm_eq(a: *u8, b: *u8) u1 {
+    var i: usize = 0;
+    for (a[i] != 0 && b[i] != 0) {
+        if (a[i] != b[i]) { ret 0; }
+        i = i + 1;
+    }
+    ret a[i] == b[i];
+}
+
+#[testing]
+fun pm_copy(dst: *u8, src: *u8) {
+    var i: usize = 0;
+    for (src[i] != 0) {
+        dst[i] = src[i];
+        i      = i + 1;
+    }
+    dst[i] = 0;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_create_inst(ci: *vk.InstanceCreateInfo, a: *vk.AllocationCallbacks, out: *vk.Instance) i32 {
+    pm.next_handle = pm.next_handle + 1;
+    @out           = pm.next_handle:~vk.Instance;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_destroy_inst(inst: vk.Instance, a: *vk.AllocationCallbacks) {}
+
+#[testing]
+#[convention("platform")]
+fun pm_enum_phys(inst: vk.Instance, count: *u32, out: *vk.PhysicalDevice) i32 {
+    if (out == nil) {
+        @count = 1;
+        ret vk.SUCCESS;
+    }
+    out[0] = (0x1000::usize):~vk.PhysicalDevice;
+    @count = 1;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_phys_props(phys: vk.PhysicalDevice, out: *vk.PhysicalDeviceProperties) {
+    @out = vk.PhysicalDeviceProperties{
+        apiVersion: (1u32 << 22) | (3u32 << 12),
+        deviceType: vk.PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        limits:     vk.PhysicalDeviceLimits{
+            maxStorageBufferRange:               0x40000000,
+            maxPerStageDescriptorStorageBuffers: 16,
+            minUniformBufferOffsetAlignment:     256,
+            minStorageBufferOffsetAlignment:     256,
+            maxPushConstantsSize:                128,
+            maxComputeWorkGroupInvocations:      1024,
+            maxComputeWorkGroupSize:             [3]u32{1024, 1024, 64},
+            maxComputeWorkGroupCount:            [3]u32{65535, 65535, 65535},
+            maxComputeSharedMemorySize:          49152
+        }
+    };
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_phys_props2(phys: vk.PhysicalDevice, out: *vk.PhysicalDeviceProperties2) {}
+
+#[testing]
+#[convention("platform")]
+fun pm_phys_mem(phys: vk.PhysicalDevice, out: *vk.PhysicalDeviceMemoryProperties) {
+    @out               = vk.PhysicalDeviceMemoryProperties{memoryTypeCount: 2};
+    out.memoryTypes[0] = vk.MemoryType{propertyFlags: vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
+    out.memoryTypes[1] = vk.MemoryType{propertyFlags: vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT | vk.MEMORY_PROPERTY_HOST_CACHED_BIT};
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_phys_queues(phys: vk.PhysicalDevice, count: *u32, out: *vk.QueueFamilyProperties) {
+    if (out == nil) {
+        @count = 1;
+        ret;
+    }
+    out[0] = vk.QueueFamilyProperties{queueFlags: vk.QUEUE_COMPUTE_BIT, queueCount: 1};
+    @count = 1;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_enum_exts(phys: vk.PhysicalDevice, layer: *u8, count: *u32, out: *vk.ExtensionProperties) i32 {
+    if (out == nil) {
+        @count = 2;
+        ret vk.SUCCESS;
+    }
+    pm_copy(?out[0].extensionName[0], vk.KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+    pm_copy(?out[1].extensionName[0], vk.KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+    @count = 2;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_features2(phys: vk.PhysicalDevice, out: *vk.PhysicalDeviceFeatures2) {
+    var cur: *vk.BaseOutStructure = out.pNext;
+    for (cur != nil) {
+        if (cur.sType == vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+            val f12: *vk.PhysicalDeviceVulkan12Features = cur::ptr;
+            f12.timelineSemaphore = 1;
+        }
+        or (cur.sType == vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+            val f13: *vk.PhysicalDeviceVulkan13Features = cur::ptr;
+            f13.synchronization2 = 1;
+        }
+        cur = cur.pNext;
+    }
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_ext_buf(phys: vk.PhysicalDevice, info: *vk.PhysicalDeviceExternalBufferInfo, out: *vk.ExternalBufferProperties) {
+    out.externalMemoryProperties = vk.ExternalMemoryProperties{
+        externalMemoryFeatures: vk.EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | vk.EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT
+    };
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_ext_sem(phys: vk.PhysicalDevice, info: *vk.PhysicalDeviceExternalSemaphoreInfo, out: *vk.ExternalSemaphoreProperties) {
+    out.externalSemaphoreFeatures = vk.EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT | vk.EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_create_dev(phys: vk.PhysicalDevice, ci: *vk.DeviceCreateInfo, a: *vk.AllocationCallbacks, out: *vk.Device) i32 {
+    pm.next_handle = pm.next_handle + 1;
+    @out           = pm.next_handle:~vk.Device;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_destroy_dev(dev: vk.Device, a: *vk.AllocationCallbacks) {
+    pm.destroy_devs = pm.destroy_devs + 1;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_get_queue(dev: vk.Device, fam: u32, idx: u32, out: *vk.Queue) {
+    @out = (0x2000::usize):~vk.Queue;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_ok_handle(dev: vk.Device, ci: ptr, a: *vk.AllocationCallbacks, out: *ptr) i32 {
+    pm.next_handle = pm.next_handle + 1;
+    @out           = pm.next_handle:~ptr;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_ok_alloc(dev: vk.Device, ai: ptr, out: *ptr) i32 {
+    pm.next_handle = pm.next_handle + 1;
+    @out           = pm.next_handle:~ptr;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_ok_pipes(dev: vk.Device, cache: vk.PipelineCache, count: u32, info: ptr, a: *vk.AllocationCallbacks, out: *vk.Pipeline) i32 {
+    pm.next_handle = pm.next_handle + 1;
+    @out           = pm.next_handle:~vk.Pipeline;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_ok_void(a: ptr, b: ptr, c: ptr) i32 {
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_noop_destroy(dev: vk.Device, h: ptr, a: *vk.AllocationCallbacks) {}
+
+#[testing]
+#[convention("platform")]
+fun pm_noop() {}
+
+#[testing]
+#[convention("platform")]
+fun pm_create_buf(dev: vk.Device, ci: *vk.BufferCreateInfo, a: *vk.AllocationCallbacks, out: *vk.Buffer) i32 {
+    pm.next_buf = pm.next_buf + 1;
+    @out        = pm.next_buf:~vk.Buffer;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_buf_req(dev: vk.Device, buf: vk.Buffer, out: *vk.MemoryRequirements) {
+    @out = vk.MemoryRequirements{size: 4096, alignment: 256, memoryTypeBits: 3};
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_alloc_mem(dev: vk.Device, ai: *vk.MemoryAllocateInfo, a: *vk.AllocationCallbacks, out: *vk.DeviceMemory) i32 {
+    var cur: *vk.BaseOutStructure = ai.pNext;
+    for (cur != nil) {
+        if (cur.sType == vk.STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR) { pm.import_mem = pm.import_mem + 1; }
+        cur = cur.pNext;
+    }
+    pm.next_mem = pm.next_mem + 1;
+    @out        = pm.next_mem:~vk.DeviceMemory;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_get_mem_fd(dev: vk.Device, info: *vk.MemoryGetFdInfoKHR, out_fd: *i32) i32 {
+    pm.export_mem = pm.export_mem + 1;
+    @out_fd       = 100 + pm.export_mem::i32;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_create_sem(dev: vk.Device, ci: *vk.SemaphoreCreateInfo, a: *vk.AllocationCallbacks, out: *vk.Semaphore) i32 {
+    pm.next_sem = pm.next_sem + 1;
+    @out        = pm.next_sem:~vk.Semaphore;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_get_sem_fd(dev: vk.Device, info: *vk.SemaphoreGetFdInfoKHR, out_fd: *i32) i32 {
+    pm.export_sem = pm.export_sem + 1;
+    @out_fd       = 200 + pm.export_sem::i32;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_import_sem_fd(dev: vk.Device, info: *vk.ImportSemaphoreFdInfoKHR) i32 {
+    pm.import_sem = pm.import_sem + 1;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_wait_sems(dev: vk.Device, info: *vk.SemaphoreWaitInfo, timeout_ns: u64) i32 {
+    if (pm.timeout_waits != 0) { ret vk.TIMEOUT; }
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_barrier2(cmd: vk.CommandBuffer, dep: *vk.DependencyInfo) {
+    if (dep != nil && dep.bufferMemoryBarrierCount > 0 && dep.pBufferMemoryBarriers != nil) {
+        val b: *vk.BufferMemoryBarrier2 = ?dep.pBufferMemoryBarriers[0];
+        if (b.dstQueueFamilyIndex == vk.QUEUE_FAMILY_EXTERNAL) { pm.release_bar = pm.release_bar + 1; }
+        if (b.srcQueueFamilyIndex == vk.QUEUE_FAMILY_EXTERNAL) { pm.acquire_bar = pm.acquire_bar + 1; }
+    }
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_gdpa(dev: vk.Device, name: *u8) vk.VoidFunction {
+    if (pm_eq(name, "vkGetDeviceQueue"))              { ret pm_get_queue:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCreateCommandPool"))           { ret pm_ok_handle:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyCommandPool"))          { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkResetCommandPool"))            { ret pm_ok_void:~vk.VoidFunction; }
+    if (pm_eq(name, "vkAllocateCommandBuffers"))      { ret pm_ok_alloc:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCreateDescriptorSetLayout"))   { ret pm_ok_handle:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyDescriptorSetLayout"))  { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCreatePipelineLayout"))        { ret pm_ok_handle:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyPipelineLayout"))       { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCreateShaderModule"))          { ret pm_ok_handle:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyShaderModule"))         { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCreatePipelineCache"))         { ret pm_ok_handle:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyPipelineCache"))        { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkGetPipelineCacheData"))        { ret pm_ok_void:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCreateComputePipelines"))      { ret pm_ok_pipes:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyPipeline"))             { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCreateDescriptorPool"))        { ret pm_ok_handle:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyDescriptorPool"))       { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkResetDescriptorPool"))         { ret pm_ok_void:~vk.VoidFunction; }
+    if (pm_eq(name, "vkAllocateDescriptorSets"))      { ret pm_ok_alloc:~vk.VoidFunction; }
+    if (pm_eq(name, "vkUpdateDescriptorSets"))        { ret pm_noop:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCreateFence"))                 { ret pm_ok_handle:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyFence"))                { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkWaitForFences"))               { ret pm_ok_void:~vk.VoidFunction; }
+    if (pm_eq(name, "vkResetFences"))                 { ret pm_ok_void:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDeviceWaitIdle"))              { ret pm_ok_void:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyDevice"))               { ret pm_destroy_dev:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCreateBuffer"))                { ret pm_create_buf:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyBuffer"))               { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkGetBufferMemoryRequirements")) { ret pm_buf_req:~vk.VoidFunction; }
+    if (pm_eq(name, "vkAllocateMemory"))              { ret pm_alloc_mem:~vk.VoidFunction; }
+    if (pm_eq(name, "vkFreeMemory"))                  { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkBindBufferMemory"))            { ret pm_ok_void:~vk.VoidFunction; }
+    if (pm_eq(name, "vkMapMemory"))                   { ret pm_ok_void:~vk.VoidFunction; }
+    if (pm_eq(name, "vkUnmapMemory"))                 { ret pm_noop:~vk.VoidFunction; }
+    if (pm_eq(name, "vkBeginCommandBuffer"))          { ret pm_ok_void:~vk.VoidFunction; }
+    if (pm_eq(name, "vkEndCommandBuffer"))            { ret pm_ok_void:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCmdBindPipeline"))             { ret pm_noop:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCmdBindDescriptorSets"))       { ret pm_noop:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCmdPushConstants"))            { ret pm_noop:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCmdDispatch"))                 { ret pm_noop:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCmdPipelineBarrier"))          { ret pm_noop:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCmdPipelineBarrier2"))         { ret pm_barrier2:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCmdFillBuffer"))               { ret pm_noop:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCmdCopyBuffer"))               { ret pm_noop:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCreateQueryPool"))             { ret pm_ok_handle:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyQueryPool"))            { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCmdResetQueryPool"))           { ret pm_noop:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCmdWriteTimestamp"))           { ret pm_noop:~vk.VoidFunction; }
+    if (pm_eq(name, "vkGetQueryPoolResults"))         { ret pm_ok_void:~vk.VoidFunction; }
+    if (pm_eq(name, "vkQueueSubmit"))                 { ret pm_ok_void:~vk.VoidFunction; }
+    if (pm_eq(name, "vkQueueSubmit2"))                { ret pm_ok_void:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCreateSemaphore"))             { ret pm_create_sem:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroySemaphore"))            { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkGetMemoryFdKHR"))              { ret pm_get_mem_fd:~vk.VoidFunction; }
+    if (pm_eq(name, "vkGetSemaphoreFdKHR"))           { ret pm_get_sem_fd:~vk.VoidFunction; }
+    if (pm_eq(name, "vkImportSemaphoreFdKHR"))        { ret pm_import_sem_fd:~vk.VoidFunction; }
+    if (pm_eq(name, "vkWaitSemaphores"))              { ret pm_wait_sems:~vk.VoidFunction; }
+    ret nil;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_gipa(inst: vk.Instance, name: *u8) vk.VoidFunction {
+    if (pm_eq(name, "vkCreateInstance"))                               { ret pm_create_inst:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyInstance"))                              { ret pm_destroy_inst:~vk.VoidFunction; }
+    if (pm_eq(name, "vkEnumeratePhysicalDevices"))                     { ret pm_enum_phys:~vk.VoidFunction; }
+    if (pm_eq(name, "vkGetPhysicalDeviceProperties"))                  { ret pm_phys_props:~vk.VoidFunction; }
+    if (pm_eq(name, "vkGetPhysicalDeviceProperties2"))                 { ret pm_phys_props2:~vk.VoidFunction; }
+    if (pm_eq(name, "vkGetPhysicalDeviceMemoryProperties"))            { ret pm_phys_mem:~vk.VoidFunction; }
+    if (pm_eq(name, "vkGetPhysicalDeviceQueueFamilyProperties"))       { ret pm_phys_queues:~vk.VoidFunction; }
+    if (pm_eq(name, "vkEnumerateDeviceExtensionProperties"))           { ret pm_enum_exts:~vk.VoidFunction; }
+    if (pm_eq(name, "vkGetPhysicalDeviceFeatures2"))                   { ret pm_features2:~vk.VoidFunction; }
+    if (pm_eq(name, "vkGetPhysicalDeviceExternalBufferProperties"))    { ret pm_ext_buf:~vk.VoidFunction; }
+    if (pm_eq(name, "vkGetPhysicalDeviceExternalSemaphoreProperties")) { ret pm_ext_sem:~vk.VoidFunction; }
+    if (pm_eq(name, "vkCreateDevice"))                                 { ret pm_create_dev:~vk.VoidFunction; }
+    if (pm_eq(name, "vkGetDeviceProcAddr"))                            { ret pm_gdpa:~vk.VoidFunction; }
+    ret nil;
+}
+
+test p2p_fabric__mock_peer_gpu_and_timeout_quarantine {
+    pm = P2PMock{};
+    var cfg: Dev.Config = Dev.Config{loader: pm_gipa:~vk.GetInstanceProcAddr, exportable: 1};
+    val drv: B.Driver   = Dev.configured(?cfg);
+    var d0:  B.Device;
+    var d1:  B.Device;
+    if (!drv.open(drv.context, 0, ?d0) || !drv.open(drv.context, 0, ?d1)) { ret 1; }
+
+    var t:     testing.Testing;
+    val began: err[A.Error] = testing.init(?t);
+    if (sel began.err) { ret 2; }
+    fin { testing.dnit(?t); }
+
+    var f:      Fabric;
+    val e_init: D.Error = init_with_chunk(?f, testing.allocator_of(?t), 2, 256);
+    if (!sel e_init.ok) { ret 3; }
+    var g0:  D.Group;
+    var g1:  D.Group;
+    val ej0: D.Error = join(?f, ?g0, 0, ?d0, 500);
+    val ej1: D.Error = join(?f, ?g1, 1, ?d1, 500);
+    if (!sel ej0.ok || !sel ej1.ok) { ret 4; }
+
+    var t0: T.Tape;
+    var t1: T.Tape;
+    if (!T.init(?t0, 0) || !T.place(?t0, ?d0)) { ret 5; }
+    if (!T.init(?t1, 0) || !T.place(?t1, ?d1)) { ret 6; }
+    var dims4: [1]usize  = [1]usize{4};
+    val s0:    *T.Tensor = T.blank_as(?t0, ?dims4[0], 1, 0, B.DType.single{});
+    val s1:    *T.Tensor = T.blank_as(?t1, ?dims4[0], 1, 0, B.DType.single{});
+    val o0:    *T.Tensor = T.blank_as(?t0, ?dims4[0], 1, 0, B.DType.single{});
+    val o1:    *T.Tensor = T.blank_as(?t1, ?dims4[0], 1, 0, B.DType.single{});
+    if (s0 == nil || s1 == nil || o0 == nil || o1 == nil) { ret 7; }
+
+    var c0:  FallbackCtx      = FallbackCtx{f: ?f, g: ?g0, src: s0, dst: o0, op: 0};
+    var c1:  FallbackCtx      = FallbackCtx{f: ?f, g: ?g1, src: s1, dst: o1, op: 0};
+    var th1: thread.Thread;
+    val sp1: thread.Operation = thread.spawn_with(fallback_worker, (?c1)::*u8, ?th1);
+    if (sel sp1.err) { ret 8; }
+    fallback_worker((?c0)::*u8);
+    thread.join(?th1);
+
+    if (!sel c0.err_o.ok || !sel c1.err_o.ok) { ret 9; }
+    val m: Mode = mode(?f);
+    if (peer_gpu_active(?f) != 1 || !sel m.peer_gpu)                                          { ret 10; }
+    if (pm.export_mem == 0 || pm.import_mem == 0 || pm.export_sem == 0 || pm.import_sem == 0) { ret 11; }
+    if (pm.release_bar == 0 || pm.acquire_bar == 0)                                           { ret 12; }
+
+    # force semaphore timeout and verify timeout + quarantine protects device close
+    pm.timeout_waits = 1;
+    g0.timeout_ms    = 50;
+    g1.timeout_ms    = 50;
+    c0               = FallbackCtx{f: ?f, g: ?g0, src: s0, dst: o0, op: 0};
+    c1               = FallbackCtx{f: ?f, g: ?g1, src: s1, dst: o1, op: 0};
+    val sp2: thread.Operation = thread.spawn_with(fallback_worker, (?c1)::*u8, ?th1);
+    if (sel sp2.err) { ret 13; }
+    fallback_worker((?c0)::*u8);
+    thread.join(?th1);
+    if (faulted(?f) != 1 || (!sel c0.err_o.timeout && !sel c1.err_o.timeout)) { ret 14; }
+
+    T.dnit(?t0);
+    T.dnit(?t1);
+    D.dnit(?g0);
+    D.dnit(?g1);
+    if (close(?f) != 1) { ret 15; }
+    d0.close(d0.context);
+    d1.close(d1.context);
+    # unproven quarantined comm buffers keep mock devices alive
+    if (pm.destroy_devs != 0) { ret 16; }
+    ret 0;
+}

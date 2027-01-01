@@ -451,6 +451,34 @@ pub fun copy_from_external(d: *B.Device, src: *ExternalBuffer, src_offset: usize
     ret 1;
 }
 
+# record a GPU copy from an ExternalBuffer into another ExternalBuffer
+# ---
+# d:          open Vulkan backend device
+# dst:        destination external buffer on d
+# dst_offset: byte offset into dst
+# src:        source external buffer on d
+# src_offset: byte offset into src
+# size:       number of bytes to copy
+# ret:        one on success, zero otherwise
+pub fun copy_external_to_external(d: *B.Device, dst: *ExternalBuffer, dst_offset: usize, src: *ExternalBuffer, src_offset: usize, size: usize) u1 {
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || dst == nil || dst.quarantined != 0 || dst.alloc == nil ||
+        src == nil || src.quarantined != 0 || src.alloc == nil) { ret 0; }
+    val dst_w: *D.Allocation = dst.alloc;
+    val src_w: *D.Allocation = src.alloc;
+    if (dst_w.quarantined != 0 || dst_w.pins > 0 || src_w.quarantined != 0 || src_w.write_pins > 0) { ret 0; }
+    if (dst_offset > dst.size || size > dst.size - dst_offset)                                      { ret 0; }
+    if (src_offset > src.size || size > src.size - src_offset)                                      { ret 0; }
+    if (size == 0)                                                                                  { ret 1; }
+    if (!D.begin_frame(dev))                                                                        { ret 0; }
+
+    val f: *D.Frame = ?dev.frames[dev.current];
+    D.order_frame(dev, f, src_w.buffer, nil, nil, dst_w.buffer);
+    var region: vk.BufferCopy = vk.BufferCopy{srcOffset: src_offset, dstOffset: dst_offset, size: size};
+    dev.commands.vkCmdCopyBuffer(f.cmd, src_w.buffer, dst_w.buffer, 1, ?region);
+    ret 1;
+}
+
 # create an exportable binary or timeline semaphore backed by OPAQUE_FD
 # ---
 # d:             open exportable Vulkan backend device
@@ -843,6 +871,70 @@ pub fun acquire_from_external(
     if (wait_sem == nil || wait_sem.semaphore == nil || wait_sem.timeline != timeline) { ret 0; }
     if (timeline && !dev.interop.timeline_semaphore)                                   { ret 0; }
     val w: *D.Allocation = buffer.handle;
+    if (w.quarantined != 0 || w.buffer == nil) { ret 0; }
+    var bsize: u64 = 0;
+    if (!barrier_range(w.size, offset, size, ?bsize)) { ret 0; }
+    ret submit_handoff(dev, w, offset, bsize, 0, wait_sem.semaphore, wait_value, timeline);
+}
+
+# flush pending work and release an ExternalBuffer range to VK_QUEUE_FAMILY_EXTERNAL, signaling signal_sem
+#
+# uses vkQueueSubmit2 and BufferMemoryBarrier2 when synchronization2 is enabled,
+# falling back to vkCmdPipelineBarrier and vkQueueSubmit on Vulkan 1.1/1.2.
+# ---
+# d:            open exportable Vulkan backend device
+# buf:          external buffer to release (must not be quarantined)
+# offset:       byte offset of the released range
+# size:         byte length of the released range, or zero with offset zero for the whole buffer
+# signal_sem:   exported binary or timeline semaphore to signal
+# signal_value: signal counter value when timeline is nonzero
+# timeline:     nonzero for timeline semaphore signaling, zero for binary
+# ret:          one on success, zero otherwise
+pub fun release_external_buffer(
+    d: *B.Device,
+    buf: *ExternalBuffer,
+    offset: usize,
+    size: usize,
+    signal_sem: *ExternalSemaphore,
+    signal_value: u64,
+    timeline: u1) u1 {
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || !dev.exportable || buf == nil || buf.quarantined != 0 || buf.alloc == nil) { ret 0; }
+    if (signal_sem == nil || signal_sem.semaphore == nil || signal_sem.timeline != timeline)     { ret 0; }
+    if (timeline && !dev.interop.timeline_semaphore)                                             { ret 0; }
+    val w: *D.Allocation = buf.alloc;
+    if (w.quarantined != 0 || w.buffer == nil) { ret 0; }
+    var bsize: u64 = 0;
+    if (!barrier_range(w.size, offset, size, ?bsize)) { ret 0; }
+    ret submit_handoff(dev, w, offset, bsize, 1, signal_sem.semaphore, signal_value, timeline);
+}
+
+# wait on wait_sem and acquire an ExternalBuffer range from VK_QUEUE_FAMILY_EXTERNAL
+#
+# uses vkQueueSubmit2 and BufferMemoryBarrier2 when synchronization2 is enabled,
+# falling back to vkCmdPipelineBarrier and vkQueueSubmit on Vulkan 1.1/1.2.
+# ---
+# d:          open exportable Vulkan backend device
+# buf:        external buffer to acquire (must not be quarantined)
+# offset:     byte offset of the acquired range
+# size:       byte length of the acquired range, or zero with offset zero for the whole buffer
+# wait_sem:   imported binary or timeline semaphore to wait on
+# wait_value: wait counter value when timeline is nonzero
+# timeline:   nonzero for timeline semaphore waiting, zero for binary
+# ret:        one on success, zero otherwise
+pub fun acquire_external_buffer(
+    d: *B.Device,
+    buf: *ExternalBuffer,
+    offset: usize,
+    size: usize,
+    wait_sem: *ExternalSemaphore,
+    wait_value: u64,
+    timeline: u1) u1 {
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || !dev.exportable || buf == nil || buf.quarantined != 0 || buf.alloc == nil) { ret 0; }
+    if (wait_sem == nil || wait_sem.semaphore == nil || wait_sem.timeline != timeline)           { ret 0; }
+    if (timeline && !dev.interop.timeline_semaphore)                                             { ret 0; }
+    val w: *D.Allocation = buf.alloc;
     if (w.quarantined != 0 || w.buffer == nil) { ret 0; }
     var bsize: u64 = 0;
     if (!barrier_range(w.size, offset, size, ?bsize)) { ret 0; }

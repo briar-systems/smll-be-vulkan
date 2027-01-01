@@ -1,0 +1,764 @@
+# software IEEE-754 and integer reduction arithmetic matching p2p_reduce.mach and smll.dist
+#
+# provides pure 32-bit-word binary64, signed 64-bit, binary16, and bfloat16
+# helpers so unit tests verify the exact shader algorithms without a GPU, plus
+# fixed-rank-order host-staged reductions for Mode.host_staged and double tensors
+
+use B: smll.backend;
+use F: std.math.float;
+use std.types.size.usize;
+
+# reduction operation codes matching p2p_reduce.mach push constants
+pub val OP_SUM:  u32 = 0;
+pub val OP_MEAN: u32 = 1;
+pub val OP_MIN:  u32 = 2;
+pub val OP_MAX:  u32 = 3;
+
+# reduction dtype codes matching p2p_reduce.mach push constants
+pub val DTYPE_SINGLE: u32 = 0;
+pub val DTYPE_HALF:   u32 = 1;
+pub val DTYPE_BFLOAT: u32 = 2;
+pub val DTYPE_INT32:  u32 = 3;
+
+val F32_SIGN: u32 = 0x80000000;
+val F32_EXP:  u32 = 0x7f800000;
+val F32_MANT: u32 = 0x007fffff;
+val F32_QNAN: u32 = 0x7fc00000;
+
+val F64_SIGN: u32 = 0x80000000;
+val F64_INF:  u32 = 0x7ff00000;
+val F64_QNAN: u32 = 0x7ff80000;
+val F64_MANT: u32 = 0x000fffff;
+val F64_HID:  u32 = 0x00100000;
+
+val F64_QUIET_NAN_BITS: u64 = 0x7ff8000000000000u64;
+
+val F16_SIGN:  u32 = 0x8000;
+val F16_INF:   u32 = 0x7c00;
+val F16_QUIET: u32 = 0x0200;
+val F16_MASK:  u32 = 0xffff;
+
+val BF16_HALF:  u32 = 0x7fff;
+val BF16_QUIET: u32 = 0x0040;
+
+val I32_MAX_U32: u32  = 0x7fffffff;
+val I32_MIN_U32: u32  = 0x80000000;
+val I32_MIN_128: i128 = (-2147483648i64)::i128;
+val I32_MAX_128: i128 = 2147483647i128;
+
+# 64-bit word pair stored as two 32-bit halves without requiring Int64 or Float64
+# ---
+# lo: low 32 bits
+# hi: high 32 bits
+pub rec U64 {
+    lo: u32;
+    hi: u32;
+}
+
+fun u64_is_zero(a: U64) u1 {
+    ret a.lo == 0 && a.hi == 0;
+}
+
+fun u64_add(a: U64, b: U64) U64 {
+    val lo: u32 = a.lo + b.lo;
+    var c:  u32 = 0;
+    if (lo < a.lo) { c = 1; }
+    ret U64{lo: lo, hi: a.hi + b.hi + c};
+}
+
+fun u64_sub(a: U64, b: U64) U64 {
+    var br: u32 = 0;
+    if (a.lo < b.lo) { br = 1; }
+    ret U64{lo: a.lo - b.lo, hi: a.hi - b.hi - br};
+}
+
+fun u64_shl(a: U64, s: u32) U64 {
+    if (s == 0)  { ret a; }
+    if (s >= 64) { ret U64{lo: 0, hi: 0}; }
+    if (s == 32) { ret U64{lo: 0, hi: a.lo}; }
+    if (s > 32)  { ret U64{lo: 0, hi: a.lo << (s - 32)}; }
+    ret U64{lo: a.lo << s, hi: (a.hi << s) | (a.lo >> (32 - s))};
+}
+
+fun u64_shr(a: U64, s: u32) U64 {
+    if (s == 0)  { ret a; }
+    if (s >= 64) { ret U64{lo: 0, hi: 0}; }
+    if (s == 32) { ret U64{lo: a.hi, hi: 0}; }
+    if (s > 32)  { ret U64{lo: a.hi >> (s - 32), hi: 0}; }
+    ret U64{lo: (a.lo >> s) | (a.hi << (32 - s)), hi: a.hi >> s};
+}
+
+fun u64_shr_jam(a: U64, s: u32) U64 {
+    if (s == 0) { ret a; }
+    if (s >= 64) {
+        if (u64_is_zero(a)) { ret U64{lo: 0, hi: 0}; }
+        ret U64{lo: 1, hi: 0};
+    }
+    if (s == 32) {
+        var st: u32 = 0;
+        if (a.lo != 0) { st = 1; }
+        ret U64{lo: a.hi | st, hi: 0};
+    }
+    if (s > 32) {
+        val sh:   u32 = s - 32;
+        val mask: u32 = (1u32 << sh) - 1;
+        var st:   u32 = 0;
+        if (a.lo != 0 || (a.hi & mask) != 0) { st = 1; }
+        ret U64{lo: (a.hi >> sh) | st, hi: 0};
+    }
+    val mask: u32 = (1u32 << s) - 1;
+    var st:   u32 = 0;
+    if ((a.lo & mask) != 0) { st = 1; }
+    ret U64{lo: ((a.lo >> s) | (a.hi << (32 - s))) | st, hi: a.hi >> s};
+}
+
+fun clz32(x: u32) u32 {
+    if (x == 0) { ret 32; }
+    var v: u32 = x;
+    var n: u32 = 0;
+    if ((v & 0xffff0000u32) == 0) {
+        n = n + 16;
+        v = v << 16;
+    }
+    if ((v & 0xff000000u32) == 0) {
+        n = n + 8;
+        v = v << 8;
+    }
+    if ((v & 0xf0000000u32) == 0) {
+        n = n + 4;
+        v = v << 4;
+    }
+    if ((v & 0xc0000000u32) == 0) {
+        n = n + 2;
+        v = v << 2;
+    }
+    if ((v & 0x80000000u32) == 0) { n = n + 1; }
+    ret n;
+}
+
+fun u64_clz(a: U64) u32 {
+    if (a.hi != 0) { ret clz32(a.hi); }
+    ret 32 + clz32(a.lo);
+}
+
+fun f32_is_nan_bits(b: u32) u1 {
+    ret (b & 0x7fffffffu32) > F32_EXP;
+}
+
+fun f32_order_key(b: u32) u32 {
+    if ((b & F32_SIGN) != 0) { ret ~b; }
+    ret b | F32_SIGN;
+}
+
+# IEEE-754-2019 minimum on raw binary32 bits (-0.0 < +0.0, canonical quiet NaN)
+# ---
+# a:   first binary32 bit pattern
+# b:   second binary32 bit pattern
+# ret: minimum binary32 bit pattern
+pub fun min_f32_bits(a: u32, b: u32) u32 {
+    if (f32_is_nan_bits(a) || f32_is_nan_bits(b)) { ret F32_QNAN; }
+    if (f32_order_key(a) <= f32_order_key(b))     { ret a; }
+    ret b;
+}
+
+# IEEE-754-2019 maximum on raw binary32 bits (-0.0 < +0.0, canonical quiet NaN)
+# ---
+# a:   first binary32 bit pattern
+# b:   second binary32 bit pattern
+# ret: maximum binary32 bit pattern
+pub fun max_f32_bits(a: u32, b: u32) u32 {
+    if (f32_is_nan_bits(a) || f32_is_nan_bits(b)) { ret F32_QNAN; }
+    if (f32_order_key(a) >= f32_order_key(b))     { ret a; }
+    ret b;
+}
+
+# exact bit-level binary16 to binary32 widening without subnormal flush-to-zero
+# ---
+# h:   binary16 value in the low 16 bits
+# ret: exact binary32 bit pattern
+pub fun f16_to_f32_bits(h: u32) u32 {
+    val sign: u32 = (h & F16_SIGN) << 16;
+    val exp:  u32 = (h >> 10) & 0x1fu32;
+    val mant: u32 = h & 0x3ffu32;
+    if (exp == 0x1fu32) {
+        if (mant != 0) { ret sign | F32_EXP | (mant << 13); }
+        ret sign | F32_EXP;
+    }
+    if (exp == 0) {
+        if (mant == 0) { ret sign; }
+        var m: u32 = mant;
+        var e: u32 = 113;
+        for ((m & 0x400u32) == 0) {
+            m = m << 1;
+            e = e - 1;
+        }
+        ret sign | (e << 23) | ((m & 0x3ffu32) << 13);
+    }
+    ret sign | ((exp + 112) << 23) | (mant << 13);
+}
+
+fun round_shift_u32(v: u32, n: u32) u32 {
+    val q:    u32 = v >> n;
+    val rest: u32 = v & ((1u32 << n) - 1);
+    val half: u32 = 1u32 << (n - 1);
+    if (rest > half || (rest == half && (q & 1u32) != 0)) { ret q + 1; }
+    ret q;
+}
+
+# exact IEEE-754 round-to-nearest-even binary32 to binary16 conversion
+# ---
+# bits: binary32 bit pattern
+# ret:  binary16 bit pattern in the low 16 bits
+pub fun f32_to_f16_bits(bits: u32) u32 {
+    val sign: u32 = (bits >> 16) & F16_SIGN;
+    val exp:  u32 = (bits >> 23) & 0xffu32;
+    val mant: u32 = bits & F32_MANT;
+    if (exp == 0xffu32) {
+        if (mant != 0) { ret sign | F16_INF | F16_QUIET | (mant >> 13); }
+        ret sign | F16_INF;
+    }
+    if (exp >= 143) { ret sign | F16_INF; }
+    if (exp >= 113) { ret sign | round_shift_u32(((exp - 112) << 23) | mant, 13); }
+    val n: u32 = 126 - exp;
+    if (exp == 0 || n >= 25) { ret sign; }
+    ret sign | round_shift_u32(mant | 0x00800000u32, n);
+}
+
+# exact bfloat16 to binary32 widening
+# ---
+# b:   bfloat16 value in the low 16 bits
+# ret: exact binary32 bit pattern
+pub fun bf16_to_f32_bits(b: u32) u32 {
+    ret (b & F16_MASK) << 16;
+}
+
+# exact IEEE-754 round-to-nearest-even binary32 to bfloat16 matching smll.dist.rendezvous
+# ---
+# bits: binary32 bit pattern
+# ret:  bfloat16 bit pattern in the low 16 bits
+pub fun f32_to_bf16_bits(bits: u32) u32 {
+    if ((bits & F32_EXP) == F32_EXP && (bits & F32_MANT) != 0) {
+        ret ((bits >> 16) | BF16_QUIET) & F16_MASK;
+    }
+    val bias: u32 = BF16_HALF + ((bits >> 16) & 1u32);
+    ret ((bits + bias) >> 16) & F16_MASK;
+}
+
+# exact IEEE-754 binary32 to software binary64 conversion
+# ---
+# bits: binary32 bit pattern
+# ret:  exact software binary64 word pair
+pub fun f32_to_f64(bits: u32) U64 {
+    val sign: u32 = bits & F32_SIGN;
+    val exp:  u32 = (bits >> 23) & 0xffu32;
+    val mant: u32 = bits & F32_MANT;
+    if (exp == 0xffu32) {
+        if (mant != 0) { ret U64{lo: mant << 29, hi: sign | F64_QNAN | (mant >> 3)}; }
+        ret U64{lo: 0, hi: sign | F64_INF};
+    }
+    if (exp == 0) {
+        if (mant == 0) { ret U64{lo: 0, hi: sign}; }
+        var m: u32 = mant;
+        var e: u32 = 897;
+        for ((m & 0x00800000u32) == 0) {
+            m = m << 1;
+            e = e - 1;
+        }
+        val nm: u32 = m & F32_MANT;
+        ret U64{lo: nm << 29, hi: sign | (e << 20) | (nm >> 3)};
+    }
+    val e: u32 = exp + 896;
+    ret U64{lo: mant << 29, hi: sign | (e << 20) | (mant >> 3)};
+}
+
+fun f64_is_nan(a: U64) u1 {
+    val exp:  u32 = (a.hi >> 20) & 0x7ffu32;
+    val mant: u32 = (a.hi & F64_MANT) | a.lo;
+    ret exp == 0x7ffu32 && mant != 0;
+}
+
+fun f64_round_pack(sign: u32, exp_in: u32, sig_in: U64) U64 {
+    var exp: u32 = exp_in;
+    var sig: U64 = sig_in;
+    val rem: u32 = sig.lo & 7u32;
+    var q:   U64 = u64_shr(sig, 3);
+    if (rem > 4 || (rem == 4 && (q.lo & 1u32) != 0)) {
+        q = u64_add(q, U64{lo: 1, hi: 0});
+    }
+    if (exp == 1 && (sig.hi & 0x00800000u32) == 0) {
+        if ((q.hi & F64_HID) != 0) { ret U64{lo: 0, hi: sign | F64_HID}; }
+        ret U64{lo: q.lo, hi: sign | (q.hi & F64_MANT)};
+    }
+    if ((q.hi & 0x00200000u32) != 0) {
+        q   = u64_shr(q, 1);
+        exp = exp + 1;
+    }
+    if (exp >= 0x7ffu32) { ret U64{lo: 0, hi: sign | F64_INF}; }
+    ret U64{lo: q.lo, hi: sign | (exp << 20) | (q.hi & F64_MANT)};
+}
+
+# exact IEEE-754 round-to-nearest-even software binary64 addition
+# ---
+# a_in: first binary64 word pair
+# b_in: second binary64 word pair
+# ret:  exact rounded sum as a binary64 word pair
+pub fun f64_add(a_in: U64, b_in: U64) U64 {
+    val ea_raw: u32 = (a_in.hi >> 20) & 0x7ffu32;
+    val eb_raw: u32 = (b_in.hi >> 20) & 0x7ffu32;
+    if (ea_raw == 0x7ffu32 || eb_raw == 0x7ffu32) {
+        if (f64_is_nan(a_in)) { ret U64{lo: a_in.lo, hi: a_in.hi | F64_QNAN}; }
+        if (f64_is_nan(b_in)) { ret U64{lo: b_in.lo, hi: b_in.hi | F64_QNAN}; }
+        if (ea_raw == 0x7ffu32 && eb_raw == 0x7ffu32) {
+            if ((a_in.hi & F64_SIGN) != (b_in.hi & F64_SIGN)) { ret U64{lo: 0, hi: F64_QNAN}; }
+            ret a_in;
+        }
+        if (ea_raw == 0x7ffu32) { ret a_in; }
+        ret b_in;
+    }
+
+    var a:      U64 = a_in;
+    var b:      U64 = b_in;
+    val ma_mag: u32 = a.hi & 0x7fffffffu32;
+    val mb_mag: u32 = b.hi & 0x7fffffffu32;
+    if (ma_mag < mb_mag || (ma_mag == mb_mag && a.lo < b.lo)) {
+        val tmp: U64 = a;
+        a = b;
+        b = tmp;
+    }
+
+    val sa: u32 = a.hi & F64_SIGN;
+    val sb: u32 = b.hi & F64_SIGN;
+    var ea: u32 = (a.hi >> 20) & 0x7ffu32;
+    var eb: u32 = (b.hi >> 20) & 0x7ffu32;
+    var ma: U64 = U64{lo: a.lo, hi: a.hi & F64_MANT};
+    var mb: U64 = U64{lo: b.lo, hi: b.hi & F64_MANT};
+
+    if (ea == 0) {
+        if (u64_is_zero(ma)) {
+            if (sa != 0 && sb != 0) { ret U64{lo: 0, hi: F64_SIGN}; }
+            ret U64{lo: 0, hi: 0};
+        }
+        ea = 1;
+        ma = u64_shl(ma, 3);
+    }
+    or {
+        ma = u64_shl(U64{lo: ma.lo, hi: ma.hi | F64_HID}, 3);
+    }
+
+    if (eb == 0) {
+        eb = 1;
+        mb = u64_shl(mb, 3);
+    }
+    or {
+        mb = u64_shl(U64{lo: mb.lo, hi: mb.hi | F64_HID}, 3);
+    }
+
+    mb = u64_shr_jam(mb, ea - eb);
+
+    if (sa == sb) {
+        var sig: U64 = u64_add(ma, mb);
+        var exp: u32 = ea;
+        if ((sig.hi & 0x01000000u32) != 0) {
+            sig = u64_shr_jam(sig, 1);
+            exp = exp + 1;
+        }
+        ret f64_round_pack(sa, exp, sig);
+    }
+
+    var sig: U64 = u64_sub(ma, mb);
+    if (u64_is_zero(sig)) { ret U64{lo: 0, hi: 0}; }
+    var exp: u32 = ea;
+    val lz:  u32 = u64_clz(sig);
+    if (lz > 8) {
+        var shift: u32 = lz - 8;
+        if (shift >= exp) { shift = exp - 1; }
+        sig = u64_shl(sig, shift);
+        exp = exp - shift;
+    }
+    ret f64_round_pack(sa, exp, sig);
+}
+
+fun div_step(rem_ptr: *u32, bit: u32, d: u32) u32 {
+    val r:    u32 = @rem_ptr;
+    val r_hi: u32 = r >> 31;
+    val r_lo: u32 = (r << 1) | bit;
+    if (r_hi != 0 || r_lo >= d) {
+        @rem_ptr = r_lo - d;
+        ret 1;
+    }
+    @rem_ptr = r_lo;
+    ret 0;
+}
+
+# exact IEEE-754 round-to-nearest-even software binary64 division by positive integer d
+# ---
+# a:   dividend binary64 word pair
+# d:   positive integer divisor
+# ret: exact rounded quotient as a binary64 word pair
+pub fun f64_div_u32(a: U64, d: u32) U64 {
+    val sa: u32 = a.hi & F64_SIGN;
+    val ea: u32 = (a.hi >> 20) & 0x7ffu32;
+    var ma: U64 = U64{lo: a.lo, hi: a.hi & F64_MANT};
+    if (ea == 0x7ffu32) {
+        if (!u64_is_zero(ma)) { ret U64{lo: a.lo, hi: a.hi | F64_QNAN}; }
+        ret a;
+    }
+    if (ea == 0 && u64_is_zero(ma)) { ret a; }
+    if (d <= 1)                     { ret a; }
+
+    var exp: i32 = ea::i32;
+    if (ea == 0) {
+        val lz:    u32 = u64_clz(ma);
+        val shift: u32 = lz - 11;
+        ma  = u64_shl(ma, shift);
+        exp = 1 - shift::i32;
+    }
+    or {
+        ma.hi = ma.hi | F64_HID;
+    }
+
+    var rem:     u32 = 0;
+    var pos:     i32 = 52;
+    var started: u1  = 0;
+    var qexp:    i32 = exp;
+    var q:       U64 = U64{lo: 0, hi: 0};
+    var count:   u32 = 0;
+
+    for (count < 54) {
+        var bit: u32 = 0;
+        if (pos >= 32) {
+            bit = (ma.hi >> (pos - 32)::u32) & 1u32;
+        }
+        or (pos >= 0) {
+            bit = (ma.lo >> pos::u32) & 1u32;
+        }
+        pos = pos - 1;
+
+        val qb: u32 = div_step(?rem, bit, d);
+        if (!started) {
+            if (qb != 0) {
+                started = 1;
+                q       = U64{lo: 1, hi: 0};
+                count   = 1;
+            }
+            or {
+                qexp = qexp - 1;
+            }
+        }
+        or {
+            q     = u64_shl(q, 1);
+            q.lo  = q.lo | qb;
+            count = count + 1;
+        }
+    }
+
+    var sticky: u32 = 0;
+    if (rem != 0) { sticky = 1; }
+    var sig: U64 = u64_shl(q, 2);
+    sig.lo = sig.lo | sticky;
+
+    if (qexp <= 0) {
+        val sh: u32 = (1 - qexp)::u32;
+        sig  = u64_shr_jam(sig, sh);
+        qexp = 1;
+    }
+    if (qexp >= 0x7ff) { ret U64{lo: 0, hi: sa | F64_INF}; }
+    ret f64_round_pack(sa, qexp::u32, sig);
+}
+
+# exact IEEE-754 round-to-nearest-even software binary64 to binary32 conversion
+# ---
+# a:   software binary64 word pair
+# ret: binary32 bit pattern
+pub fun f64_to_f32_bits(a: U64) u32 {
+    val sa: u32 = a.hi & F64_SIGN;
+    val ea: u32 = (a.hi >> 20) & 0x7ffu32;
+    val ma: U64 = U64{lo: a.lo, hi: a.hi & F64_MANT};
+    if (ea == 0x7ffu32) {
+        if (!u64_is_zero(ma)) { ret sa | F32_QNAN | ((ma.hi & F64_MANT) << 3) | (ma.lo >> 29); }
+        ret sa | F32_EXP;
+    }
+    if (ea == 0 && u64_is_zero(ma)) { ret sa; }
+    if (ea >= 1151)                 { ret sa | F32_EXP; }
+    if (ea < 873)                   { ret sa; }
+
+    var f32_exp: i32 = ea::i32 - 896;
+    var sig:     U64 = U64{lo: ma.lo, hi: ma.hi | F64_HID};
+    if (f32_exp <= 0) {
+        sig     = u64_shr_jam(sig, (1 - f32_exp)::u32);
+        f32_exp = 0;
+    }
+
+    var q:        u32 = (sig.hi << 3) | (sig.lo >> 29);
+    val half_bit: u32 = (sig.lo >> 28) & 1u32;
+    val sticky:   u32 = ((sig.lo & 0x0fffffffu32) != 0)::u32;
+    if (half_bit != 0 && (sticky != 0 || (q & 1u32) != 0)) {
+        q = q + 1;
+        if ((q & 0x01000000u32) != 0) {
+            q       = q >> 1;
+            f32_exp = f32_exp + 1;
+        }
+    }
+    if (f32_exp >= 255) { ret sa | F32_EXP; }
+    if (f32_exp == 0)   { ret sa | (q & F32_MANT); }
+    ret sa | (f32_exp::u32 << 23) | (q & F32_MANT);
+}
+
+# software signed 64-bit addition of an int32 value
+# ---
+# a:   signed 64-bit accumulator stored as (lo, hi)
+# v:   signed 32-bit addend
+# ret: updated signed 64-bit accumulator
+pub fun i64_add_i32(a: U64, v: i32) U64 {
+    val v_lo: u32 = v:~u32;
+    var v_hi: u32 = 0;
+    if (v < 0) { v_hi = 0xffffffffu32; }
+    ret u64_add(a, U64{lo: v_lo, hi: v_hi});
+}
+
+# sign-extend an int32 bit pattern into a software signed 64-bit accumulator
+# ---
+# bits: raw two's complement 32-bit signed integer
+# ret:  sign-extended 64-bit accumulator
+pub fun i32_to_i64(bits: u32) U64 {
+    val v:  i32 = bits:~i32;
+    var hi: u32 = 0;
+    if (v < 0) { hi = 0xffffffffu32; }
+    ret U64{lo: bits, hi: hi};
+}
+
+# clamp a software signed 64-bit accumulator once to [INT32_MIN, INT32_MAX]
+# ---
+# a:   signed 64-bit accumulator stored as (lo, hi)
+# ret: clamped two's complement int32 bit pattern
+pub fun i64_clamp_i32_bits(a: U64) u32 {
+    val shi: i32 = a.hi:~i32;
+    if (shi > 0 || (shi == 0 && a.lo > I32_MAX_U32))   { ret I32_MAX_U32; }
+    if (shi < -1 || (shi == -1 && a.lo < I32_MIN_U32)) { ret I32_MIN_U32; }
+    ret a.lo;
+}
+
+# exact sign-magnitude signed 64-bit division by positive u32 truncating toward zero
+# ---
+# a:   signed 64-bit accumulator stored as (lo, hi)
+# d:   positive integer divisor
+# ret: truncated quotient as a two's complement int32 bit pattern
+pub fun i64_div_u32_bits(a: U64, d: u32) u32 {
+    if (d <= 1) { ret a.lo; }
+    val neg: u1  = (a.hi & F64_SIGN) != 0;
+    var mag: U64 = a;
+    if (neg) {
+        val lo: u32 = (~a.lo) + 1;
+        var c:  u32 = 0;
+        if (lo == 0) { c = 1; }
+        mag = U64{lo: lo, hi: (~a.hi) + c};
+    }
+
+    var rem:  u32 = mag.hi % d;
+    var q_lo: u32 = 0;
+    var i:    u32 = 32;
+    for (i > 0) {
+        i = i - 1;
+        val bit: u32 = (mag.lo >> i) & 1u32;
+        val qb:  u32 = div_step(?rem, bit, d);
+        q_lo = (q_lo << 1) | qb;
+    }
+
+    if (neg) { ret 0u32 - q_lo; }
+    ret q_lo;
+}
+
+# map a backend dtype to its p2p_reduce shader dtype code
+# ---
+# dt:  backend dtype (single, half, bfloat, or int32)
+# out: receives the shader dtype code on success
+# ret: one when supported by p2p_reduce, zero otherwise
+pub fun shader_dtype_code(dt: B.DType, out: *u32) u1 {
+    if (sel dt.single) {
+        @out = DTYPE_SINGLE;
+        ret 1;
+    }
+    if (sel dt.half) {
+        @out = DTYPE_HALF;
+        ret 1;
+    }
+    if (sel dt.bfloat) {
+        @out = DTYPE_BFLOAT;
+        ret 1;
+    }
+    if (sel dt.int32) {
+        @out = DTYPE_INT32;
+        ret 1;
+    }
+    ret 0;
+}
+
+# reduce host-staged rank buffers in fixed rank order 0..world-1 into staged[0]
+# ---
+# staged: array of world host-staged buffer pointers
+# world:  number of participating ranks
+# count:  number of elements per buffer
+# dtype:  reduction dtype (double, single, half, bfloat, or int32)
+# rop:    reduction operation code (OP_SUM, OP_MEAN, OP_MIN, or OP_MAX)
+pub fun reduce_staged(staged: **u64, world: usize, count: usize, dtype: B.DType, rop: u32) {
+    if (sel dtype.double) {
+        val p0: *f64  = staged[0]::*f64;
+        var j:  usize = 0;
+        for (j < count) {
+            var acc: f64 = p0[j];
+            if (rop == OP_SUM || rop == OP_MEAN) {
+                var k: usize = 1;
+                for (k < world) {
+                    acc = acc + (staged[k]::*f64)[j];
+                    k   = k + 1;
+                }
+                if (rop == OP_MEAN) { acc = acc / world::f64; }
+            }
+            or {
+                if (rop == OP_MIN) { acc = F.minimum_f64(acc, acc); }
+                or                 { acc = F.maximum_f64(acc, acc); }
+                var k: usize = 1;
+                for (k < world) {
+                    val v: f64 = (staged[k]::*f64)[j];
+                    if (rop == OP_MIN) { acc = F.minimum_f64(acc, v); }
+                    or                 { acc = F.maximum_f64(acc, v); }
+                    k = k + 1;
+                }
+                if (acc != acc) { acc = F64_QUIET_NAN_BITS:~f64; }
+            }
+            p0[j] = acc;
+            j     = j + 1;
+        }
+        ret;
+    }
+
+    if (sel dtype.single) {
+        val p0: *f32  = staged[0]::*f32;
+        var j:  usize = 0;
+        for (j < count) {
+            if (rop == OP_SUM || rop == OP_MEAN) {
+                var acc: f64   = p0[j]::f64;
+                var k:   usize = 1;
+                for (k < world) {
+                    acc = acc + (staged[k]::*f32)[j]::f64;
+                    k   = k + 1;
+                }
+                if (rop == OP_MEAN) { acc = acc / world::f64; }
+                p0[j] = acc::f32;
+            }
+            or {
+                var acc: f32 = p0[j];
+                if (rop == OP_MIN) { acc = F.minimum_f32(acc, acc); }
+                or                 { acc = F.maximum_f32(acc, acc); }
+                var k: usize = 1;
+                for (k < world) {
+                    val v: f32 = (staged[k]::*f32)[j];
+                    if (rop == OP_MIN) { acc = F.minimum_f32(acc, v); }
+                    or                 { acc = F.maximum_f32(acc, v); }
+                    k = k + 1;
+                }
+                if (acc != acc) { acc = F32_QNAN:~f32; }
+                p0[j] = acc;
+            }
+            j = j + 1;
+        }
+        ret;
+    }
+
+    if (sel dtype.half) {
+        val p0: *u16  = staged[0]::*u16;
+        var j:  usize = 0;
+        for (j < count) {
+            var acc: f32 = f16_to_f32_bits(p0[j]::u32):~f32;
+            if (rop == OP_SUM || rop == OP_MEAN) {
+                var k: usize = 1;
+                for (k < world) {
+                    acc = acc + f16_to_f32_bits((staged[k]::*u16)[j]::u32):~f32;
+                    k   = k + 1;
+                }
+                if (rop == OP_MEAN) { acc = acc / world::f32; }
+            }
+            or {
+                if (rop == OP_MIN) { acc = min_f32_bits(acc:~u32, acc:~u32):~f32; }
+                or                 { acc = max_f32_bits(acc:~u32, acc:~u32):~f32; }
+                var k: usize = 1;
+                for (k < world) {
+                    val v: u32 = f16_to_f32_bits((staged[k]::*u16)[j]::u32);
+                    if (rop == OP_MIN) { acc = min_f32_bits(acc:~u32, v):~f32; }
+                    or                 { acc = max_f32_bits(acc:~u32, v):~f32; }
+                    k = k + 1;
+                }
+            }
+            p0[j] = f32_to_f16_bits(acc:~u32)::u16;
+            j     = j + 1;
+        }
+        ret;
+    }
+
+    if (sel dtype.bfloat) {
+        val p0: *u16  = staged[0]::*u16;
+        var j:  usize = 0;
+        for (j < count) {
+            var acc: f32 = bf16_to_f32_bits(p0[j]::u32):~f32;
+            if (rop == OP_SUM || rop == OP_MEAN) {
+                var k: usize = 1;
+                for (k < world) {
+                    acc = acc + bf16_to_f32_bits((staged[k]::*u16)[j]::u32):~f32;
+                    k   = k + 1;
+                }
+                if (rop == OP_MEAN) { acc = acc / world::f32; }
+            }
+            or {
+                if (rop == OP_MIN) { acc = min_f32_bits(acc:~u32, acc:~u32):~f32; }
+                or                 { acc = max_f32_bits(acc:~u32, acc:~u32):~f32; }
+                var k: usize = 1;
+                for (k < world) {
+                    val v: u32 = bf16_to_f32_bits((staged[k]::*u16)[j]::u32);
+                    if (rop == OP_MIN) { acc = min_f32_bits(acc:~u32, v):~f32; }
+                    or                 { acc = max_f32_bits(acc:~u32, v):~f32; }
+                    k = k + 1;
+                }
+            }
+            p0[j] = f32_to_bf16_bits(acc:~u32)::u16;
+            j     = j + 1;
+        }
+        ret;
+    }
+
+    val p0: *i32  = staged[0]::*i32;
+    var j:  usize = 0;
+    for (j < count) {
+        if (rop == OP_SUM || rop == OP_MEAN) {
+            var acc: i128  = p0[j]::i128;
+            var k:   usize = 1;
+            for (k < world) {
+                acc = acc + (staged[k]::*i32)[j]::i128;
+                k   = k + 1;
+            }
+            if (rop == OP_MEAN) {
+                acc = acc / world::i128;
+            }
+            or {
+                if (acc > I32_MAX_128) { acc = I32_MAX_128; }
+                or (acc < I32_MIN_128) { acc = I32_MIN_128; }
+            }
+            p0[j] = acc::i32;
+        }
+        or {
+            var acc: i32   = p0[j];
+            var k:   usize = 1;
+            for (k < world) {
+                val v: i32 = (staged[k]::*i32)[j];
+                if (rop == OP_MIN) {
+                    if (v < acc) { acc = v; }
+                }
+                or {
+                    if (v > acc) { acc = v; }
+                }
+                k = k + 1;
+            }
+            p0[j] = acc;
+        }
+        j = j + 1;
+    }
+}
