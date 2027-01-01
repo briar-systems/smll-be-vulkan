@@ -1,0 +1,333 @@
+# embedded p2p_reduce SPIR-V compute pipeline and per-frame descriptor ring
+#
+# owns descriptor set layout, pipeline layout, compute pipeline, descriptor
+# pool, and descriptor sets separately from device.mach's internal kernel table
+# so both in-process (#143) and multi-process (#144) transports share one path
+
+use B: smll.backend;
+use D: smll_be_vk.device;
+use I: smll_be_vk.interop;
+use A: std.allocator;
+use std.types.result.res;
+use std.types.size.usize;
+use vk.lib.vk;
+
+#[align(4)]
+#[embed("{artifact.p2p_reduce.out}")]
+val P2P_REDUCE_CODE: [_]u8;
+
+val BINDINGS:   u32 = 3;
+val WORKGROUP:  u32 = 64;
+val MAX_WG_X:   u32 = 65535;
+val ENTRY_NAME: *u8 = "main";
+
+# push constants matching src/p2p_reduce.mach Push block
+# ---
+# count:           element count for this dispatch
+# op:              reduction operation code (OP_SUM, OP_MEAN, OP_MIN, OP_MAX)
+# dtype:           shader dtype code (DTYPE_SINGLE, DTYPE_HALF, DTYPE_BFLOAT, DTYPE_INT32)
+# phase:           shader phase (PHASE_INIT, PHASE_FOLD, PHASE_FINISH)
+# world:           participating world size used by mean
+# in_elem_offset:  element offset into the peer input buffer
+# out_elem_offset: element offset into the output buffer
+pub rec Push {
+    count:           u32;
+    op:              u32;
+    dtype:           u32;
+    phase:           u32;
+    world:           u32;
+    in_elem_offset:  u32;
+    out_elem_offset: u32;
+}
+
+# reduction phase constants matching src/p2p_reduce.mach
+pub val PHASE_INIT:   u32 = 0;
+pub val PHASE_FOLD:   u32 = 1;
+pub val PHASE_FINISH: u32 = 2;
+
+# per-device compute pipeline and frame-partitioned descriptor sets for p2p_reduce
+# ---
+# set_layout: descriptor set 0 layout holding peer, acc, and out storage buffers
+# layout:     pipeline layout with set 0 and Push push constants
+# pipeline:   compiled p2p_reduce compute pipeline
+# pool:       descriptor pool sized for FRAMES * per_frame sets
+# sets:       allocated descriptor sets indexed by frame_index * per_frame + cursor
+# per_frame:  number of descriptor sets reserved for each command frame
+# total_sets: total allocated descriptor sets in sets
+# cursor:     next unused descriptor set index inside the current frame slice
+# last_frame: frame index last bound by cursor tracking
+# alloc:      allocator owning sets array
+# ready:      nonzero once all handles were initialized
+pub rec Pipeline {
+    set_layout: vk.DescriptorSetLayout;
+    layout:     vk.PipelineLayout;
+    pipeline:   vk.Pipeline;
+    pool:       vk.DescriptorPool;
+    sets:       *vk.DescriptorSet;
+    per_frame:  u32;
+    total_sets: u32;
+    cursor:     u32;
+    last_frame: u32;
+    alloc:      A.Allocator;
+    ready:      u1;
+}
+
+# create the p2p_reduce compute pipeline and descriptor ring on d
+# ---
+# p:     destination Pipeline record
+# d:     open Vulkan backend device
+# alloc: allocator owning the descriptor set handle array
+# world: rank count determining how many sets each frame reserves
+# ret:   one on success, zero otherwise (p left zeroed on failure)
+pub fun init(p: *Pipeline, d: *B.Device, alloc: *A.Allocator, world: usize) u1 {
+    if (p == nil || alloc == nil) { ret 0; }
+    @p = Pipeline{};
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || dev.device == nil) { ret 0; }
+
+    var per_frame: usize = world + 2;
+    if (per_frame < 4) { per_frame = 4; }
+    val total_sets: usize = per_frame * D.FRAMES::usize;
+
+    var bindings: [BINDINGS]vk.DescriptorSetLayoutBinding;
+    var i:        u32 = 0;
+    for (i < BINDINGS) {
+        bindings[i] = vk.DescriptorSetLayoutBinding{
+            binding:         i,
+            descriptorType:  vk.DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptorCount: 1,
+            stageFlags:      vk.SHADER_STAGE_COMPUTE_BIT
+        };
+        i = i + 1;
+    }
+    var set_info: vk.DescriptorSetLayoutCreateInfo = vk.DescriptorSetLayoutCreateInfo{
+        sType:        vk.STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        bindingCount: BINDINGS,
+        pBindings:    ?bindings[0]
+    };
+    if (dev.commands.vkCreateDescriptorSetLayout(dev.device, ?set_info, nil, ?p.set_layout) != vk.SUCCESS) {
+        destroy(p, d);
+        ret 0;
+    }
+
+    var pc: vk.PushConstantRange = vk.PushConstantRange{
+        stageFlags: vk.SHADER_STAGE_COMPUTE_BIT,
+        offset:     0,
+        size:       $size_of(Push)::u32
+    };
+    var layout_info: vk.PipelineLayoutCreateInfo = vk.PipelineLayoutCreateInfo{
+        sType:                  vk.STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        setLayoutCount:         1,
+        pSetLayouts:            ?p.set_layout,
+        pushConstantRangeCount: 1,
+        pPushConstantRanges:    ?pc
+    };
+    if (dev.commands.vkCreatePipelineLayout(dev.device, ?layout_info, nil, ?p.layout) != vk.SUCCESS) {
+        destroy(p, d);
+        ret 0;
+    }
+
+    var mod_info: vk.ShaderModuleCreateInfo = vk.ShaderModuleCreateInfo{
+        sType:    vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        codeSize: $size_of(P2P_REDUCE_CODE),
+        pCode:    (?P2P_REDUCE_CODE[0]):~*u32
+    };
+    var mod: vk.ShaderModule = nil;
+    if (dev.commands.vkCreateShaderModule(dev.device, ?mod_info, nil, ?mod) != vk.SUCCESS) {
+        destroy(p, d);
+        ret 0;
+    }
+
+    var pipe_info: vk.ComputePipelineCreateInfo = vk.ComputePipelineCreateInfo{
+        sType:  vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        layout: p.layout,
+        stage:  vk.PipelineShaderStageCreateInfo{
+            sType:  vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            stage:  vk.SHADER_STAGE_COMPUTE_BIT::i32,
+            module: mod,
+            pName:  ENTRY_NAME
+        }
+    };
+    val pipe_rc: i32 = dev.commands.vkCreateComputePipelines(dev.device, dev.cache, 1, ?pipe_info, nil, ?p.pipeline);
+    dev.commands.vkDestroyShaderModule(dev.device, mod, nil);
+    if (pipe_rc != vk.SUCCESS || p.pipeline == nil) {
+        destroy(p, d);
+        ret 0;
+    }
+
+    var pool_size: vk.DescriptorPoolSize = vk.DescriptorPoolSize{
+        type:            vk.DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        descriptorCount: (total_sets * BINDINGS::usize)::u32
+    };
+    var pool_info: vk.DescriptorPoolCreateInfo = vk.DescriptorPoolCreateInfo{
+        sType:         vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        maxSets:       total_sets::u32,
+        poolSizeCount: 1,
+        pPoolSizes:    ?pool_size
+    };
+    if (dev.commands.vkCreateDescriptorPool(dev.device, ?pool_info, nil, ?p.pool) != vk.SUCCESS) {
+        destroy(p, d);
+        ret 0;
+    }
+
+    val sets_res: res[*vk.DescriptorSet, A.Error] = A.zallocate[vk.DescriptorSet](alloc, total_sets);
+    if (sel sets_res.err) {
+        destroy(p, d);
+        ret 0;
+    }
+    p.sets       = sets_res.ok;
+    p.alloc      = @alloc;
+    p.total_sets = total_sets::u32;
+    p.per_frame  = per_frame::u32;
+
+    # allocate descriptor sets one by one using a stack array of layouts
+    var s: u32 = 0;
+    for (s < p.total_sets) {
+        var alloc_info: vk.DescriptorSetAllocateInfo = vk.DescriptorSetAllocateInfo{
+            sType:              vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            descriptorPool:     p.pool,
+            descriptorSetCount: 1,
+            pSetLayouts:        ?p.set_layout
+        };
+        if (dev.commands.vkAllocateDescriptorSets(dev.device, ?alloc_info, ?p.sets[s]) != vk.SUCCESS) {
+            destroy(p, d);
+            ret 0;
+        }
+        s = s + 1;
+    }
+
+    p.last_frame = D.INVALID;
+    p.ready      = 1;
+    ret 1;
+}
+
+# destroy all Vulkan handles and host metadata owned by p
+# ---
+# p: pipeline to tear down and zero
+# d: open Vulkan backend device owning p
+pub fun destroy(p: *Pipeline, d: *B.Device) {
+    if (p == nil) { ret; }
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev != nil && dev.device != nil) {
+        if (p.pipeline != nil)   { dev.commands.vkDestroyPipeline(dev.device, p.pipeline, nil); }
+        if (p.pool != nil)       { dev.commands.vkDestroyDescriptorPool(dev.device, p.pool, nil); }
+        if (p.layout != nil)     { dev.commands.vkDestroyPipelineLayout(dev.device, p.layout, nil); }
+        if (p.set_layout != nil) { dev.commands.vkDestroyDescriptorSetLayout(dev.device, p.set_layout, nil); }
+    }
+    if (p.sets != nil && p.total_sets != 0) {
+        A.deallocate[vk.DescriptorSet](?p.alloc, p.sets, p.total_sets::usize);
+    }
+    @p = Pipeline{};
+}
+
+# record one p2p_reduce compute dispatch into d's current command frame
+#
+# orders reads from peer/acc and writes to acc/out through device.order_frame.
+# when the current frame's descriptor slice fills, flushes and advances to the
+# next frame whose fence completion guarantees its descriptor sets are idle
+# ---
+# p:          initialized reduction pipeline
+# d:          open Vulkan backend device
+# peer_buf:   peer or local input ExternalBuffer bound at binding 0
+# peer_off:   byte offset into peer_buf (aligned to minStorageBufferOffsetAlignment)
+# peer_range: byte length bound for binding 0
+# acc_buf:    local accumulator ExternalBuffer bound at binding 1
+# out_buf:    local reduced output ExternalBuffer bound at binding 2
+# out_range:  byte length bound for binding 2
+# push:       push constant payload describing count, op, dtype, phase, and world
+# ret:        one on success, zero otherwise
+pub fun dispatch(
+    p: *Pipeline,
+    d: *B.Device,
+    peer_buf: *I.ExternalBuffer,
+    peer_off: usize,
+    peer_range: usize,
+    acc_buf: *I.ExternalBuffer,
+    out_buf: *I.ExternalBuffer,
+    out_range: usize,
+    push: *Push) u1 {
+    if (p == nil || !p.ready || push == nil || peer_buf == nil || acc_buf == nil || out_buf == nil) { ret 0; }
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || peer_buf.buffer == nil || acc_buf.buffer == nil || out_buf.buffer == nil) { ret 0; }
+    if (push.count == 0)                                                                        { ret 1; }
+
+    if (!D.begin_frame(dev)) { ret 0; }
+    var cur: u32 = dev.current;
+    if (cur != p.last_frame) {
+        p.last_frame = cur;
+        p.cursor     = 0;
+    }
+    if (p.cursor >= p.per_frame) {
+        if (!D.flush_frames(dev) || !D.begin_frame(dev)) { ret 0; }
+        cur          = dev.current;
+        p.last_frame = cur;
+        p.cursor     = 0;
+    }
+
+    val set: vk.DescriptorSet = p.sets[(cur * p.per_frame + p.cursor)::usize];
+    p.cursor = p.cursor + 1;
+
+    var pr: u64 = peer_range::u64;
+    if (pr == 0) { pr = vk.WHOLE_SIZE; }
+    var or_len: u64 = out_range::u64;
+    if (or_len == 0) { or_len = vk.WHOLE_SIZE; }
+
+    var b0: vk.DescriptorBufferInfo = vk.DescriptorBufferInfo{buffer: peer_buf.buffer, offset: peer_off::u64, range: pr};
+    var b1: vk.DescriptorBufferInfo = vk.DescriptorBufferInfo{buffer: acc_buf.buffer, offset: 0, range: vk.WHOLE_SIZE};
+    var b2: vk.DescriptorBufferInfo = vk.DescriptorBufferInfo{buffer: out_buf.buffer, offset: 0, range: or_len};
+
+    var writes: [BINDINGS]vk.WriteDescriptorSet = [BINDINGS]vk.WriteDescriptorSet{
+        vk.WriteDescriptorSet{
+            sType:           vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            dstSet:          set,
+            dstBinding:      0,
+            descriptorCount: 1,
+            descriptorType:  vk.DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            pBufferInfo:     ?b0
+        },
+        vk.WriteDescriptorSet{
+            sType:           vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            dstSet:          set,
+            dstBinding:      1,
+            descriptorCount: 1,
+            descriptorType:  vk.DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            pBufferInfo:     ?b1
+        },
+        vk.WriteDescriptorSet{
+            sType:           vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            dstSet:          set,
+            dstBinding:      2,
+            descriptorCount: 1,
+            descriptorType:  vk.DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            pBufferInfo:     ?b2
+        }
+    };
+    dev.commands.vkUpdateDescriptorSets(dev.device, BINDINGS, ?writes[0], 0, nil);
+
+    val f: *D.Frame = ?dev.frames[dev.current];
+    if (push.phase == PHASE_FINISH) {
+        D.order_frame(dev, f, acc_buf.buffer, nil, nil, out_buf.buffer);
+    }
+    or {
+        D.order_frame(dev, f, peer_buf.buffer, acc_buf.buffer, nil, acc_buf.buffer);
+    }
+
+    D.invalidate_bindings(f);
+    dev.commands.vkCmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+    dev.commands.vkCmdBindDescriptorSets(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, ?set, 0, nil);
+    dev.commands.vkCmdPushConstants(f.cmd, p.layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, $size_of(Push)::u32, push);
+
+    var threads: u32 = push.count;
+    if (push.phase == PHASE_FINISH && (push.dtype == 1 || push.dtype == 2)) {
+        threads = (push.count + 1) >> 1;
+    }
+    val groups: u32 = (threads + WORKGROUP - 1) / WORKGROUP;
+    var gx:     u32 = groups;
+    var gy:     u32 = 1;
+    if (gx > MAX_WG_X) {
+        gx = MAX_WG_X;
+        gy = (groups + gx - 1) / gx;
+    }
+    dev.commands.vkCmdDispatch(f.cmd, gx, gy, 1);
+    ret 1;
+}

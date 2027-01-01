@@ -43,12 +43,14 @@ Version 0.23.1.
 | `matrix_bfloat_16x16x16` | `module` | [`smll_be_vk.matrix.bfloat_16x16x16`](matrix/bfloat_16x16x16.md) |
 | `matrix_bfloat_16x8x16` | `module` | [`smll_be_vk.matrix.bfloat_16x8x16`](matrix/bfloat_16x8x16.md) |
 | `matrix_bfloat_8x8x16` | `module` | [`smll_be_vk.matrix.bfloat_8x8x16`](matrix/bfloat_8x8x16.md) |
+| `p2p_reduce` | `module` | [`smll_be_vk.p2p_reduce`](p2p_reduce.md) |
 | `smll_be_vk` | `static` | `smll_be_vk.lib.smll_be_vk` |
 
 | Directory | |
 | :--- | :--- |
 | [`lib/`](lib/README.md) |  |
 | [`matrix/`](matrix/README.md) |  |
+| [`p2p/`](p2p/README.md) | in-process single-host Vulkan peer-to-peer transport implementing smll.dist.Group |
 
 | Module | |
 | :--- | :--- |
@@ -64,6 +66,8 @@ Version 0.23.1.
 | [`layout`](layout.md) | shared host and SPIR-V command encoding |
 | [`norm`](norm.md) | row normalization (RMSNorm and LayerNorm) with one workgroup of 256 invocations per row |
 | [`operand`](operand.md) | operands of a device command as every kernel sees them: their bindings, storage formats and positions |
+| [`p2p`](p2p.md) | in-process single-host Vulkan peer-to-peer transport implementing smll.dist.Group |
+| [`p2p_reduce`](p2p_reduce.md) | pure Vulkan 1.1 compute shader for peer-to-peer collective reductions |
 | [`paged`](paged.md) | opt-in Vulkan paged-KV decode attention hook for smll.models.llama_batch |
 | [`paged_attention`](paged_attention.md) | Vulkan 1.1 compute shaders for paged-KV FlashDecoding batched decode attention |
 | [`pool`](pool.md) | maxima of windows and their gradient, one invocation for a few places |

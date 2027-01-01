@@ -33,6 +33,7 @@ Uses types from [`smll_be_vk.device`](device.md).
 | [`free_external_buffer`](#free_external_buffer) | release an ExternalBuffer unless quarantined or still pinned |
 | [`copy_to_external`](#copy_to_external) | record a GPU copy from a backend buffer into an ExternalBuffer |
 | [`copy_from_external`](#copy_from_external) | record a GPU copy from an ExternalBuffer into a backend buffer |
+| [`copy_external_to_external`](#copy_external_to_external) | record a GPU copy from an ExternalBuffer into another ExternalBuffer |
 | [`create_exportable_semaphore`](#create_exportable_semaphore) | create an exportable binary or timeline semaphore backed by OPAQUE_FD |
 | [`export_semaphore_fd`](#export_semaphore_fd) | export a fresh POSIX opaque FD referencing sem |
 | [`import_semaphore_fd`](#import_semaphore_fd) | import a binary or timeline semaphore permanently from a POSIX opaque FD |
@@ -41,6 +42,8 @@ Uses types from [`smll_be_vk.device`](device.md).
 | [`destroy_semaphore`](#destroy_semaphore) | destroy an ExternalSemaphore unless still referenced by an unproven quarantine entry |
 | [`release_to_external`](#release_to_external) | flush pending work and release buffer ownership to VK_QUEUE_FAMILY_EXTERNAL, signaling signal_sem |
 | [`acquire_from_external`](#acquire_from_external) | wait on wait_sem and acquire buffer ownership from VK_QUEUE_FAMILY_EXTERNAL |
+| [`release_external_buffer`](#release_external_buffer) | flush pending work and release an ExternalBuffer range to VK_QUEUE_FAMILY_EXTERNAL, signaling signal_sem |
+| [`acquire_external_buffer`](#acquire_external_buffer) | wait on wait_sem and acquire an ExternalBuffer range from VK_QUEUE_FAMILY_EXTERNAL |
 | [`pin_buffer`](#pin_buffer) | pin a backend buffer allocation so release defers freeing and incompatible local ops are rejected |
 | [`unpin_buffer`](#unpin_buffer) | release a Pin and free the underlying allocation if release was deferred while pinned |
 | [`export_pinned_fd`](#export_pinned_fd) | export a fresh POSIX opaque FD referencing a pinned exportable buffer's dedicated memory |
@@ -329,6 +332,24 @@ record a GPU copy from an ExternalBuffer into a backend buffer
 | `size` | number of bytes to copy |
 | **returns** | one on success, zero otherwise |
 
+### copy_external_to_external
+
+```mach
+pub fun copy_external_to_external(d: *smll.backend.Device, dst: *ExternalBuffer, dst_offset: usize, src: *ExternalBuffer, src_offset: usize, size: usize) u1
+```
+
+record a GPU copy from an ExternalBuffer into another ExternalBuffer
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan backend device |
+| `dst` | destination external buffer on d |
+| `dst_offset` | byte offset into dst |
+| `src` | source external buffer on d |
+| `src_offset` | byte offset into src |
+| `size` | number of bytes to copy |
+| **returns** | one on success, zero otherwise |
+
 ### create_exportable_semaphore
 
 ```mach
@@ -479,6 +500,64 @@ falling back to vkCmdPipelineBarrier and vkQueueSubmit on Vulkan 1.1/1.2.
 | :--- | :--- |
 | `d` | open exportable Vulkan backend device |
 | `buffer` | backend buffer to acquire (may be pinned, must not be detached or quarantined) |
+| `offset` | byte offset of the acquired range |
+| `size` | byte length of the acquired range, or zero with offset zero for the whole buffer |
+| `wait_sem` | imported binary or timeline semaphore to wait on |
+| `wait_value` | wait counter value when timeline is nonzero |
+| `timeline` | nonzero for timeline semaphore waiting, zero for binary |
+| **returns** | one on success, zero otherwise |
+
+### release_external_buffer
+
+```mach
+pub fun release_external_buffer(
+    d: *smll.backend.Device,
+    buf: *ExternalBuffer,
+    offset: usize,
+    size: usize,
+    signal_sem: *ExternalSemaphore,
+    signal_value: u64,
+    timeline: u1) u1
+```
+
+flush pending work and release an ExternalBuffer range to VK_QUEUE_FAMILY_EXTERNAL, signaling signal_sem
+
+uses vkQueueSubmit2 and BufferMemoryBarrier2 when synchronization2 is enabled,
+falling back to vkCmdPipelineBarrier and vkQueueSubmit on Vulkan 1.1/1.2.
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open exportable Vulkan backend device |
+| `buf` | external buffer to release (must not be quarantined) |
+| `offset` | byte offset of the released range |
+| `size` | byte length of the released range, or zero with offset zero for the whole buffer |
+| `signal_sem` | exported binary or timeline semaphore to signal |
+| `signal_value` | signal counter value when timeline is nonzero |
+| `timeline` | nonzero for timeline semaphore signaling, zero for binary |
+| **returns** | one on success, zero otherwise |
+
+### acquire_external_buffer
+
+```mach
+pub fun acquire_external_buffer(
+    d: *smll.backend.Device,
+    buf: *ExternalBuffer,
+    offset: usize,
+    size: usize,
+    wait_sem: *ExternalSemaphore,
+    wait_value: u64,
+    timeline: u1) u1
+```
+
+wait on wait_sem and acquire an ExternalBuffer range from VK_QUEUE_FAMILY_EXTERNAL
+
+uses vkQueueSubmit2 and BufferMemoryBarrier2 when synchronization2 is enabled,
+falling back to vkCmdPipelineBarrier and vkQueueSubmit on Vulkan 1.1/1.2.
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open exportable Vulkan backend device |
+| `buf` | external buffer to acquire (must not be quarantined) |
 | `offset` | byte offset of the acquired range |
 | `size` | byte length of the acquired range, or zero with offset zero for the whole buffer |
 | `wait_sem` | imported binary or timeline semaphore to wait on |
