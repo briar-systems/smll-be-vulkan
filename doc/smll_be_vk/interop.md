@@ -7,10 +7,10 @@ opt-in external memory and semaphore interop, pinning, and timeout quarantine
 provides the shared foundation for cross-device Vulkan peer-to-peer memory and
 semaphore handoff without modifying smll.backend.Device or Command. POSIX
 opaque-FD ownership follows Vulkan rules: export_*_fd returns a fresh
-caller-owned FD (or leaves out_fd at -1 on failure), successful opaque-FD
-import transfers ownership to the importing driver so the caller must not
-close it again, and on failed or abandoned import the caller closes the FD
-with std.system.os.close.
+caller-owned FD (or leaves out_fd at -1 on failure). import_*_fd takes fd by
+pointer and sets @fd to -1 the moment the driver accepts ownership, even if a
+subsequent step fails. callers simply check if (fd >= 0) before calling
+std.system.os.close so double-closing is structurally impossible.
 
 Source: [`src/interop.mach`](../../src/interop.mach)
 
@@ -261,19 +261,20 @@ on success, out_fd receives a caller-owned FD. on failure, out_fd is set to
 ### import_memory_fd
 
 ```mach
-pub fun import_memory_fd(d: *smll.backend.Device, fd: i32, bytes: usize, usage: u32, out: *ExternalBuffer) u1
+pub fun import_memory_fd(d: *smll.backend.Device, fd: *i32, bytes: usize, usage: u32, out: *ExternalBuffer) u1
 ```
 
 import a dedicated buffer backed by a POSIX opaque FD
 
-on success, ownership of fd transfers to the importing Vulkan driver and the
-caller must not close fd again. on failure or abandonment, the caller retains
-ownership and must close fd with std.system.os.close.
+sets @fd to -1 as soon as vkAllocateMemory succeeds and takes ownership of the
+descriptor, even if vkBindBufferMemory subsequently fails. when @fd remains
+non-negative on failure or abandonment, the caller still owns it and closes it
+with std.system.os.close.
 
 | Parameter | |
 | :--- | :--- |
 | `d` | open exportable Vulkan backend device |
-| `fd` | non-negative POSIX opaque FD produced by export_memory_fd or export_pinned_fd |
+| `fd` | pointer to a non-negative POSIX opaque FD produced by export_memory_fd or export_pinned_fd, cleared to -1 once consumed |
 | `bytes` | logical byte length matching the exported buffer |
 | `usage` | VkBufferUsageFlags, or zero for the default backend USAGE mask |
 | `out` | receives the imported ExternalBuffer on success, cleared on failure |
@@ -365,19 +366,20 @@ on success, out_fd receives a caller-owned FD. on failure, out_fd is set to
 ### import_semaphore_fd
 
 ```mach
-pub fun import_semaphore_fd(d: *smll.backend.Device, fd: i32, timeline: u1, out: *ExternalSemaphore) u1
+pub fun import_semaphore_fd(d: *smll.backend.Device, fd: *i32, timeline: u1, out: *ExternalSemaphore) u1
 ```
 
 import a binary or timeline semaphore permanently from a POSIX opaque FD
 
-on success, ownership of fd transfers to the importing Vulkan driver and the
-caller must not close fd again. on failure or abandonment, the caller retains
-ownership and must close fd with std.system.os.close.
+sets @fd to -1 as soon as vkImportSemaphoreFdKHR succeeds and transfers
+ownership to the importing Vulkan driver. when @fd remains non-negative on
+failure or abandonment, the caller still owns it and closes it with
+std.system.os.close.
 
 | Parameter | |
 | :--- | :--- |
 | `d` | open exportable Vulkan backend device |
-| `fd` | non-negative POSIX opaque FD produced by export_semaphore_fd |
+| `fd` | pointer to a non-negative POSIX opaque FD produced by export_semaphore_fd, cleared to -1 once consumed |
 | `timeline` | nonzero for a timeline semaphore, zero for a binary semaphore |
 | `out` | receives the imported ExternalSemaphore on success, cleared on failure |
 | **returns** | one on success, zero otherwise |

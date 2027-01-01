@@ -3,10 +3,10 @@
 # provides the shared foundation for cross-device Vulkan peer-to-peer memory and
 # semaphore handoff without modifying smll.backend.Device or Command. POSIX
 # opaque-FD ownership follows Vulkan rules: export_*_fd returns a fresh
-# caller-owned FD (or leaves out_fd at -1 on failure), successful opaque-FD
-# import transfers ownership to the importing driver so the caller must not
-# close it again, and on failed or abandoned import the caller closes the FD
-# with std.system.os.close.
+# caller-owned FD (or leaves out_fd at -1 on failure). import_*_fd takes fd by
+# pointer and sets @fd to -1 the moment the driver accepts ownership, even if a
+# subsequent step fails. callers simply check if (fd >= 0) before calling
+# std.system.os.close so double-closing is structurally impossible.
 
 use B: smll.backend;
 use T: smll.tensor;
@@ -266,20 +266,21 @@ fun import_memory_type(dev: *D.Device, bits: u32) u32 {
 
 # import a dedicated buffer backed by a POSIX opaque FD
 #
-# on success, ownership of fd transfers to the importing Vulkan driver and the
-# caller must not close fd again. on failure or abandonment, the caller retains
-# ownership and must close fd with std.system.os.close.
+# sets @fd to -1 as soon as vkAllocateMemory succeeds and takes ownership of the
+# descriptor, even if vkBindBufferMemory subsequently fails. when @fd remains
+# non-negative on failure or abandonment, the caller still owns it and closes it
+# with std.system.os.close.
 # ---
 # d:     open exportable Vulkan backend device
-# fd:    non-negative POSIX opaque FD produced by export_memory_fd or export_pinned_fd
+# fd:    pointer to a non-negative POSIX opaque FD produced by export_memory_fd or export_pinned_fd, cleared to -1 once consumed
 # bytes: logical byte length matching the exported buffer
 # usage: VkBufferUsageFlags, or zero for the default backend USAGE mask
 # out:   receives the imported ExternalBuffer on success, cleared on failure
 # ret:   one on success, zero otherwise
-pub fun import_memory_fd(d: *B.Device, fd: i32, bytes: usize, usage: u32, out: *ExternalBuffer) u1 {
+pub fun import_memory_fd(d: *B.Device, fd: *i32, bytes: usize, usage: u32, out: *ExternalBuffer) u1 {
     if (out == nil) { ret 0; }
     @out = ExternalBuffer{};
-    if (fd < 0) { ret 0; }
+    if (fd == nil || @fd < 0) { ret 0; }
     val dev: *D.Device = D.resolve_device(d);
     if (dev == nil || !dev.exportable || !dev.interop.external_memory_fd) { ret 0; }
 
@@ -329,7 +330,7 @@ pub fun import_memory_fd(d: *B.Device, fd: i32, bytes: usize, usage: u32, out: *
         sType:      vk.STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
         pNext:      ?dedicated_info,
         handleType: vk.EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT::i32,
-        fd:         fd
+        fd:         @fd
     };
     var alloc_info: vk.MemoryAllocateInfo = vk.MemoryAllocateInfo{
         sType:           vk.STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -343,6 +344,7 @@ pub fun import_memory_fd(d: *B.Device, fd: i32, bytes: usize, usage: u32, out: *
         A.deallocate[D.Allocation](?dev.allocator, w, 1);
         ret 0;
     }
+    @fd      = -1;
     w.memory = mem;
     w.extent = req.size;
 
@@ -517,19 +519,20 @@ pub fun export_semaphore_fd(d: *B.Device, sem: *ExternalSemaphore, out_fd: *i32)
 
 # import a binary or timeline semaphore permanently from a POSIX opaque FD
 #
-# on success, ownership of fd transfers to the importing Vulkan driver and the
-# caller must not close fd again. on failure or abandonment, the caller retains
-# ownership and must close fd with std.system.os.close.
+# sets @fd to -1 as soon as vkImportSemaphoreFdKHR succeeds and transfers
+# ownership to the importing Vulkan driver. when @fd remains non-negative on
+# failure or abandonment, the caller still owns it and closes it with
+# std.system.os.close.
 # ---
 # d:        open exportable Vulkan backend device
-# fd:       non-negative POSIX opaque FD produced by export_semaphore_fd
+# fd:       pointer to a non-negative POSIX opaque FD produced by export_semaphore_fd, cleared to -1 once consumed
 # timeline: nonzero for a timeline semaphore, zero for a binary semaphore
 # out:      receives the imported ExternalSemaphore on success, cleared on failure
 # ret:      one on success, zero otherwise
-pub fun import_semaphore_fd(d: *B.Device, fd: i32, timeline: u1, out: *ExternalSemaphore) u1 {
+pub fun import_semaphore_fd(d: *B.Device, fd: *i32, timeline: u1, out: *ExternalSemaphore) u1 {
     if (out == nil) { ret 0; }
     @out = ExternalSemaphore{};
-    if (fd < 0) { ret 0; }
+    if (fd == nil || @fd < 0) { ret 0; }
     val dev: *D.Device = D.resolve_device(d);
     if (dev == nil || !dev.exportable || !dev.interop.external_semaphore_fd ||
         dev.commands.vkCreateSemaphore == nil || dev.commands.vkImportSemaphoreFdKHR == nil) { ret 0; }
@@ -553,7 +556,7 @@ pub fun import_semaphore_fd(d: *B.Device, fd: i32, timeline: u1, out: *ExternalS
         semaphore:  sem,
         flags:      0,
         handleType: vk.EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT::i32,
-        fd:         fd
+        fd:         @fd
     };
     if (dev.commands.vkImportSemaphoreFdKHR(dev.device, ?import_info) != vk.SUCCESS) {
         if (dev.commands.vkDestroySemaphore != nil) {
@@ -561,6 +564,7 @@ pub fun import_semaphore_fd(d: *B.Device, fd: i32, timeline: u1, out: *ExternalS
         }
         ret 0;
     }
+    @fd = -1;
 
     @out = ExternalSemaphore{semaphore: sem, timeline: timeline, exportable: 0, imported: 1};
     ret 1;
@@ -1008,6 +1012,9 @@ rec MockState {
     next_handle:          usize;
     last_src_family:      u32;
     last_dst_family:      u32;
+    fail_alloc_mem:       u1;
+    fail_bind_mem:        u1;
+    fail_import_sem:      u1;
 }
 
 #[testing]
@@ -1274,6 +1281,7 @@ fun mk_buf_req(dev: vk.Device, buf: vk.Buffer, out: *vk.MemoryRequirements) {
 #[convention("platform")]
 fun mk_alloc_mem(dev: vk.Device, ai: *vk.MemoryAllocateInfo, a: *vk.AllocationCallbacks, out: *vk.DeviceMemory) i32 {
     ms.alloc_mem_calls = ms.alloc_mem_calls + 1;
+    if (ms.fail_alloc_mem) { ret vk.ERROR_OUT_OF_DEVICE_MEMORY; }
     if (mock_has_stype(ai.pNext, vk.STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO) != 0) {
         ms.export_alloc_seen = ms.export_alloc_seen + 1;
     }
@@ -1282,6 +1290,20 @@ fun mk_alloc_mem(dev: vk.Device, ai: *vk.MemoryAllocateInfo, a: *vk.AllocationCa
     }
     ms.next_mem = ms.next_mem + 1;
     @out        = ms.next_mem:~vk.DeviceMemory;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_bind_buf_mem(dev: vk.Device, buf: vk.Buffer, mem: vk.DeviceMemory, off: u64) i32 {
+    if (ms.fail_bind_mem) { ret vk.ERROR_OUT_OF_DEVICE_MEMORY; }
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_import_sem_fd(dev: vk.Device, info: *vk.ImportSemaphoreFdInfoKHR) i32 {
+    if (ms.fail_import_sem) { ret vk.ERROR_INVALID_EXTERNAL_HANDLE; }
     ret vk.SUCCESS;
 }
 
@@ -1410,7 +1432,7 @@ fun mock_gdpa(dev: vk.Device, name: *u8) vk.VoidFunction {
     if (mk_eq(name, "vkGetBufferMemoryRequirements")) { ret mk_buf_req:~vk.VoidFunction; }
     if (mk_eq(name, "vkAllocateMemory"))              { ret mk_alloc_mem:~vk.VoidFunction; }
     if (mk_eq(name, "vkFreeMemory"))                  { ret mk_free_mem:~vk.VoidFunction; }
-    if (mk_eq(name, "vkBindBufferMemory"))            { ret mk_ok_void:~vk.VoidFunction; }
+    if (mk_eq(name, "vkBindBufferMemory"))            { ret mk_bind_buf_mem:~vk.VoidFunction; }
     if (mk_eq(name, "vkMapMemory"))                   { ret mk_map_mem:~vk.VoidFunction; }
     if (mk_eq(name, "vkUnmapMemory"))                 { ret mk_unmap_mem:~vk.VoidFunction; }
     if (mk_eq(name, "vkBeginCommandBuffer"))          { ret mk_ok_void:~vk.VoidFunction; }
@@ -1433,6 +1455,7 @@ fun mock_gdpa(dev: vk.Device, name: *u8) vk.VoidFunction {
     if (mk_eq(name, "vkCreateSemaphore"))             { ret mk_create_sem:~vk.VoidFunction; }
     if (mk_eq(name, "vkDestroySemaphore"))            { ret mk_destroy_sem:~vk.VoidFunction; }
     if (mk_eq(name, "vkGetSemaphoreCounterValue"))    { ret mk_get_sem_counter:~vk.VoidFunction; }
+    if (mk_eq(name, "vkImportSemaphoreFdKHR"))        { ret mk_import_sem_fd:~vk.VoidFunction; }
     ret nil;
 }
 
@@ -1676,6 +1699,42 @@ test interop__fallback_v12_barriers_and_external_quarantine {
     destroy_semaphore(?bd, ?sem);
     bd.close(bd.context);
     if (ms.destroy_dev_calls != 1) { ret 13; }
+}
+
+test interop__import_fd_ownership_contract {
+    var bd: B.Device;
+    if (!open_mock(1, ?bd)) { ret 1; }
+
+    var ext_buf: ExternalBuffer;
+    var sem:     ExternalSemaphore;
+
+    # failed vkAllocateMemory leaves fd untouched for caller close
+    var mem_fd: i32 = 42;
+    ms.fail_alloc_mem = 1;
+    if (import_memory_fd(?bd, ?mem_fd, 64, 0, ?ext_buf) || mem_fd != 42) { ret 2; }
+    ms.fail_alloc_mem = 0;
+
+    # failed vkBindBufferMemory after vkAllocateMemory success consumes fd (sets it to -1)
+    ms.fail_bind_mem = 1;
+    val frees_before: u32 = ms.free_mem_calls;
+    if (import_memory_fd(?bd, ?mem_fd, 64, 0, ?ext_buf) || mem_fd != -1) { ret 3; }
+    if (ms.free_mem_calls != frees_before + 1)                           { ret 4; }
+    ms.fail_bind_mem = 0;
+
+    # successful memory import consumes fd
+    mem_fd = 43;
+    if (!import_memory_fd(?bd, ?mem_fd, 64, 0, ?ext_buf) || mem_fd != -1) { ret 5; }
+    free_external_buffer(?bd, ?ext_buf);
+
+    # failed semaphore import leaves fd untouched, success consumes it
+    var sem_fd: i32 = 55;
+    ms.fail_import_sem = 1;
+    if (import_semaphore_fd(?bd, ?sem_fd, 1, ?sem) || sem_fd != 55) { ret 6; }
+    ms.fail_import_sem = 0;
+    if (!import_semaphore_fd(?bd, ?sem_fd, 1, ?sem) || sem_fd != -1) { ret 7; }
+    destroy_semaphore(?bd, ?sem);
+
+    bd.close(bd.context);
 }
 
 test interop__live_two_device_round_trip {
