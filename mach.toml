@@ -334,8 +334,8 @@ pin = "56f19880a8b51867f8e27cef9e5eaef0bade28ef"
 
 [dep.vk]
 git = "https://github.com/briar-systems/mach-vk"
-version = "^0.14.0"
-pin = "cfeda00df9be3906fcff48a1af422cb88cf3e3d4"
+version = "^0.15.0"
+pin = "810d94ef4657137924d6ca2d70be217515003c59"
 
 [dep.math]
 pin = "1ca9d92f9d66c5a336a110110b0887d437ea929f"
