@@ -6,31 +6,343 @@ independent Vulkan compute devices. serialize calls to each device and keep its 
 
 Source: [`src/device.mach`](../../src/device.mach)
 
+Uses types from [`smll_be_vk.cooperative`](cooperative.md).
+
 | Type | | |
 | :--- | :--- | :--- |
+| [`Interop`](#interop) | `rec` | external memory, semaphore, and device identity state captured at open |
+| [`Allocation`](#allocation) | `rec` | one buffer bound to a region of a block or to dedicated driver memory |
+| [`Frame`](#frame) | `rec` | one command buffer recorded while earlier ones execute, with its own descriptors and staging range |
+| [`Device`](#device) | `rec` | device state owned by an open Vulkan backend handle |
 | [`Config`](#config) | `rec` | options for Vulkan devices opened through a driver |
 | [`Capabilities`](#capabilities) | `rec` | enabled compute features, independent of which built-in matrix kernels can run |
 | [`Program`](#program) | `rec` | custom compute shader and optional pipeline settings, borrowed only through compile |
 
 | Functions | |
 | :--- | :--- |
+| [`has_quarantined_sem`](#has_quarantined_sem) | whether any unproven quarantined allocation still references sem |
+| [`quarantine_alloc`](#quarantine_alloc) | move an allocation onto the device quarantine list |
+| [`reclaim_quarantine_dev`](#reclaim_quarantine_dev) | non-blocking poll of quarantined allocations, freeing only those proven complete by timeline counter |
+| [`resolve_device`](#resolve_device) | validate that d is an open Vulkan backend device and return its state |
 | [`driver`](#driver) | expose the Vulkan adapters accessible through the supplied loader |
 | [`configured`](#configured) | expose the Vulkan adapters accessible through the supplied options |
 | [`cache`](#cache) | serialize the device's Vulkan pipeline cache into out |
 | [`capabilities`](#capabilities-1) | read the features enabled at open without querying the driver or borrowing device state |
 | [`compile`](#compile) | compile a custom SPIR-V compute pipeline on d, reusing its pipeline cache |
+| [`kind`](#kind) | first memory type allowed by bits that has every wanted property |
+| [`words`](#words) | shader words covering a byte count, at least one so every buffer can be bound |
+| [`create_dedicated`](#create_dedicated) | allocate a dedicated buffer and VkDeviceMemory, bypassing the shared 64 MiB block pool |
+| [`free_allocation`](#free_allocation) | destroy a buffer and its backing memory without touching any block pool if dedicated |
+| [`release_alloc`](#release_alloc) | wait for pending work and release an unpinned, unquarantined allocation back to its owner |
+| [`order_frame`](#order_frame) | order the next command of a frame, reading a, b and w and writing y, after every earlier access it conflicts with |
+| [`begin_frame`](#begin_frame) | start recording into the current frame, first waiting for its previous submission |
+| [`flush_frames`](#flush_frames) | submit the current frame, if any commands were recorded, and move to the next |
+| [`settle_frames`](#settle_frames) | submit recorded work and wait until the queue has finished all of it |
 
 ---
 
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `INVALID` | `u32` | `0xffffffff` |  |
+| `FRAMES` | `u32` | `3` |  |
+| `WORD` | `usize` | `4` |  |
+| `HOST_MEMORY` | `u32` | `vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT \| vk.MEMORY_PROPERTY_HOST_COHERENT_BIT` |  |
+| `LOCAL` | `u32` | `vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT` |  |
+| `USAGE` | `u32` | `vk.BUFFER_USAGE_STORAGE_BUFFER_BIT \| vk.BUFFER_USAGE_TRANSFER_SRC_BIT \| vk.BUFFER_USAGE_TRANSFER_DST_BIT` |  |
+
 ## Types
+
+### Interop
+
+```mach
+pub rec Interop {
+    exportable:                  u1;
+    api_version:                 u32;
+    external_memory_fd:          u1;
+    external_semaphore_fd:       u1;
+    external_memory_win32:       u1;
+    external_semaphore_win32:    u1;
+    external_memory_dma_buf:     u1;
+    pci_bus_info:                u1;
+    queue_family_foreign:        u1;
+    timeline_semaphore:          u1;
+    synchronization2:            u1;
+    device_uuid:                 [16]u8;
+    driver_uuid:                 [16]u8;
+    device_luid:                 [8]u8;
+    device_node_mask:            u32;
+    device_luid_valid:           u1;
+    pci_domain:                  u32;
+    pci_bus:                     u32;
+    pci_device:                  u32;
+    pci_function:                u32;
+    buffer_exportable:           u1;
+    buffer_importable:           u1;
+    buffer_dedicated_only:       u1;
+    semaphore_binary_exportable: u1;
+    semaphore_binary_importable: u1;
+    semaphore_tl_exportable:     u1;
+    semaphore_tl_importable:     u1;
+}
+```
+
+external memory, semaphore, and device identity state captured at open
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `exportable` | `u1` | whether Config.exportable was requested at open |
+| `api_version` | `u32` | physical device Vulkan API version |
+| `external_memory_fd` | `u1` | VK_KHR_external_memory_fd enabled |
+| `external_semaphore_fd` | `u1` | VK_KHR_external_semaphore_fd enabled |
+| `external_memory_win32` | `u1` | VK_KHR_external_memory_win32 enabled |
+| `external_semaphore_win32` | `u1` | VK_KHR_external_semaphore_win32 enabled |
+| `external_memory_dma_buf` | `u1` | VK_EXT_external_memory_dma_buf enabled |
+| `pci_bus_info` | `u1` | VK_EXT_pci_bus_info enabled |
+| `queue_family_foreign` | `u1` | VK_EXT_queue_family_foreign enabled |
+| `timeline_semaphore` | `u1` | Vulkan 1.2 or KHR timelineSemaphore enabled |
+| `synchronization2` | `u1` | Vulkan 1.3 or KHR synchronization2 enabled |
+| `device_uuid` | `[16]u8` | physical device UUID from PhysicalDeviceIDProperties |
+| `driver_uuid` | `[16]u8` | driver UUID from PhysicalDeviceIDProperties |
+| `device_luid` | `[8]u8` | device LUID from PhysicalDeviceIDProperties |
+| `device_node_mask` | `u32` | device node mask from PhysicalDeviceIDProperties |
+| `device_luid_valid` | `u1` | whether device_luid and device_node_mask are valid |
+| `pci_domain` | `u32` | PCI domain from PhysicalDevicePCIBusInfoPropertiesEXT |
+| `pci_bus` | `u32` | PCI bus from PhysicalDevicePCIBusInfoPropertiesEXT |
+| `pci_device` | `u32` | PCI device from PhysicalDevicePCIBusInfoPropertiesEXT |
+| `pci_function` | `u32` | PCI function from PhysicalDevicePCIBusInfoPropertiesEXT |
+| `buffer_exportable` | `u1` | OPAQUE_FD export supported for USAGE buffers |
+| `buffer_importable` | `u1` | OPAQUE_FD import supported for USAGE buffers |
+| `buffer_dedicated_only` | `u1` | driver requires dedicated memory for OPAQUE_FD buffers |
+| `semaphore_binary_exportable` | `u1` | OPAQUE_FD export supported for binary semaphores |
+| `semaphore_binary_importable` | `u1` | OPAQUE_FD import supported for binary semaphores |
+| `semaphore_tl_exportable` | `u1` | OPAQUE_FD export supported for timeline semaphores |
+| `semaphore_tl_importable` | `u1` | OPAQUE_FD import supported for timeline semaphores |
+
+### Allocation
+
+```mach
+pub rec Allocation {
+    buffer:           vk.lib.vk.Buffer;
+    block:            *Block;
+    offset:           usize;
+    extent:           usize;
+    mapped:           ptr;
+    size:             usize;
+    owner:            *std.allocator.Allocator;
+    memory:           vk.lib.vk.DeviceMemory;
+    dedicated:        u1;
+    exportable:       u1;
+    imported:         u1;
+    pins:             u32;
+    write_pins:       u32;
+    deferred_free:    u1;
+    quarantined:      u1;
+    completion_sem:   vk.lib.vk.Semaphore;
+    completion_value: u64;
+    qnext:            *Allocation;
+}
+```
+
+one buffer bound to a region of a block or to dedicated driver memory
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `buffer` | `vk.lib.vk.Buffer` | storage buffer |
+| `block` | `*Block` | block holding its region, nil for dedicated allocations |
+| `offset` | `usize` | first byte of the region in the block |
+| `extent` | `usize` | bytes of the region |
+| `mapped` | `ptr` | host mapping of the region, nil for memory only the device reaches |
+| `size` | `usize` | bytes of the buffer, whole words |
+| `owner` | `*std.allocator.Allocator` | allocator the record returns to, nil for a buffer the device keeps |
+| `memory` | `vk.lib.vk.DeviceMemory` | dedicated driver memory when dedicated is nonzero |
+| `dedicated` | `u1` | nonzero when memory is dedicated rather than sub-allocated from a block |
+| `exportable` | `u1` | nonzero when created with OPAQUE_FD external memory info |
+| `imported` | `u1` | nonzero when memory was imported from an external FD |
+| `pins` | `u32` | active pin count preventing writes and immediate release |
+| `write_pins` | `u32` | active write-pin count preventing concurrent local reads |
+| `deferred_free` | `u1` | nonzero when release detached a pinned or quarantined buffer |
+| `quarantined` | `u1` | nonzero when isolated on Device.quarantine after timeout |
+| `completion_sem` | `vk.lib.vk.Semaphore` | optional timeline semaphore proving peer completion, nil if unproven |
+| `completion_value` | `u64` | timeline value that proves completion_sem finished |
+| `qnext` | `*Allocation` | next quarantined allocation in Device.quarantine |
+
+### Frame
+
+```mach
+pub rec Frame {
+    pool:        vk.lib.vk.CommandPool;
+    cmd:         vk.lib.vk.CommandBuffer;
+    descriptors: vk.lib.vk.DescriptorPool;
+    fence:       vk.lib.vk.Fence;
+    sets:        u32;
+    bindings:    [SETS]Binding;
+    dispatches:  u32;
+    pipeline:    u32;
+    bound:       vk.lib.vk.DescriptorSet;
+    beside:      vk.lib.vk.DescriptorSet;
+    plan:        u32;
+    staged:      usize;
+    work:        usize;
+    hazards:     Hazards;
+    recording:   u1;
+    pending:     u1;
+    queries:     vk.lib.vk.QueryPool;
+    query_pairs: u32;
+    fresh_group: u1;
+    query_slots: [QUERY_PAIRS]QuerySlot;
+}
+```
+
+one command buffer recorded while earlier ones execute, with its own descriptors and staging range
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `pool` | `vk.lib.vk.CommandPool` | command memory reset when the frame is reused |
+| `cmd` | `vk.lib.vk.CommandBuffer` | primary command buffer |
+| `descriptors` | `vk.lib.vk.DescriptorPool` | descriptor sets for this frame's dispatches |
+| `fence` | `vk.lib.vk.Fence` | signalled when the frame's submission completes |
+| `sets` | `u32` | descriptor sets allocated while recording |
+| `bindings` | `[SETS]Binding` | buffers of each allocated set |
+| `dispatches` | `u32` | dispatches recorded |
+| `pipeline` | `u32` | pipeline bound in the command buffer, NO_PIPELINE when none |
+| `bound` | `vk.lib.vk.DescriptorSet` | descriptor set of the operands bound in the command buffer, nil when none |
+| `beside` | `vk.lib.vk.DescriptorSet` | descriptor set bound with it, of a plan and of scratch or a bias |
+| `plan` | `u32` | offset of that plan |
+| `staged` | `usize` | bytes of the frame's staging range in use |
+| `hazards` | `Hazards` | accesses not yet ordered by a barrier |
+| `recording` | `u1` | commands are being recorded |
+| `pending` | `u1` | submitted and not yet waited on |
+| `queries` | `vk.lib.vk.QueryPool` | timestamp query pool created lazily on first profile_start |
+| `query_pairs` | `u32` | query pairs recorded in query_slots |
+| `fresh_group` | `u1` | whether the next timed op starts a new barrier-ordered group |
+| `query_slots` | `[QUERY_PAIRS]QuerySlot` | metadata for each recorded timestamp pair |
+
+### Device
+
+```mach
+pub rec Device {
+    allocator:            std.allocator.Allocator;
+    instance:             vk.lib.vk.Instance;
+    api:                  vk.lib.vk.InstanceDispatch;
+    physical:             vk.lib.vk.PhysicalDevice;
+    device:               vk.lib.vk.Device;
+    commands:             vk.lib.vk.DeviceDispatch;
+    queue:                vk.lib.vk.Queue;
+    family:               u32;
+    shared:               u1;
+    timestamp_bits:       u32;
+    vendor_id:            u32;
+    device_id:            u32;
+    driver_version:       u32;
+    cache_uuid:           [16]u8;
+    cache:                vk.lib.vk.PipelineCache;
+    shader_hash:          u64;
+    has_shader_hash:      u1;
+    matrices:             smll_be_vk.cooperative.Offer;
+    limits:               vk.lib.vk.PhysicalDeviceLimits;
+    memory:               vk.lib.vk.PhysicalDeviceMemoryProperties;
+    set_layout:           vk.lib.vk.DescriptorSetLayout;
+    plan_layout:          vk.lib.vk.DescriptorSetLayout;
+    plan_pool:            vk.lib.vk.DescriptorPool;
+    plan_set:             vk.lib.vk.DescriptorSet;
+    plans:                Allocation;
+    stride:               usize;
+    layout:               vk.lib.vk.PipelineLayout;
+    modules:              [SHADERS]vk.lib.vk.ShaderModule;
+    pipelines:            [PIPELINES * VARIANTS]vk.lib.vk.Pipeline;
+    adam_set_layout:      vk.lib.vk.DescriptorSetLayout;
+    adam_layout:          vk.lib.vk.PipelineLayout;
+    adam_pipeline:        vk.lib.vk.Pipeline;
+    sdpa_set_layout:      vk.lib.vk.DescriptorSetLayout;
+    sdpa_layout:          vk.lib.vk.PipelineLayout;
+    sdpa_modules:         [C.FORMATS]vk.lib.vk.ShaderModule;
+    sdpa_verify_modules:  [C.FORMATS]vk.lib.vk.ShaderModule;
+    sdpa_pipelines:       [SDPA_MODES * SDPA_PIPELINES]vk.lib.vk.Pipeline;
+    sdpa_grad_set_layout: vk.lib.vk.DescriptorSetLayout;
+    sdpa_grad_layout:     vk.lib.vk.PipelineLayout;
+    sdpa_grad_modules:    [SDPA_MODES][C.FORMATS]vk.lib.vk.ShaderModule;
+    sdpa_grad_pipelines:  [SDPA_MODES * SDPA_GRAD_PIPELINES]vk.lib.vk.Pipeline;
+    frames:               [FRAMES]Frame;
+    current:              u32;
+    share:                u32;
+    staging:              Allocation;
+    scratch:              Allocation;
+    capacity:             usize;
+    blocks:               *Block;
+    profile:              Profile;
+    exportable:           u1;
+    interop:              Interop;
+    quarantine:           *Allocation;
+}
+```
+
+device state owned by an open Vulkan backend handle
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `allocator` | `std.allocator.Allocator` | device-lifetime allocator for internal and exportable records |
+| `instance` | `vk.lib.vk.Instance` | Vulkan instance handle |
+| `api` | `vk.lib.vk.InstanceDispatch` | resolved instance dispatch table |
+| `physical` | `vk.lib.vk.PhysicalDevice` | selected physical device handle |
+| `device` | `vk.lib.vk.Device` | Vulkan logical device handle |
+| `commands` | `vk.lib.vk.DeviceDispatch` | resolved device dispatch table |
+| `queue` | `vk.lib.vk.Queue` | compute queue handle |
+| `family` | `u32` | queue family index for compute submissions |
+| `shared` | `u1` | nonzero on integrated or CPU devices sharing host memory |
+| `timestamp_bits` | `u32` | valid timestamp bits on the compute queue family |
+| `vendor_id` | `u32` | PCI vendor identifier |
+| `device_id` | `u32` | PCI device identifier |
+| `driver_version` | `u32` | driver version encoded by Vulkan |
+| `cache_uuid` | `[16]u8` | pipeline cache UUID |
+| `cache` | `vk.lib.vk.PipelineCache` | pipeline cache handle or nil |
+| `shader_hash` | `u64` | cached FNV-1a hash of loaded SPIR-V modules |
+| `has_shader_hash` | `u1` | whether shader_hash has been computed |
+| `matrices` | `smll_be_vk.cooperative.Offer` | cooperative matrix and optional compute feature offer |
+| `limits` | `vk.lib.vk.PhysicalDeviceLimits` | physical device limits |
+| `memory` | `vk.lib.vk.PhysicalDeviceMemoryProperties` | physical device memory properties |
+| `set_layout` | `vk.lib.vk.DescriptorSetLayout` | primary descriptor set layout |
+| `plan_layout` | `vk.lib.vk.DescriptorSetLayout` | secondary descriptor set layout |
+| `plan_pool` | `vk.lib.vk.DescriptorPool` | descriptor pool for plan_set |
+| `plan_set` | `vk.lib.vk.DescriptorSet` | descriptor set for uniform plans and scratch |
+| `plans` | `Allocation` | uniform plan buffer allocation |
+| `stride` | `usize` | aligned stride per plan entry |
+| `layout` | `vk.lib.vk.PipelineLayout` | primary pipeline layout |
+| `modules` | `[SHADERS]vk.lib.vk.ShaderModule` | compiled SPIR-V shader modules |
+| `pipelines` | `[PIPELINES * VARIANTS]vk.lib.vk.Pipeline` | lazily built compute pipelines |
+| `adam_set_layout` | `vk.lib.vk.DescriptorSetLayout` | Adam descriptor set layout |
+| `adam_layout` | `vk.lib.vk.PipelineLayout` | Adam pipeline layout |
+| `adam_pipeline` | `vk.lib.vk.Pipeline` | Adam compute pipeline |
+| `sdpa_set_layout` | `vk.lib.vk.DescriptorSetLayout` | forward SDPA descriptor set layout |
+| `sdpa_layout` | `vk.lib.vk.PipelineLayout` | forward SDPA pipeline layout |
+| `sdpa_modules` | `[C.FORMATS]vk.lib.vk.ShaderModule` | cooperative forward SDPA shader modules |
+| `sdpa_verify_modules` | `[C.FORMATS]vk.lib.vk.ShaderModule` | cooperative verify SDPA shader modules |
+| `sdpa_pipelines` | `[SDPA_MODES * SDPA_PIPELINES]vk.lib.vk.Pipeline` | forward SDPA compute pipelines |
+| `sdpa_grad_set_layout` | `vk.lib.vk.DescriptorSetLayout` | backward SDPA descriptor set layout |
+| `sdpa_grad_layout` | `vk.lib.vk.PipelineLayout` | backward SDPA pipeline layout |
+| `sdpa_grad_modules` | `[SDPA_MODES][C.FORMATS]vk.lib.vk.ShaderModule` | cooperative backward SDPA shader modules |
+| `sdpa_grad_pipelines` | `[SDPA_MODES * SDPA_GRAD_PIPELINES]vk.lib.vk.Pipeline` | backward SDPA compute pipelines |
+| `frames` | `[FRAMES]Frame` | ring of command recording frames |
+| `current` | `u32` | active frame index in frames |
+| `share` | `u32` | current dispatch budget before flush |
+| `staging` | `Allocation` | host-visible staging buffer allocation |
+| `scratch` | `Allocation` | device-local scratch buffer allocation |
+| `capacity` | `usize` | current scratch byte capacity |
+| `blocks` | `*Block` | linked list of shared memory blocks |
+| `profile` | `Profile` | active profiling state |
+| `exportable` | `u1` | nonzero when opened with Config.exportable |
+| `interop` | `Interop` | external memory, semaphore, and identity metadata |
+| `quarantine` | `*Allocation` | linked list of timeout-quarantined allocations |
 
 ### Config
 
 ```mach
 pub rec Config {
-    loader: vk.lib.vk.GetInstanceProcAddr;
-    cache:  *u8;
-    bytes:  usize;
+    loader:     vk.lib.vk.GetInstanceProcAddr;
+    cache:      *u8;
+    bytes:      usize;
+    exportable: u1;
 }
 ```
 
@@ -46,6 +358,7 @@ damaged file is ignored without error.
 | `loader` | `vk.lib.vk.GetInstanceProcAddr` | platform vkGetInstanceProcAddr function value |
 | `cache` | `*u8` | cached pipeline bytes from an earlier run, nil for none |
 | `bytes` | `usize` | length of cache in bytes, zero for none |
+| `exportable` | `u1` | nonzero to enable external memory/semaphore extensions and dedicated exportable buffers |
 
 ### Capabilities
 
@@ -144,6 +457,61 @@ compute workgroup limits.
 
 ## Functions
 
+### has_quarantined_sem
+
+```mach
+pub fun has_quarantined_sem(d: *Device, sem: vk.lib.vk.Semaphore) u1
+```
+
+whether any unproven quarantined allocation still references sem
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| `sem` | semaphore handle to test |
+| **returns** | one when sem must remain alive for quarantine tracking |
+
+### quarantine_alloc
+
+```mach
+pub fun quarantine_alloc(d: *Device, w: *Allocation, sem: vk.lib.vk.Semaphore, value: u64)
+```
+
+move an allocation onto the device quarantine list
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| `w` | allocation to quarantine |
+| `sem` | optional timeline semaphore proving completion, nil if unproven forever |
+| `value` | timeline counter value proving completion |
+
+### reclaim_quarantine_dev
+
+```mach
+pub fun reclaim_quarantine_dev(d: *Device) usize
+```
+
+non-blocking poll of quarantined allocations, freeing only those proven complete by timeline counter
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| **returns** | number of allocations reclaimed |
+
+### resolve_device
+
+```mach
+pub fun resolve_device(d: *smll.backend.Device) *Device
+```
+
+validate that d is an open Vulkan backend device and return its state
+
+| Parameter | |
+| :--- | :--- |
+| `d` | backend device handle |
+| **returns** | internal Device pointer, or nil for nil, closed, or foreign devices |
+
 ### driver
 
 ```mach
@@ -222,5 +590,134 @@ releases the returned kernel. leaves @out untouched on error.
 | `d` | Vulkan device opened through driver or configured |
 | `program` | shader, layout and optional subgroup size, full subgroups and specialization constants |
 | `out` | receives the compiled kernel on success |
+| **returns** | one on success, zero otherwise |
+
+### kind
+
+```mach
+pub fun kind(d: *Device, bits: u32, want: u32) u32
+```
+
+first memory type allowed by bits that has every wanted property
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| `bits` | memoryTypeBits bitmask from memory requirements |
+| `want` | required VkMemoryPropertyFlags |
+| **returns** | matching memory type index or INVALID |
+
+### words
+
+```mach
+pub fun words(bytes: usize) usize
+```
+
+shader words covering a byte count, at least one so every buffer can be bound
+
+| Parameter | |
+| :--- | :--- |
+| `bytes` | logical byte count |
+| **returns** | number of 4-byte words required |
+
+### create_dedicated
+
+```mach
+pub fun create_dedicated(d: *Device, w: *Allocation, bytes: usize, usage: u32, host: u1, exportable: u1) u1
+```
+
+allocate a dedicated buffer and VkDeviceMemory, bypassing the shared 64 MiB block pool
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| `w` | allocation record to populate |
+| `bytes` | logical byte length |
+| `usage` | VkBufferUsageFlags |
+| `host` | nonzero to prefer host-visible coherent cached memory |
+| `exportable` | nonzero to chain OPAQUE_FD external memory create and export infos |
+| **returns** | one on success, zero otherwise (leaving w for free_allocation to clean up) |
+
+### free_allocation
+
+```mach
+pub fun free_allocation(d: *Device, w: *Allocation)
+```
+
+destroy a buffer and its backing memory without touching any block pool if dedicated
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| `w` | allocation record to release and clear |
+
+### release_alloc
+
+```mach
+pub fun release_alloc(d: *Device, w: *Allocation)
+```
+
+wait for pending work and release an unpinned, unquarantined allocation back to its owner
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| `w` | allocation record to free and deallocate |
+
+### order_frame
+
+```mach
+pub fun order_frame(d: *Device, f: *Frame, a: vk.lib.vk.Buffer, b: vk.lib.vk.Buffer, w: vk.lib.vk.Buffer, y: vk.lib.vk.Buffer)
+```
+
+order the next command of a frame, reading a, b and w and writing y, after every earlier access it conflicts with.
+a barrier precedes it when it reads or writes a buffer an unordered command wrote, or writes one it read
+
+| Parameter | |
+| :--- | :--- |
+| `d` | device owning the frame |
+| `f` | recording frame |
+| `a` | first read buffer or nil |
+| `b` | second read buffer or nil |
+| `w` | third read buffer or nil |
+| `y` | written buffer or nil |
+
+### begin_frame
+
+```mach
+pub fun begin_frame(d: *Device) u1
+```
+
+start recording into the current frame, first waiting for its previous submission
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| **returns** | one on success, zero otherwise |
+
+### flush_frames
+
+```mach
+pub fun flush_frames(d: *Device) u1
+```
+
+submit the current frame, if any commands were recorded, and move to the next
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| **returns** | one on success, zero otherwise |
+
+### settle_frames
+
+```mach
+pub fun settle_frames(d: *Device) u1
+```
+
+submit recorded work and wait until the queue has finished all of it
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
 | **returns** | one on success, zero otherwise |
 

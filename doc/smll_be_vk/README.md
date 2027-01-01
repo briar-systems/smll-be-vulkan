@@ -60,6 +60,7 @@ Version 0.23.1.
 | [`cooperative`](cooperative.md) | optional compute features and built-in cooperative matrix selection |
 | [`device`](device.md) | independent Vulkan compute devices |
 | [`dropout`](dropout.md) | deterministic Philox4x32-10 dropout over logical row-major coordinates, single or packed 16-bit pairs |
+| [`interop`](interop.md) | opt-in external memory and semaphore interop, pinning, and timeout quarantine |
 | [`layout`](layout.md) | shared host and SPIR-V command encoding |
 | [`norm`](norm.md) | row normalization (RMSNorm and LayerNorm) with one workgroup of 256 invocations per row |
 | [`operand`](operand.md) | operands of a device command as every kernel sees them: their bindings, storage formats and positions |

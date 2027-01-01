@@ -1,0 +1,1743 @@
+# opt-in external memory and semaphore interop, pinning, and timeout quarantine
+#
+# provides the shared foundation for cross-device Vulkan peer-to-peer memory and
+# semaphore handoff without modifying smll.backend.Device or Command. POSIX
+# opaque-FD ownership follows Vulkan rules: export_*_fd returns a fresh
+# caller-owned FD (or leaves out_fd at -1 on failure). import_*_fd takes fd by
+# pointer and sets @fd to -1 the moment the driver accepts ownership, even if a
+# subsequent step fails. callers simply check if (fd >= 0) before calling
+# std.system.os.close so double-closing is structurally impossible.
+
+use B: smll.backend;
+use T: smll.tensor;
+use D: smll_be_vk.device;
+use A: std.allocator;
+use std.memory;
+use std.system.os;
+use std.types.result.res;
+use std.types.size.usize;
+use vk.lib.vk;
+
+val FOREVER: u64 = 0xffffffffffffffff;
+
+# read-only snapshot of external memory, semaphore, and identity metadata enabled at open
+# ---
+# exportable:                    nonzero when the device was opened with Config.exportable
+# api_version:                   physical device Vulkan API version
+# external_memory_fd:            VK_KHR_external_memory_fd enabled
+# external_semaphore_fd:         VK_KHR_external_semaphore_fd enabled
+# external_memory_win32:         VK_KHR_external_memory_win32 enabled
+# external_semaphore_win32:      VK_KHR_external_semaphore_win32 enabled
+# external_memory_dma_buf:       VK_EXT_external_memory_dma_buf enabled
+# pci_bus_info:                  VK_EXT_pci_bus_info enabled
+# queue_family_foreign:          VK_EXT_queue_family_foreign enabled
+# timeline_semaphore:            Vulkan 1.2 or KHR timelineSemaphore enabled
+# synchronization2:              Vulkan 1.3 or KHR synchronization2 enabled
+# device_uuid:                   physical device UUID from PhysicalDeviceIDProperties
+# driver_uuid:                   driver UUID from PhysicalDeviceIDProperties
+# device_luid:                   device LUID from PhysicalDeviceIDProperties
+# device_node_mask:              device node mask from PhysicalDeviceIDProperties
+# device_luid_valid:             whether device_luid and device_node_mask are valid
+# pci_domain:                    PCI domain from PhysicalDevicePCIBusInfoPropertiesEXT
+# pci_bus:                       PCI bus from PhysicalDevicePCIBusInfoPropertiesEXT
+# pci_device:                    PCI device from PhysicalDevicePCIBusInfoPropertiesEXT
+# pci_function:                  PCI function from PhysicalDevicePCIBusInfoPropertiesEXT
+# buffer_exportable:             OPAQUE_FD export supported for USAGE buffers
+# buffer_importable:             OPAQUE_FD import supported for USAGE buffers
+# buffer_dedicated_only:         driver requires dedicated memory for OPAQUE_FD buffers
+# semaphore_binary_exportable:   OPAQUE_FD export supported for binary semaphores
+# semaphore_binary_importable:   OPAQUE_FD import supported for binary semaphores
+# semaphore_timeline_exportable: OPAQUE_FD export supported for timeline semaphores
+# semaphore_timeline_importable: OPAQUE_FD import supported for timeline semaphores
+pub rec Info {
+    exportable:                    u1;
+    api_version:                   u32;
+    external_memory_fd:            u1;
+    external_semaphore_fd:         u1;
+    external_memory_win32:         u1;
+    external_semaphore_win32:      u1;
+    external_memory_dma_buf:       u1;
+    pci_bus_info:                  u1;
+    queue_family_foreign:          u1;
+    timeline_semaphore:            u1;
+    synchronization2:              u1;
+    device_uuid:                   [16]u8;
+    driver_uuid:                   [16]u8;
+    device_luid:                   [8]u8;
+    device_node_mask:              u32;
+    device_luid_valid:             u1;
+    pci_domain:                    u32;
+    pci_bus:                       u32;
+    pci_device:                    u32;
+    pci_function:                  u32;
+    buffer_exportable:             u1;
+    buffer_importable:             u1;
+    buffer_dedicated_only:         u1;
+    semaphore_binary_exportable:   u1;
+    semaphore_binary_importable:   u1;
+    semaphore_timeline_exportable: u1;
+    semaphore_timeline_importable: u1;
+}
+
+# access mode granted by a buffer pin during external handoff
+# ---
+# read:  allows concurrent local reads while blocking writes and immediate frees
+# write: blocks concurrent local reads, writes, and immediate frees
+pub tag Access: u8 {
+    read;
+    write;
+}
+
+# standalone dedicated buffer for external memory export or import
+# ---
+# buffer:      Vulkan buffer handle bound to dedicated memory
+# memory:      dedicated Vulkan device memory handle
+# size:        allocated byte size, rounded up to whole shader words
+# mapped:      host mapping when backed by coherent host-visible memory, else nil
+# dedicated:   always nonzero for external buffers
+# exportable:  nonzero when created with OPAQUE_FD export info
+# imported:    nonzero when imported from an external opaque FD
+# quarantined: nonzero after timeout quarantine detached ownership
+# alloc:       device-owned allocation record participating in quarantine tracking
+pub rec ExternalBuffer {
+    buffer:      vk.Buffer;
+    memory:      vk.DeviceMemory;
+    size:        usize;
+    mapped:      ptr;
+    dedicated:   u1;
+    exportable:  u1;
+    imported:    u1;
+    quarantined: u1;
+    alloc:       *D.Allocation;
+}
+
+# exportable or imported binary or timeline semaphore handle
+# ---
+# semaphore:  Vulkan semaphore handle
+# timeline:   nonzero for timeline semaphores, zero for binary semaphores
+# exportable: nonzero when created with OPAQUE_FD export info
+# imported:   nonzero when imported from an external opaque FD
+pub rec ExternalSemaphore {
+    semaphore:  vk.Semaphore;
+    timeline:   u1;
+    exportable: u1;
+    imported:   u1;
+}
+
+# active pin holding a backend buffer allocation alive across external handoff
+# ---
+# buffer: backend buffer handle observed when the pin was acquired
+# alloc:  device-owned allocation kept alive until unpinned or reclaimed
+# access: read or write access mode enforced by the pin
+# active: nonzero while this pin has not been unpinned or quarantined
+pub rec Pin {
+    buffer: *B.Buffer;
+    alloc:  *D.Allocation;
+    access: Access;
+    active: u1;
+}
+
+# return a read-only snapshot of external interop metadata captured at device open
+# ---
+# d:   open Vulkan backend device
+# ret: metadata snapshot by value, all zero for nil, closed, foreign, or non-exportable devices
+pub fun info(d: *B.Device) Info {
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || !dev.exportable) { ret Info{}; }
+    val s: *D.Interop = ?dev.interop;
+    ret Info{
+        exportable:                    s.exportable,
+        api_version:                   s.api_version,
+        external_memory_fd:            s.external_memory_fd,
+        external_semaphore_fd:         s.external_semaphore_fd,
+        external_memory_win32:         s.external_memory_win32,
+        external_semaphore_win32:      s.external_semaphore_win32,
+        external_memory_dma_buf:       s.external_memory_dma_buf,
+        pci_bus_info:                  s.pci_bus_info,
+        queue_family_foreign:          s.queue_family_foreign,
+        timeline_semaphore:            s.timeline_semaphore,
+        synchronization2:              s.synchronization2,
+        device_uuid:                   s.device_uuid,
+        driver_uuid:                   s.driver_uuid,
+        device_luid:                   s.device_luid,
+        device_node_mask:              s.device_node_mask,
+        device_luid_valid:             s.device_luid_valid,
+        pci_domain:                    s.pci_domain,
+        pci_bus:                       s.pci_bus,
+        pci_device:                    s.pci_device,
+        pci_function:                  s.pci_function,
+        buffer_exportable:             s.buffer_exportable,
+        buffer_importable:             s.buffer_importable,
+        buffer_dedicated_only:         s.buffer_dedicated_only,
+        semaphore_binary_exportable:   s.semaphore_binary_exportable,
+        semaphore_binary_importable:   s.semaphore_binary_importable,
+        semaphore_timeline_exportable: s.semaphore_tl_exportable,
+        semaphore_timeline_importable: s.semaphore_tl_importable
+    };
+}
+
+# allocate a standalone dedicated exportable buffer backed by OPAQUE_FD memory
+#
+# never sub-allocates from a shared 64 MiB block pool, so neighboring slices
+# cannot be exposed or prematurely recycled. the backing allocation record is
+# owned by dev.allocator so it survives tensor tape teardown when quarantined.
+# ---
+# d:            open exportable Vulkan backend device
+# bytes:        logical byte length to allocate
+# usage:        VkBufferUsageFlags, or zero for the default backend USAGE mask
+# host_visible: nonzero to prefer host-visible coherent cached memory
+# out:          receives the created ExternalBuffer on success, cleared on failure
+# ret:          one on success, zero otherwise
+pub fun alloc_exportable(d: *B.Device, bytes: usize, usage: u32, host_visible: u1, out: *ExternalBuffer) u1 {
+    if (out == nil) { ret 0; }
+    @out = ExternalBuffer{};
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || !dev.exportable) { ret 0; }
+
+    var use_flags: u32 = usage;
+    if (use_flags == 0) { use_flags = D.USAGE; }
+
+    val state: res[*D.Allocation, A.Error] = A.zallocate[D.Allocation](?dev.allocator, 1);
+    if (sel state.err) { ret 0; }
+    val w: *D.Allocation = state.ok;
+    w.owner = ?dev.allocator;
+
+    if (!D.create_dedicated(dev, w, bytes, use_flags, host_visible, 1)) {
+        D.free_allocation(dev, w);
+        A.deallocate[D.Allocation](?dev.allocator, w, 1);
+        ret 0;
+    }
+
+    @out = ExternalBuffer{
+        buffer:     w.buffer,
+        memory:     w.memory,
+        size:       w.size,
+        mapped:     w.mapped,
+        dedicated:  1,
+        exportable: 1,
+        imported:   0,
+        alloc:      w
+    };
+    ret 1;
+}
+
+# export a fresh POSIX opaque FD referencing buf's dedicated memory
+#
+# on success, out_fd receives a caller-owned FD. on failure, out_fd is set to
+# -1 and no valid FD exists.
+# ---
+# d:      open exportable Vulkan backend device
+# buf:    exportable buffer created on d
+# out_fd: receives the exported FD on success, or -1 on failure
+# ret:    one on success, zero otherwise
+pub fun export_memory_fd(d: *B.Device, buf: *ExternalBuffer, out_fd: *i32) u1 {
+    if (out_fd == nil) { ret 0; }
+    @out_fd = -1;
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || !dev.exportable || !dev.interop.external_memory_fd || dev.commands.vkGetMemoryFdKHR == nil) { ret 0; }
+    if (buf == nil || buf.quarantined != 0 || !buf.exportable || buf.memory == nil)                               { ret 0; }
+
+    var get_info: vk.MemoryGetFdInfoKHR = vk.MemoryGetFdInfoKHR{
+        sType:      vk.STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+        memory:     buf.memory,
+        handleType: vk.EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT::i32
+    };
+    var fd: i32 = -1;
+    if (dev.commands.vkGetMemoryFdKHR(dev.device, ?get_info, ?fd) != vk.SUCCESS || fd < 0) {
+        @out_fd = -1;
+        ret 0;
+    }
+    @out_fd = fd;
+    ret 1;
+}
+
+# choose a compatible memory type index from requirements for OPAQUE_FD import
+fun import_memory_type(dev: *D.Device, bits: u32) u32 {
+    var type: u32 = D.kind(dev, bits, D.LOCAL);
+    if (type == D.INVALID) { type = D.kind(dev, bits, D.HOST_MEMORY); }
+    if (type != D.INVALID) { ret type; }
+    var i: u32 = 0;
+    for (i < dev.memory.memoryTypeCount) {
+        if ((bits & (1u32 << i)) != 0) { ret i; }
+        i = i + 1;
+    }
+    ret D.INVALID;
+}
+
+# import a dedicated buffer backed by a POSIX opaque FD
+#
+# sets @fd to -1 as soon as vkAllocateMemory succeeds and takes ownership of the
+# descriptor, even if vkBindBufferMemory subsequently fails. when @fd remains
+# non-negative on failure or abandonment, the caller still owns it and closes it
+# with std.system.os.close.
+# ---
+# d:     open exportable Vulkan backend device
+# fd:    pointer to a non-negative POSIX opaque FD produced by export_memory_fd or export_pinned_fd, cleared to -1 once consumed
+# bytes: logical byte length matching the exported buffer
+# usage: VkBufferUsageFlags, or zero for the default backend USAGE mask
+# out:   receives the imported ExternalBuffer on success, cleared on failure
+# ret:   one on success, zero otherwise
+pub fun import_memory_fd(d: *B.Device, fd: *i32, bytes: usize, usage: u32, out: *ExternalBuffer) u1 {
+    if (out == nil) { ret 0; }
+    @out = ExternalBuffer{};
+    if (fd == nil || @fd < 0) { ret 0; }
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || !dev.exportable || !dev.interop.external_memory_fd) { ret 0; }
+
+    var use_flags: u32 = usage;
+    if (use_flags == 0) { use_flags = D.USAGE; }
+    val size: usize = D.words(bytes) * D.WORD;
+
+    val state: res[*D.Allocation, A.Error] = A.zallocate[D.Allocation](?dev.allocator, 1);
+    if (sel state.err) { ret 0; }
+    val w: *D.Allocation = state.ok;
+    w.owner     = ?dev.allocator;
+    w.size      = size;
+    w.dedicated = 1;
+    w.imported  = 1;
+
+    var ext_buf: vk.ExternalMemoryBufferCreateInfo = vk.ExternalMemoryBufferCreateInfo{
+        sType:       vk.STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        handleTypes: vk.EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+    };
+    var buf_info: vk.BufferCreateInfo = vk.BufferCreateInfo{
+        sType:       vk.STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        pNext:       ?ext_buf,
+        size:        size,
+        usage:       use_flags,
+        sharingMode: vk.SHARING_MODE_EXCLUSIVE
+    };
+    if (dev.commands.vkCreateBuffer(dev.device, ?buf_info, nil, ?w.buffer) != vk.SUCCESS) {
+        A.deallocate[D.Allocation](?dev.allocator, w, 1);
+        ret 0;
+    }
+
+    var req: vk.MemoryRequirements;
+    dev.commands.vkGetBufferMemoryRequirements(dev.device, w.buffer, ?req);
+    val type: u32 = import_memory_type(dev, req.memoryTypeBits);
+    if (type == D.INVALID) {
+        D.free_allocation(dev, w);
+        A.deallocate[D.Allocation](?dev.allocator, w, 1);
+        ret 0;
+    }
+
+    # OPAQUE_FD import does not call vkGetMemoryFdPropertiesKHR and takes ownership on vkAllocateMemory success
+    var dedicated_info: vk.MemoryDedicatedAllocateInfo = vk.MemoryDedicatedAllocateInfo{
+        sType:  vk.STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        buffer: w.buffer
+    };
+    var import_info: vk.ImportMemoryFdInfoKHR = vk.ImportMemoryFdInfoKHR{
+        sType:      vk.STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+        pNext:      ?dedicated_info,
+        handleType: vk.EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT::i32,
+        fd:         @fd
+    };
+    var alloc_info: vk.MemoryAllocateInfo = vk.MemoryAllocateInfo{
+        sType:           vk.STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        pNext:           ?import_info,
+        allocationSize:  req.size,
+        memoryTypeIndex: type
+    };
+    var mem: vk.DeviceMemory = nil;
+    if (dev.commands.vkAllocateMemory(dev.device, ?alloc_info, nil, ?mem) != vk.SUCCESS) {
+        D.free_allocation(dev, w);
+        A.deallocate[D.Allocation](?dev.allocator, w, 1);
+        ret 0;
+    }
+    @fd      = -1;
+    w.memory = mem;
+    w.extent = req.size;
+
+    if ((dev.memory.memoryTypes[type].propertyFlags & D.HOST_MEMORY) == D.HOST_MEMORY) {
+        var mapped: ptr = nil;
+        if (dev.commands.vkMapMemory(dev.device, mem, 0, vk.WHOLE_SIZE, 0, ?mapped) == vk.SUCCESS) {
+            w.mapped = mapped;
+        }
+    }
+
+    if (dev.commands.vkBindBufferMemory(dev.device, w.buffer, w.memory, 0) != vk.SUCCESS) {
+        D.free_allocation(dev, w);
+        A.deallocate[D.Allocation](?dev.allocator, w, 1);
+        ret 0;
+    }
+
+    @out = ExternalBuffer{
+        buffer:     w.buffer,
+        memory:     w.memory,
+        size:       w.size,
+        mapped:     w.mapped,
+        dedicated:  1,
+        exportable: 0,
+        imported:   1,
+        alloc:      w
+    };
+    ret 1;
+}
+
+# release an ExternalBuffer unless quarantined or still pinned
+# ---
+# d:   open Vulkan backend device owning buf
+# buf: external buffer handle to release and clear
+pub fun free_external_buffer(d: *B.Device, buf: *ExternalBuffer) {
+    if (buf == nil) { ret; }
+    if (buf.quarantined != 0 || buf.alloc == nil) {
+        @buf = ExternalBuffer{};
+        ret;
+    }
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev != nil) {
+        val w: *D.Allocation = buf.alloc;
+        if (w.quarantined != 0 || w.pins > 0) {
+            w.deferred_free = 1;
+            @buf            = ExternalBuffer{};
+            ret;
+        }
+        D.release_alloc(dev, w);
+    }
+    @buf = ExternalBuffer{};
+}
+
+# record a GPU copy from a backend buffer into an ExternalBuffer
+# ---
+# d:          open Vulkan backend device
+# dst:        destination external buffer on d
+# dst_offset: byte offset into dst
+# src:        source backend buffer on d
+# src_offset: byte offset into src
+# size:       number of bytes to copy
+# ret:        one on success, zero otherwise
+pub fun copy_to_external(d: *B.Device, dst: *ExternalBuffer, dst_offset: usize, src: *B.Buffer, src_offset: usize, size: usize) u1 {
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || dst == nil || dst.quarantined != 0 || dst.alloc == nil || src == nil || src.handle == nil) { ret 0; }
+    val dst_w: *D.Allocation = dst.alloc;
+    val src_w: *D.Allocation = src.handle;
+    if (dst_w.quarantined != 0 || dst_w.pins > 0 || src_w.quarantined != 0 || src_w.write_pins > 0) { ret 0; }
+    if (dst_offset > dst.size || size > dst.size - dst_offset)                                      { ret 0; }
+    if (src_offset > src_w.size || size > src_w.size - src_offset)                                  { ret 0; }
+    if (size == 0)                                                                                  { ret 1; }
+    if (!D.begin_frame(dev))                                                                        { ret 0; }
+
+    val f: *D.Frame = ?dev.frames[dev.current];
+    D.order_frame(dev, f, src_w.buffer, nil, nil, dst_w.buffer);
+    var region: vk.BufferCopy = vk.BufferCopy{srcOffset: src_offset, dstOffset: dst_offset, size: size};
+    dev.commands.vkCmdCopyBuffer(f.cmd, src_w.buffer, dst_w.buffer, 1, ?region);
+    ret 1;
+}
+
+# record a GPU copy from an ExternalBuffer into a backend buffer
+# ---
+# d:          open Vulkan backend device
+# src:        source external buffer on d
+# src_offset: byte offset into src
+# dst:        destination backend buffer on d
+# dst_offset: byte offset into dst
+# size:       number of bytes to copy
+# ret:        one on success, zero otherwise
+pub fun copy_from_external(d: *B.Device, src: *ExternalBuffer, src_offset: usize, dst: *B.Buffer, dst_offset: usize, size: usize) u1 {
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || src == nil || src.quarantined != 0 || src.alloc == nil || dst == nil || dst.handle == nil) { ret 0; }
+    val src_w: *D.Allocation = src.alloc;
+    val dst_w: *D.Allocation = dst.handle;
+    if (src_w.quarantined != 0 || src_w.write_pins > 0 || dst_w.quarantined != 0 || dst_w.pins > 0) { ret 0; }
+    if (src_offset > src.size || size > src.size - src_offset)                                      { ret 0; }
+    if (dst_offset > dst_w.size || size > dst_w.size - dst_offset)                                  { ret 0; }
+    if (size == 0)                                                                                  { ret 1; }
+    if (!D.begin_frame(dev))                                                                        { ret 0; }
+
+    val f: *D.Frame = ?dev.frames[dev.current];
+    D.order_frame(dev, f, src_w.buffer, nil, nil, dst_w.buffer);
+    var region: vk.BufferCopy = vk.BufferCopy{srcOffset: src_offset, dstOffset: dst_offset, size: size};
+    dev.commands.vkCmdCopyBuffer(f.cmd, src_w.buffer, dst_w.buffer, 1, ?region);
+    ret 1;
+}
+
+# create an exportable binary or timeline semaphore backed by OPAQUE_FD
+# ---
+# d:             open exportable Vulkan backend device
+# timeline:      nonzero for a timeline semaphore, zero for a binary semaphore
+# initial_value: initial counter value for timeline semaphores, ignored for binary
+# out:           receives the created ExternalSemaphore on success, cleared on failure
+# ret:           one on success, zero otherwise
+pub fun create_exportable_semaphore(d: *B.Device, timeline: u1, initial_value: u64, out: *ExternalSemaphore) u1 {
+    if (out == nil) { ret 0; }
+    @out = ExternalSemaphore{};
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || !dev.exportable || dev.commands.vkCreateSemaphore == nil) { ret 0; }
+    if (timeline && !dev.interop.timeline_semaphore)                            { ret 0; }
+
+    var export_info: vk.ExportSemaphoreCreateInfo = vk.ExportSemaphoreCreateInfo{
+        sType:       vk.STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+        handleTypes: vk.EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT
+    };
+    var type_info: vk.SemaphoreTypeCreateInfo = vk.SemaphoreTypeCreateInfo{
+        sType:         vk.STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        pNext:         ?export_info,
+        semaphoreType: vk.SEMAPHORE_TYPE_TIMELINE,
+        initialValue:  initial_value
+    };
+    var info: vk.SemaphoreCreateInfo = vk.SemaphoreCreateInfo{
+        sType: vk.STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        pNext: ?export_info
+    };
+    if (timeline) { info.pNext = ?type_info; }
+
+    var sem: vk.Semaphore = nil;
+    if (dev.commands.vkCreateSemaphore(dev.device, ?info, nil, ?sem) != vk.SUCCESS || sem == nil) { ret 0; }
+    @out = ExternalSemaphore{semaphore: sem, timeline: timeline, exportable: 1, imported: 0};
+    ret 1;
+}
+
+# export a fresh POSIX opaque FD referencing sem
+#
+# on success, out_fd receives a caller-owned FD. on failure, out_fd is set to
+# -1 and no valid FD exists.
+# ---
+# d:      open exportable Vulkan backend device
+# sem:    exportable semaphore created on d
+# out_fd: receives the exported FD on success, or -1 on failure
+# ret:    one on success, zero otherwise
+pub fun export_semaphore_fd(d: *B.Device, sem: *ExternalSemaphore, out_fd: *i32) u1 {
+    if (out_fd == nil) { ret 0; }
+    @out_fd = -1;
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || !dev.exportable || !dev.interop.external_semaphore_fd || dev.commands.vkGetSemaphoreFdKHR == nil) { ret 0; }
+    if (sem == nil || !sem.exportable || sem.semaphore == nil)                                                          { ret 0; }
+
+    var get_info: vk.SemaphoreGetFdInfoKHR = vk.SemaphoreGetFdInfoKHR{
+        sType:      vk.STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+        semaphore:  sem.semaphore,
+        handleType: vk.EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT::i32
+    };
+    var fd: i32 = -1;
+    if (dev.commands.vkGetSemaphoreFdKHR(dev.device, ?get_info, ?fd) != vk.SUCCESS || fd < 0) {
+        @out_fd = -1;
+        ret 0;
+    }
+    @out_fd = fd;
+    ret 1;
+}
+
+# import a binary or timeline semaphore permanently from a POSIX opaque FD
+#
+# sets @fd to -1 as soon as vkImportSemaphoreFdKHR succeeds and transfers
+# ownership to the importing Vulkan driver. when @fd remains non-negative on
+# failure or abandonment, the caller still owns it and closes it with
+# std.system.os.close.
+# ---
+# d:        open exportable Vulkan backend device
+# fd:       pointer to a non-negative POSIX opaque FD produced by export_semaphore_fd, cleared to -1 once consumed
+# timeline: nonzero for a timeline semaphore, zero for a binary semaphore
+# out:      receives the imported ExternalSemaphore on success, cleared on failure
+# ret:      one on success, zero otherwise
+pub fun import_semaphore_fd(d: *B.Device, fd: *i32, timeline: u1, out: *ExternalSemaphore) u1 {
+    if (out == nil) { ret 0; }
+    @out = ExternalSemaphore{};
+    if (fd == nil || @fd < 0) { ret 0; }
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || !dev.exportable || !dev.interop.external_semaphore_fd ||
+        dev.commands.vkCreateSemaphore == nil || dev.commands.vkImportSemaphoreFdKHR == nil) { ret 0; }
+    if (timeline && !dev.interop.timeline_semaphore) { ret 0; }
+
+    var type_info: vk.SemaphoreTypeCreateInfo = vk.SemaphoreTypeCreateInfo{
+        sType:         vk.STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        semaphoreType: vk.SEMAPHORE_TYPE_TIMELINE,
+        initialValue:  0
+    };
+    var create_info: vk.SemaphoreCreateInfo = vk.SemaphoreCreateInfo{
+        sType: vk.STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO
+    };
+    if (timeline) { create_info.pNext = ?type_info; }
+
+    var sem: vk.Semaphore = nil;
+    if (dev.commands.vkCreateSemaphore(dev.device, ?create_info, nil, ?sem) != vk.SUCCESS || sem == nil) { ret 0; }
+
+    var import_info: vk.ImportSemaphoreFdInfoKHR = vk.ImportSemaphoreFdInfoKHR{
+        sType:      vk.STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+        semaphore:  sem,
+        flags:      0,
+        handleType: vk.EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT::i32,
+        fd:         @fd
+    };
+    if (dev.commands.vkImportSemaphoreFdKHR(dev.device, ?import_info) != vk.SUCCESS) {
+        if (dev.commands.vkDestroySemaphore != nil) {
+            dev.commands.vkDestroySemaphore(dev.device, sem, nil);
+        }
+        ret 0;
+    }
+    @fd = -1;
+
+    @out = ExternalSemaphore{semaphore: sem, timeline: timeline, exportable: 0, imported: 1};
+    ret 1;
+}
+
+# read the current counter value of a timeline semaphore without blocking
+# ---
+# d:         open Vulkan backend device
+# sem:       timeline semaphore handle
+# out_value: receives the counter value on success
+# ret:       one on success, zero otherwise
+pub fun query_semaphore(d: *B.Device, sem: *ExternalSemaphore, out_value: *u64) u1 {
+    if (out_value == nil) { ret 0; }
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || sem == nil || !sem.timeline || sem.semaphore == nil || dev.commands.vkGetSemaphoreCounterValue == nil) {
+        ret 0;
+    }
+    ret dev.commands.vkGetSemaphoreCounterValue(dev.device, sem.semaphore, out_value) == vk.SUCCESS;
+}
+
+# wait for a timeline semaphore to reach at least value
+# ---
+# d:          open Vulkan backend device
+# sem:        timeline semaphore handle
+# value:      target timeline counter value
+# timeout_ns: wait timeout in nanoseconds
+# ret:        one when reached before timeout, zero on timeout or error
+pub fun wait_semaphore(d: *B.Device, sem: *ExternalSemaphore, value: u64, timeout_ns: u64) u1 {
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || sem == nil || !sem.timeline || sem.semaphore == nil || dev.commands.vkWaitSemaphores == nil) {
+        ret 0;
+    }
+    var target: vk.Semaphore         = sem.semaphore;
+    var val_u:  u64                  = value;
+    var info:   vk.SemaphoreWaitInfo = vk.SemaphoreWaitInfo{
+        sType:          vk.STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+        semaphoreCount: 1,
+        pSemaphores:    ?target,
+        pValues:        ?val_u
+    };
+    ret dev.commands.vkWaitSemaphores(dev.device, ?info, timeout_ns) == vk.SUCCESS;
+}
+
+# destroy an ExternalSemaphore unless still referenced by an unproven quarantine entry
+# ---
+# d:   open Vulkan backend device owning sem
+# sem: semaphore handle to destroy and clear
+pub fun destroy_semaphore(d: *B.Device, sem: *ExternalSemaphore) {
+    if (sem == nil) { ret; }
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev != nil && sem.semaphore != nil && dev.commands.vkDestroySemaphore != nil) {
+        if (!D.has_quarantined_sem(dev, sem.semaphore)) {
+            dev.commands.vkDestroySemaphore(dev.device, sem.semaphore, nil);
+        }
+    }
+    @sem = ExternalSemaphore{};
+}
+
+# compute the Vulkan barrier size for offset and size (whole buffer when both are zero)
+fun barrier_range(alloc_size: usize, offset: usize, size: usize, out_size: *u64) u1 {
+    if (offset == 0 && size == 0) {
+        @out_size = vk.WHOLE_SIZE;
+        ret 1;
+    }
+    if (offset > alloc_size || size > alloc_size - offset || size == 0) { ret 0; }
+    @out_size = size::u64;
+    ret 1;
+}
+
+# submit a queue-family ownership transfer barrier with an optional wait or signal semaphore
+fun submit_handoff(
+    dev: *D.Device,
+    w: *D.Allocation,
+    offset: usize,
+    bsize: u64,
+    is_release: u1,
+    sem: vk.Semaphore,
+    sem_value: u64,
+    timeline: u1) u1 {
+    if (!D.flush_frames(dev) || !D.begin_frame(dev)) { ret 0; }
+    val f: *D.Frame = ?dev.frames[dev.current];
+
+    var src_family: u32 = dev.family;
+    var dst_family: u32 = vk.QUEUE_FAMILY_EXTERNAL;
+    if (!is_release) {
+        src_family = vk.QUEUE_FAMILY_EXTERNAL;
+        dst_family = dev.family;
+    }
+
+    val use_sync2: u1 = dev.interop.synchronization2 != 0 &&
+        dev.commands.vkCmdPipelineBarrier2 != nil &&
+        dev.commands.vkQueueSubmit2 != nil;
+
+    if (use_sync2) {
+        var b2: vk.BufferMemoryBarrier2 = vk.BufferMemoryBarrier2{
+            sType:               vk.STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            srcQueueFamilyIndex: src_family,
+            dstQueueFamilyIndex: dst_family,
+            buffer:              w.buffer,
+            offset:              offset::u64,
+            size:                bsize
+        };
+        if (is_release) {
+            b2.srcStageMask  = vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_2_TRANSFER_BIT;
+            b2.srcAccessMask = vk.ACCESS_2_SHADER_WRITE_BIT | vk.ACCESS_2_TRANSFER_WRITE_BIT;
+            b2.dstStageMask  = vk.PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+            b2.dstAccessMask = vk.ACCESS_2_NONE;
+        }
+        or {
+            b2.srcStageMask  = vk.PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+            b2.srcAccessMask = vk.ACCESS_2_NONE;
+            b2.dstStageMask  = vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_2_TRANSFER_BIT;
+            b2.dstAccessMask = vk.ACCESS_2_SHADER_READ_BIT | vk.ACCESS_2_SHADER_WRITE_BIT |
+                vk.ACCESS_2_TRANSFER_READ_BIT | vk.ACCESS_2_TRANSFER_WRITE_BIT;
+        }
+        var dep: vk.DependencyInfo = vk.DependencyInfo{
+            sType:                    vk.STRUCTURE_TYPE_DEPENDENCY_INFO,
+            bufferMemoryBarrierCount: 1,
+            pBufferMemoryBarriers:    ?b2
+        };
+        dev.commands.vkCmdPipelineBarrier2(f.cmd, ?dep);
+
+        f.recording = 0;
+        if (dev.commands.vkEndCommandBuffer(f.cmd) != vk.SUCCESS) { ret 0; }
+
+        var cmd_info: vk.CommandBufferSubmitInfo = vk.CommandBufferSubmitInfo{
+            sType:         vk.STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+            commandBuffer: f.cmd
+        };
+        var sv: u64 = 0;
+        if (timeline) { sv = sem_value; }
+        var sem_info: vk.SemaphoreSubmitInfo = vk.SemaphoreSubmitInfo{
+            sType:     vk.STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            semaphore: sem,
+            value:     sv,
+            stageMask: vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+        };
+        if (!is_release) {
+            sem_info.stageMask = vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_2_TRANSFER_BIT;
+        }
+        var sub2: vk.SubmitInfo2 = vk.SubmitInfo2{
+            sType:                  vk.STRUCTURE_TYPE_SUBMIT_INFO_2,
+            commandBufferInfoCount: 1,
+            pCommandBufferInfos:    ?cmd_info
+        };
+        if (is_release) {
+            sub2.signalSemaphoreInfoCount = 1;
+            sub2.pSignalSemaphoreInfos    = ?sem_info;
+        }
+        or {
+            sub2.waitSemaphoreInfoCount = 1;
+            sub2.pWaitSemaphoreInfos    = ?sem_info;
+        }
+        if (dev.commands.vkQueueSubmit2(dev.queue, 1, ?sub2, f.fence) != vk.SUCCESS) { ret 0; }
+    }
+    or {
+        var b1: vk.BufferMemoryBarrier = vk.BufferMemoryBarrier{
+            sType:               vk.STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            srcQueueFamilyIndex: src_family,
+            dstQueueFamilyIndex: dst_family,
+            buffer:              w.buffer,
+            offset:              offset::u64,
+            size:                bsize
+        };
+        var src_stage: u32 = vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_TRANSFER_BIT;
+        var dst_stage: u32 = vk.PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+        if (is_release) {
+            b1.srcAccessMask = vk.ACCESS_SHADER_WRITE_BIT | vk.ACCESS_TRANSFER_WRITE_BIT;
+            b1.dstAccessMask = 0;
+        }
+        or {
+            src_stage        = vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+            dst_stage        = vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_TRANSFER_BIT;
+            b1.srcAccessMask = 0;
+            b1.dstAccessMask = vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT |
+                vk.ACCESS_TRANSFER_READ_BIT | vk.ACCESS_TRANSFER_WRITE_BIT;
+        }
+        dev.commands.vkCmdPipelineBarrier(f.cmd, src_stage, dst_stage, 0, 0, nil, 1, ?b1, 0, nil);
+
+        f.recording = 0;
+        if (dev.commands.vkEndCommandBuffer(f.cmd) != vk.SUCCESS) { ret 0; }
+
+        var wait_stage: u32                            = vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_TRANSFER_BIT;
+        var sem_handle: vk.Semaphore                   = sem;
+        var val_u:      u64                            = sem_value;
+        var tl_info:    vk.TimelineSemaphoreSubmitInfo = vk.TimelineSemaphoreSubmitInfo{
+            sType: vk.STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO
+        };
+        var sub: vk.SubmitInfo = vk.SubmitInfo{
+            sType:              vk.STRUCTURE_TYPE_SUBMIT_INFO,
+            commandBufferCount: 1,
+            pCommandBuffers:    ?f.cmd
+        };
+        if (is_release) {
+            sub.signalSemaphoreCount = 1;
+            sub.pSignalSemaphores    = ?sem_handle;
+            if (timeline) {
+                tl_info.signalSemaphoreValueCount = 1;
+                tl_info.pSignalSemaphoreValues    = ?val_u;
+                sub.pNext                         = ?tl_info;
+            }
+        }
+        or {
+            sub.waitSemaphoreCount = 1;
+            sub.pWaitSemaphores    = ?sem_handle;
+            sub.pWaitDstStageMask  = ?wait_stage;
+            if (timeline) {
+                tl_info.waitSemaphoreValueCount = 1;
+                tl_info.pWaitSemaphoreValues    = ?val_u;
+                sub.pNext                       = ?tl_info;
+            }
+        }
+        if (dev.commands.vkQueueSubmit(dev.queue, 1, ?sub, f.fence) != vk.SUCCESS) { ret 0; }
+    }
+
+    f.pending   = 1;
+    dev.current = (dev.current + 1) % D.FRAMES;
+    ret 1;
+}
+
+# flush pending work and release buffer ownership to VK_QUEUE_FAMILY_EXTERNAL, signaling signal_sem
+#
+# uses vkQueueSubmit2 and BufferMemoryBarrier2 when synchronization2 is enabled,
+# falling back to vkCmdPipelineBarrier and vkQueueSubmit on Vulkan 1.1/1.2.
+# ---
+# d:            open exportable Vulkan backend device
+# buffer:       backend buffer to release (may be pinned, must not be detached or quarantined)
+# offset:       byte offset of the released range
+# size:         byte length of the released range, or zero with offset zero for the whole buffer
+# signal_sem:   exported binary or timeline semaphore to signal
+# signal_value: signal counter value when timeline is nonzero
+# timeline:     nonzero for timeline semaphore signaling, zero for binary
+# ret:          one on success, zero otherwise
+pub fun release_to_external(
+    d: *B.Device,
+    buffer: *B.Buffer,
+    offset: usize,
+    size: usize,
+    signal_sem: *ExternalSemaphore,
+    signal_value: u64,
+    timeline: u1) u1 {
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || !dev.exportable || buffer == nil || buffer.handle == nil)              { ret 0; }
+    if (signal_sem == nil || signal_sem.semaphore == nil || signal_sem.timeline != timeline) { ret 0; }
+    if (timeline && !dev.interop.timeline_semaphore)                                         { ret 0; }
+    val w: *D.Allocation = buffer.handle;
+    if (w.quarantined != 0 || w.buffer == nil) { ret 0; }
+    var bsize: u64 = 0;
+    if (!barrier_range(w.size, offset, size, ?bsize)) { ret 0; }
+    ret submit_handoff(dev, w, offset, bsize, 1, signal_sem.semaphore, signal_value, timeline);
+}
+
+# wait on wait_sem and acquire buffer ownership from VK_QUEUE_FAMILY_EXTERNAL
+#
+# uses vkQueueSubmit2 and BufferMemoryBarrier2 when synchronization2 is enabled,
+# falling back to vkCmdPipelineBarrier and vkQueueSubmit on Vulkan 1.1/1.2.
+# ---
+# d:          open exportable Vulkan backend device
+# buffer:     backend buffer to acquire (may be pinned, must not be detached or quarantined)
+# offset:     byte offset of the acquired range
+# size:       byte length of the acquired range, or zero with offset zero for the whole buffer
+# wait_sem:   imported binary or timeline semaphore to wait on
+# wait_value: wait counter value when timeline is nonzero
+# timeline:   nonzero for timeline semaphore waiting, zero for binary
+# ret:        one on success, zero otherwise
+pub fun acquire_from_external(
+    d: *B.Device,
+    buffer: *B.Buffer,
+    offset: usize,
+    size: usize,
+    wait_sem: *ExternalSemaphore,
+    wait_value: u64,
+    timeline: u1) u1 {
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || !dev.exportable || buffer == nil || buffer.handle == nil)        { ret 0; }
+    if (wait_sem == nil || wait_sem.semaphore == nil || wait_sem.timeline != timeline) { ret 0; }
+    if (timeline && !dev.interop.timeline_semaphore)                                   { ret 0; }
+    val w: *D.Allocation = buffer.handle;
+    if (w.quarantined != 0 || w.buffer == nil) { ret 0; }
+    var bsize: u64 = 0;
+    if (!barrier_range(w.size, offset, size, ?bsize)) { ret 0; }
+    ret submit_handoff(dev, w, offset, bsize, 0, wait_sem.semaphore, wait_value, timeline);
+}
+
+# pin a backend buffer allocation so release defers freeing and incompatible local ops are rejected
+# ---
+# d:       open Vulkan backend device
+# buffer:  live, unquarantined backend buffer to pin
+# access:  read (blocks writes/free) or write (blocks reads/writes/free)
+# out_pin: receives the active Pin on success, cleared on failure
+# ret:     one on success, zero otherwise
+pub fun pin_buffer(d: *B.Device, buffer: *B.Buffer, access: Access, out_pin: *Pin) u1 {
+    if (out_pin == nil) { ret 0; }
+    @out_pin = Pin{};
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || buffer == nil || buffer.handle == nil) { ret 0; }
+    val w: *D.Allocation = buffer.handle;
+    if (w.quarantined != 0) { ret 0; }
+    if (sel access.write)   { w.write_pins = w.write_pins + 1; }
+    w.pins   = w.pins + 1;
+    @out_pin = Pin{buffer: buffer, alloc: w, access: access, active: 1};
+    ret 1;
+}
+
+# release a Pin and free the underlying allocation if release was deferred while pinned
+# ---
+# d:   open Vulkan backend device
+# pin: active pin to release, safe to call on inactive or nil pins
+pub fun unpin_buffer(d: *B.Device, pin: *Pin) {
+    if (pin == nil || !pin.active) { ret; }
+    val w:      *D.Allocation = pin.alloc;
+    val access: Access        = pin.access;
+    @pin = Pin{};
+    if (w == nil)                             { ret; }
+    if (sel access.write && w.write_pins > 0) { w.write_pins = w.write_pins - 1; }
+    if (w.pins > 0)                           { w.pins = w.pins - 1; }
+
+    if (w.pins == 0 && w.deferred_free != 0 && w.quarantined == 0) {
+        val dev: *D.Device = D.resolve_device(d);
+        if (dev != nil) { D.release_alloc(dev, w); }
+    }
+}
+
+# export a fresh POSIX opaque FD referencing a pinned exportable buffer's dedicated memory
+#
+# on success, out_fd receives a caller-owned FD. on failure, out_fd is set to
+# -1 and no valid FD exists.
+# ---
+# d:      open exportable Vulkan backend device
+# pin:    active pin holding an exportable buffer
+# out_fd: receives the exported FD on success, or -1 on failure
+# ret:    one on success, zero otherwise
+pub fun export_pinned_fd(d: *B.Device, pin: *Pin, out_fd: *i32) u1 {
+    if (out_fd == nil) { ret 0; }
+    @out_fd = -1;
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || !dev.exportable || !dev.interop.external_memory_fd || dev.commands.vkGetMemoryFdKHR == nil) { ret 0; }
+    if (pin == nil || !pin.active || pin.alloc == nil)                                                            { ret 0; }
+    val w: *D.Allocation = pin.alloc;
+    if (w.quarantined != 0 || !w.exportable || w.memory == nil) { ret 0; }
+
+    var get_info: vk.MemoryGetFdInfoKHR = vk.MemoryGetFdInfoKHR{
+        sType:      vk.STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+        memory:     w.memory,
+        handleType: vk.EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT::i32
+    };
+    var fd: i32 = -1;
+    if (dev.commands.vkGetMemoryFdKHR(dev.device, ?get_info, ?fd) != vk.SUCCESS || fd < 0) {
+        @out_fd = -1;
+        ret 0;
+    }
+    @out_fd = fd;
+    ret 1;
+}
+
+# quarantine a pinned buffer after timeout and detach it from its B.Buffer handle
+#
+# neither the original tensor, any alias sharing the B.Buffer, tensor tape
+# reset recycling, drop, nor dnit can ever read, write, clear, or free the
+# quarantined allocation. pass nil for completion_sem to hold it indefinitely.
+# ---
+# d:                open Vulkan backend device
+# pin:              active pin whose allocation timed out
+# completion_sem:   optional timeline semaphore proving completion, or nil
+# completion_value: counter value required before reclamation
+pub fun quarantine_pin(d: *B.Device, pin: *Pin, completion_sem: *ExternalSemaphore, completion_value: u64) {
+    if (pin == nil || !pin.active) { ret; }
+    val w:      *D.Allocation = pin.alloc;
+    val b:      *B.Buffer     = pin.buffer;
+    val access: Access        = pin.access;
+    @pin = Pin{};
+
+    if (b != nil && b.handle == w) {
+        b.handle = nil;
+        b.mapped = nil;
+    }
+    if (w == nil)                             { ret; }
+    if (sel access.write && w.write_pins > 0) { w.write_pins = w.write_pins - 1; }
+    if (w.pins > 0)                           { w.pins = w.pins - 1; }
+
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil) { ret; }
+    var sem: vk.Semaphore = nil;
+    if (completion_sem != nil) { sem = completion_sem.semaphore; }
+    D.quarantine_alloc(dev, w, sem, completion_value);
+}
+
+# quarantine a standalone ExternalBuffer after timeout and detach the caller handle
+# ---
+# d:                open Vulkan backend device
+# buf:              external buffer whose handoff timed out
+# completion_sem:   optional timeline semaphore proving completion, or nil
+# completion_value: counter value required before reclamation
+pub fun quarantine_external(d: *B.Device, buf: *ExternalBuffer, completion_sem: *ExternalSemaphore, completion_value: u64) {
+    if (buf == nil || buf.quarantined != 0 || buf.alloc == nil) { ret; }
+    val w: *D.Allocation = buf.alloc;
+    @buf = ExternalBuffer{quarantined: 1};
+
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil) { ret; }
+    var sem: vk.Semaphore = nil;
+    if (completion_sem != nil) { sem = completion_sem.semaphore; }
+    D.quarantine_alloc(dev, w, sem, completion_value);
+}
+
+# non-blocking poll of quarantined allocations, freeing only those proven complete
+# ---
+# d:   open Vulkan backend device
+# ret: number of quarantined allocations reclaimed
+pub fun reclaim_quarantine(d: *B.Device) usize {
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil) { ret 0; }
+    ret D.reclaim_quarantine_dev(dev);
+}
+
+#[testing]
+rec MockState {
+    api_version:          u32;
+    dedicated_only:       u32;
+    ext_mem_fd_enabled:   u32;
+    ext_sem_fd_enabled:   u32;
+    pci_enabled:          u32;
+    tl_enabled:           u32;
+    sync2_enabled:        u32;
+    vk12_nodes:           u32;
+    vk13_nodes:           u32;
+    ext_buf_create_seen:  u32;
+    export_alloc_seen:    u32;
+    dedicated_alloc_seen: u32;
+    alloc_mem_calls:      u32;
+    free_mem_calls:       u32;
+    create_buf_calls:     u32;
+    destroy_buf_calls:    u32;
+    destroy_sem_calls:    u32;
+    destroy_dev_calls:    u32;
+    destroy_inst_calls:   u32;
+    barrier2_calls:       u32;
+    submit2_calls:        u32;
+    submit1_calls:        u32;
+    barrier1_calls:       u32;
+    sem_counter:          u64;
+    next_mem:             usize;
+    next_buf:             usize;
+    next_sem:             usize;
+    next_handle:          usize;
+    last_src_family:      u32;
+    last_dst_family:      u32;
+    fail_alloc_mem:       u1;
+    fail_bind_mem:        u1;
+    fail_import_sem:      u1;
+}
+
+#[testing]
+var ms: MockState;
+
+#[testing]
+fun mock_copy_str(dst: *u8, src: *u8) {
+    var i: usize = 0;
+    for (src[i] != 0) {
+        dst[i] = src[i];
+        i      = i + 1;
+    }
+    dst[i] = 0;
+}
+
+#[testing]
+fun mock_has_stype(head: ptr, kind: i32) u32 {
+    var cur: *vk.BaseOutStructure = head;
+    var n:   u32                  = 0;
+    for (cur != nil) {
+        if (cur.sType == kind) { n = n + 1; }
+        cur = cur.pNext;
+    }
+    ret n;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_create_instance(ci: *vk.InstanceCreateInfo, a: *vk.AllocationCallbacks, out: *vk.Instance) i32 {
+    ms.next_handle = ms.next_handle + 1;
+    @out           = ms.next_handle:~vk.Instance;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_destroy_instance(inst: vk.Instance, a: *vk.AllocationCallbacks) {
+    ms.destroy_inst_calls = ms.destroy_inst_calls + 1;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_enum_phys(inst: vk.Instance, count: *u32, out: *vk.PhysicalDevice) i32 {
+    if (out == nil) {
+        @count = 1;
+        ret vk.SUCCESS;
+    }
+    out[0] = (0x1000::usize):~vk.PhysicalDevice;
+    @count = 1;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_phys_props(phys: vk.PhysicalDevice, out: *vk.PhysicalDeviceProperties) {
+    @out = vk.PhysicalDeviceProperties{
+        apiVersion: ms.api_version,
+        deviceType: vk.PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        limits:     vk.PhysicalDeviceLimits{
+            maxStorageBufferRange:               0x40000000,
+            maxPerStageDescriptorStorageBuffers: 16,
+            minUniformBufferOffsetAlignment:     256,
+            maxComputeWorkGroupInvocations:      1024,
+            maxComputeWorkGroupSize:             [3]u32{1024, 1024, 64},
+            maxComputeWorkGroupCount:            [3]u32{65535, 65535, 65535},
+            maxComputeSharedMemorySize:          49152
+        }
+    };
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_phys_props2(phys: vk.PhysicalDevice, out: *vk.PhysicalDeviceProperties2) {
+    var cur: *vk.BaseOutStructure = out.pNext;
+    for (cur != nil) {
+        if (cur.sType == vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) {
+            val id: *vk.PhysicalDeviceIDProperties = cur::ptr;
+            id.deviceUUID[0]   = 0x42;
+            id.driverUUID[0]   = 0x99;
+            id.deviceLUID[0]   = 0x77;
+            id.deviceNodeMask  = 1;
+            id.deviceLUIDValid = 1;
+        }
+        or (cur.sType == vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT) {
+            val pci: *vk.PhysicalDevicePCIBusInfoPropertiesEXT = cur::ptr;
+            pci.pciDomain   = 0;
+            pci.pciBus      = 3;
+            pci.pciDevice   = 4;
+            pci.pciFunction = 1;
+        }
+        cur = cur.pNext;
+    }
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_phys_mem(phys: vk.PhysicalDevice, out: *vk.PhysicalDeviceMemoryProperties) {
+    @out               = vk.PhysicalDeviceMemoryProperties{memoryTypeCount: 2};
+    out.memoryTypes[0] = vk.MemoryType{propertyFlags: vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
+    out.memoryTypes[1] = vk.MemoryType{
+        propertyFlags: vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT | vk.MEMORY_PROPERTY_HOST_CACHED_BIT
+    };
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_phys_queues(phys: vk.PhysicalDevice, count: *u32, out: *vk.QueueFamilyProperties) {
+    if (out == nil) {
+        @count = 1;
+        ret;
+    }
+    out[0] = vk.QueueFamilyProperties{queueFlags: vk.QUEUE_COMPUTE_BIT, queueCount: 1};
+    @count = 1;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_enum_dev_exts(phys: vk.PhysicalDevice, layer: *u8, count: *u32, out: *vk.ExtensionProperties) i32 {
+    if (out == nil) {
+        @count = 4;
+        ret vk.SUCCESS;
+    }
+    mock_copy_str(?out[0].extensionName[0], vk.KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+    mock_copy_str(?out[1].extensionName[0], vk.KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+    mock_copy_str(?out[2].extensionName[0], vk.EXT_PCI_BUS_INFO_EXTENSION_NAME);
+    mock_copy_str(?out[3].extensionName[0], vk.EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+    @count = 4;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_phys_features2(phys: vk.PhysicalDevice, out: *vk.PhysicalDeviceFeatures2) {
+    var cur: *vk.BaseOutStructure = out.pNext;
+    for (cur != nil) {
+        if (cur.sType == vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+            val f12: *vk.PhysicalDeviceVulkan12Features = cur::ptr;
+            f12.timelineSemaphore       = 1;
+            f12.storageBuffer8BitAccess = 1;
+        }
+        or (cur.sType == vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+            val f13: *vk.PhysicalDeviceVulkan13Features = cur::ptr;
+            f13.synchronization2 = 1;
+        }
+        cur = cur.pNext;
+    }
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_ext_buf_props(phys: vk.PhysicalDevice, info: *vk.PhysicalDeviceExternalBufferInfo, out: *vk.ExternalBufferProperties) {
+    var flags: u32 = vk.EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | vk.EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+    if (ms.dedicated_only != 0) { flags = flags | vk.EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT; }
+    out.externalMemoryProperties = vk.ExternalMemoryProperties{externalMemoryFeatures: flags};
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_ext_sem_props(phys: vk.PhysicalDevice, info: *vk.PhysicalDeviceExternalSemaphoreInfo, out: *vk.ExternalSemaphoreProperties) {
+    out.externalSemaphoreFeatures = vk.EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT | vk.EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_create_device(phys: vk.PhysicalDevice, ci: *vk.DeviceCreateInfo, a: *vk.AllocationCallbacks, out: *vk.Device) i32 {
+    ms.vk12_nodes = mock_has_stype(ci.pNext, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
+    ms.vk13_nodes = mock_has_stype(ci.pNext, vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+    var cur: *vk.BaseOutStructure = ci.pNext;
+    for (cur != nil) {
+        if (cur.sType == vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+            val f12: *vk.PhysicalDeviceVulkan12Features = cur::ptr;
+            if (f12.timelineSemaphore != 0) { ms.tl_enabled = 1; }
+        }
+        or (cur.sType == vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+            val f13: *vk.PhysicalDeviceVulkan13Features = cur::ptr;
+            if (f13.synchronization2 != 0) { ms.sync2_enabled = 1; }
+        }
+        cur = cur.pNext;
+    }
+    var i: u32 = 0;
+    for (i < ci.enabledExtensionCount) {
+        val name: *u8 = ci.ppEnabledExtensionNames[i];
+        if (name[0] == 'V' && name[3] == 'K' && name[7] == 'e' && name[16] == 'm') { ms.ext_mem_fd_enabled = 1; }
+        if (name[0] == 'V' && name[3] == 'K' && name[7] == 'e' && name[16] == 's') { ms.ext_sem_fd_enabled = 1; }
+        if (name[0] == 'V' && name[3] == 'E' && name[7] == 'p')                    { ms.pci_enabled = 1; }
+        i = i + 1;
+    }
+    ms.next_handle = ms.next_handle + 1;
+    @out           = ms.next_handle:~vk.Device;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_destroy_device(dev: vk.Device, a: *vk.AllocationCallbacks) {
+    ms.destroy_dev_calls = ms.destroy_dev_calls + 1;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_get_queue(dev: vk.Device, fam: u32, idx: u32, out: *vk.Queue) {
+    @out = (0x2000::usize):~vk.Queue;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_create_pipelines(dev: vk.Device, cache: vk.PipelineCache, count: u32, info: ptr, a: *vk.AllocationCallbacks, out: *vk.Pipeline) i32 {
+    ms.next_handle = ms.next_handle + 1;
+    @out           = ms.next_handle:~vk.Pipeline;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_ok_alloc(dev: vk.Device, ai: ptr, out: *ptr) i32 {
+    ms.next_handle = ms.next_handle + 1;
+    @out           = ms.next_handle:~ptr;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_ok_handle(dev: vk.Device, ci: ptr, a: *vk.AllocationCallbacks, out: *ptr) i32 {
+    ms.next_handle = ms.next_handle + 1;
+    @out           = ms.next_handle:~ptr;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_noop_destroy(dev: vk.Device, h: ptr, a: *vk.AllocationCallbacks) {}
+
+#[testing]
+#[convention("platform")]
+fun mk_ok_void(a: ptr, b: ptr, c: ptr) i32 {
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_create_buffer(dev: vk.Device, ci: *vk.BufferCreateInfo, a: *vk.AllocationCallbacks, out: *vk.Buffer) i32 {
+    ms.create_buf_calls = ms.create_buf_calls + 1;
+    if (mock_has_stype(ci.pNext, vk.STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO) != 0) {
+        ms.ext_buf_create_seen = ms.ext_buf_create_seen + 1;
+    }
+    ms.next_buf = ms.next_buf + 1;
+    @out        = ms.next_buf:~vk.Buffer;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_destroy_buffer(dev: vk.Device, buf: vk.Buffer, a: *vk.AllocationCallbacks) {
+    ms.destroy_buf_calls = ms.destroy_buf_calls + 1;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_buf_req(dev: vk.Device, buf: vk.Buffer, out: *vk.MemoryRequirements) {
+    @out = vk.MemoryRequirements{size: 4096, alignment: 256, memoryTypeBits: 3};
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_alloc_mem(dev: vk.Device, ai: *vk.MemoryAllocateInfo, a: *vk.AllocationCallbacks, out: *vk.DeviceMemory) i32 {
+    ms.alloc_mem_calls = ms.alloc_mem_calls + 1;
+    if (ms.fail_alloc_mem) { ret vk.ERROR_OUT_OF_DEVICE_MEMORY; }
+    if (mock_has_stype(ai.pNext, vk.STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO) != 0) {
+        ms.export_alloc_seen = ms.export_alloc_seen + 1;
+    }
+    if (mock_has_stype(ai.pNext, vk.STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) != 0) {
+        ms.dedicated_alloc_seen = ms.dedicated_alloc_seen + 1;
+    }
+    ms.next_mem = ms.next_mem + 1;
+    @out        = ms.next_mem:~vk.DeviceMemory;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_bind_buf_mem(dev: vk.Device, buf: vk.Buffer, mem: vk.DeviceMemory, off: u64) i32 {
+    if (ms.fail_bind_mem) { ret vk.ERROR_OUT_OF_DEVICE_MEMORY; }
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_import_sem_fd(dev: vk.Device, info: *vk.ImportSemaphoreFdInfoKHR) i32 {
+    if (ms.fail_import_sem) { ret vk.ERROR_INVALID_EXTERNAL_HANDLE; }
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_free_mem(dev: vk.Device, mem: vk.DeviceMemory, a: *vk.AllocationCallbacks) {
+    ms.free_mem_calls = ms.free_mem_calls + 1;
+}
+
+#[testing]
+var mock_host_buf: [65536]u8;
+
+#[testing]
+#[convention("platform")]
+fun mk_map_mem(dev: vk.Device, mem: vk.DeviceMemory, off: u64, size: u64, flags: u32, out: *ptr) i32 {
+    @out = ?mock_host_buf[0];
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_unmap_mem(dev: vk.Device, mem: vk.DeviceMemory) {}
+
+#[testing]
+#[convention("platform")]
+fun mk_noop_cmd() {}
+
+#[testing]
+#[convention("platform")]
+fun mk_barrier1(cmd: vk.CommandBuffer, s: u32, d: u32, fl: u32, mc: u32, mb: *vk.MemoryBarrier, bc: u32, bb: *vk.BufferMemoryBarrier, ic: u32, ib: *vk.ImageMemoryBarrier) {
+    ms.barrier1_calls = ms.barrier1_calls + 1;
+    if (bc > 0 && bb != nil) {
+        ms.last_src_family = bb.srcQueueFamilyIndex;
+        ms.last_dst_family = bb.dstQueueFamilyIndex;
+    }
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_barrier2(cmd: vk.CommandBuffer, dep: *vk.DependencyInfo) {
+    ms.barrier2_calls = ms.barrier2_calls + 1;
+    if (dep != nil && dep.bufferMemoryBarrierCount > 0 && dep.pBufferMemoryBarriers != nil) {
+        ms.last_src_family = dep.pBufferMemoryBarriers[0].srcQueueFamilyIndex;
+        ms.last_dst_family = dep.pBufferMemoryBarriers[0].dstQueueFamilyIndex;
+    }
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_submit1(q: vk.Queue, count: u32, info: *vk.SubmitInfo, fence: vk.Fence) i32 {
+    ms.submit1_calls = ms.submit1_calls + 1;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_submit2(q: vk.Queue, count: u32, info: *vk.SubmitInfo2, fence: vk.Fence) i32 {
+    ms.submit2_calls = ms.submit2_calls + 1;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_create_sem(dev: vk.Device, ci: *vk.SemaphoreCreateInfo, a: *vk.AllocationCallbacks, out: *vk.Semaphore) i32 {
+    ms.next_sem = ms.next_sem + 1;
+    @out        = ms.next_sem:~vk.Semaphore;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_destroy_sem(dev: vk.Device, sem: vk.Semaphore, a: *vk.AllocationCallbacks) {
+    ms.destroy_sem_calls = ms.destroy_sem_calls + 1;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_get_sem_counter(dev: vk.Device, sem: vk.Semaphore, out: *u64) i32 {
+    @out = ms.sem_counter;
+    ret vk.SUCCESS;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_eq(a: *u8, b: *u8) u1 {
+    var i: usize = 0;
+    for (a[i] != 0 && b[i] != 0) {
+        if (a[i] != b[i]) { ret 0; }
+        i = i + 1;
+    }
+    ret a[i] == b[i];
+}
+
+#[testing]
+#[convention("platform")]
+fun mock_gdpa(dev: vk.Device, name: *u8) vk.VoidFunction {
+    if (mk_eq(name, "vkGetDeviceQueue"))              { ret mk_get_queue:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCreateCommandPool"))           { ret mk_ok_handle:~vk.VoidFunction; }
+    if (mk_eq(name, "vkDestroyCommandPool"))          { ret mk_noop_destroy:~vk.VoidFunction; }
+    if (mk_eq(name, "vkResetCommandPool"))            { ret mk_ok_void:~vk.VoidFunction; }
+    if (mk_eq(name, "vkAllocateCommandBuffers"))      { ret mk_ok_alloc:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCreateDescriptorSetLayout"))   { ret mk_ok_handle:~vk.VoidFunction; }
+    if (mk_eq(name, "vkDestroyDescriptorSetLayout"))  { ret mk_noop_destroy:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCreatePipelineLayout"))        { ret mk_ok_handle:~vk.VoidFunction; }
+    if (mk_eq(name, "vkDestroyPipelineLayout"))       { ret mk_noop_destroy:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCreateShaderModule"))          { ret mk_ok_handle:~vk.VoidFunction; }
+    if (mk_eq(name, "vkDestroyShaderModule"))         { ret mk_noop_destroy:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCreatePipelineCache"))         { ret mk_ok_handle:~vk.VoidFunction; }
+    if (mk_eq(name, "vkDestroyPipelineCache"))        { ret mk_noop_destroy:~vk.VoidFunction; }
+    if (mk_eq(name, "vkGetPipelineCacheData"))        { ret mk_ok_void:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCreateComputePipelines"))      { ret mk_create_pipelines:~vk.VoidFunction; }
+    if (mk_eq(name, "vkDestroyPipeline"))             { ret mk_noop_destroy:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCreateDescriptorPool"))        { ret mk_ok_handle:~vk.VoidFunction; }
+    if (mk_eq(name, "vkDestroyDescriptorPool"))       { ret mk_noop_destroy:~vk.VoidFunction; }
+    if (mk_eq(name, "vkResetDescriptorPool"))         { ret mk_ok_void:~vk.VoidFunction; }
+    if (mk_eq(name, "vkAllocateDescriptorSets"))      { ret mk_ok_alloc:~vk.VoidFunction; }
+    if (mk_eq(name, "vkUpdateDescriptorSets"))        { ret mk_noop_cmd:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCreateFence"))                 { ret mk_ok_handle:~vk.VoidFunction; }
+    if (mk_eq(name, "vkDestroyFence"))                { ret mk_noop_destroy:~vk.VoidFunction; }
+    if (mk_eq(name, "vkWaitForFences"))               { ret mk_ok_void:~vk.VoidFunction; }
+    if (mk_eq(name, "vkResetFences"))                 { ret mk_ok_void:~vk.VoidFunction; }
+    if (mk_eq(name, "vkDeviceWaitIdle"))              { ret mk_ok_void:~vk.VoidFunction; }
+    if (mk_eq(name, "vkDestroyDevice"))               { ret mk_destroy_device:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCreateBuffer"))                { ret mk_create_buffer:~vk.VoidFunction; }
+    if (mk_eq(name, "vkDestroyBuffer"))               { ret mk_destroy_buffer:~vk.VoidFunction; }
+    if (mk_eq(name, "vkGetBufferMemoryRequirements")) { ret mk_buf_req:~vk.VoidFunction; }
+    if (mk_eq(name, "vkAllocateMemory"))              { ret mk_alloc_mem:~vk.VoidFunction; }
+    if (mk_eq(name, "vkFreeMemory"))                  { ret mk_free_mem:~vk.VoidFunction; }
+    if (mk_eq(name, "vkBindBufferMemory"))            { ret mk_bind_buf_mem:~vk.VoidFunction; }
+    if (mk_eq(name, "vkMapMemory"))                   { ret mk_map_mem:~vk.VoidFunction; }
+    if (mk_eq(name, "vkUnmapMemory"))                 { ret mk_unmap_mem:~vk.VoidFunction; }
+    if (mk_eq(name, "vkBeginCommandBuffer"))          { ret mk_ok_void:~vk.VoidFunction; }
+    if (mk_eq(name, "vkEndCommandBuffer"))            { ret mk_ok_void:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCmdBindPipeline"))             { ret mk_noop_cmd:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCmdBindDescriptorSets"))       { ret mk_noop_cmd:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCmdPushConstants"))            { ret mk_noop_cmd:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCmdDispatch"))                 { ret mk_noop_cmd:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCmdPipelineBarrier"))          { ret mk_barrier1:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCmdPipelineBarrier2"))         { ret mk_barrier2:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCmdFillBuffer"))               { ret mk_noop_cmd:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCmdCopyBuffer"))               { ret mk_noop_cmd:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCreateQueryPool"))             { ret mk_ok_handle:~vk.VoidFunction; }
+    if (mk_eq(name, "vkDestroyQueryPool"))            { ret mk_noop_destroy:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCmdResetQueryPool"))           { ret mk_noop_cmd:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCmdWriteTimestamp"))           { ret mk_noop_cmd:~vk.VoidFunction; }
+    if (mk_eq(name, "vkGetQueryPoolResults"))         { ret mk_ok_void:~vk.VoidFunction; }
+    if (mk_eq(name, "vkQueueSubmit"))                 { ret mk_submit1:~vk.VoidFunction; }
+    if (mk_eq(name, "vkQueueSubmit2"))                { ret mk_submit2:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCreateSemaphore"))             { ret mk_create_sem:~vk.VoidFunction; }
+    if (mk_eq(name, "vkDestroySemaphore"))            { ret mk_destroy_sem:~vk.VoidFunction; }
+    if (mk_eq(name, "vkGetSemaphoreCounterValue"))    { ret mk_get_sem_counter:~vk.VoidFunction; }
+    if (mk_eq(name, "vkImportSemaphoreFdKHR"))        { ret mk_import_sem_fd:~vk.VoidFunction; }
+    ret nil;
+}
+
+#[testing]
+#[convention("platform")]
+fun mock_gipa(inst: vk.Instance, name: *u8) vk.VoidFunction {
+    if (mk_eq(name, "vkCreateInstance"))                               { ret mk_create_instance:~vk.VoidFunction; }
+    if (mk_eq(name, "vkDestroyInstance"))                              { ret mk_destroy_instance:~vk.VoidFunction; }
+    if (mk_eq(name, "vkEnumeratePhysicalDevices"))                     { ret mk_enum_phys:~vk.VoidFunction; }
+    if (mk_eq(name, "vkGetPhysicalDeviceProperties"))                  { ret mk_phys_props:~vk.VoidFunction; }
+    if (mk_eq(name, "vkGetPhysicalDeviceProperties2"))                 { ret mk_phys_props2:~vk.VoidFunction; }
+    if (mk_eq(name, "vkGetPhysicalDeviceMemoryProperties"))            { ret mk_phys_mem:~vk.VoidFunction; }
+    if (mk_eq(name, "vkGetPhysicalDeviceQueueFamilyProperties"))       { ret mk_phys_queues:~vk.VoidFunction; }
+    if (mk_eq(name, "vkEnumerateDeviceExtensionProperties"))           { ret mk_enum_dev_exts:~vk.VoidFunction; }
+    if (mk_eq(name, "vkGetPhysicalDeviceFeatures2"))                   { ret mk_phys_features2:~vk.VoidFunction; }
+    if (mk_eq(name, "vkGetPhysicalDeviceExternalBufferProperties"))    { ret mk_ext_buf_props:~vk.VoidFunction; }
+    if (mk_eq(name, "vkGetPhysicalDeviceExternalSemaphoreProperties")) { ret mk_ext_sem_props:~vk.VoidFunction; }
+    if (mk_eq(name, "vkCreateDevice"))                                 { ret mk_create_device:~vk.VoidFunction; }
+    if (mk_eq(name, "vkGetDeviceProcAddr"))                            { ret mock_gdpa:~vk.VoidFunction; }
+    ret nil;
+}
+
+#[testing]
+fun open_mock(exportable: u1, out: *B.Device) u1 {
+    ms = MockState{api_version: (1u32 << 22) | (3u32 << 12), dedicated_only: 1};
+    var cfg: D.Config = D.Config{loader: mock_gipa:~vk.GetInstanceProcAddr, exportable: exportable};
+    val drv: B.Driver = D.configured(?cfg);
+    ret drv.open(drv.context, 0, out);
+}
+
+test interop__default_off_parity {
+    var bd: B.Device;
+    if (!open_mock(0, ?bd)) { ret 1; }
+    val snap: Info = info(?bd);
+    if (snap.exportable != 0 || snap.external_memory_fd != 0 || snap.timeline_semaphore != 0 || snap.synchronization2 != 0)             { ret 2; }
+    if (ms.ext_mem_fd_enabled != 0 || ms.ext_sem_fd_enabled != 0 || ms.pci_enabled != 0 || ms.tl_enabled != 0 || ms.sync2_enabled != 0) { ret 3; }
+
+    var buf:           B.Buffer  = B.Buffer{device: ?bd, dtype: B.DType.single{}, bytes: 256};
+    var dev:           *D.Device = D.resolve_device(?bd);
+    val before_export: u32       = ms.export_alloc_seen;
+    if (!bd.allocate(bd.context, ?dev.allocator, ?buf))                       { ret 4; }
+    if (ms.export_alloc_seen != before_export || ms.ext_buf_create_seen != 0) { ret 5; }
+    val w: *D.Allocation = buf.handle;
+    if (w.dedicated != 0 || w.block == nil) { ret 6; }
+    bd.release(bd.context, ?buf);
+    bd.close(bd.context);
+    if (ms.destroy_dev_calls != 1 || ms.destroy_inst_calls != 1) { ret 7; }
+}
+
+test interop__dedicated_allocation_and_no_dup_features {
+    var bd: B.Device;
+    if (!open_mock(1, ?bd)) { ret 1; }
+    val snap: Info = info(?bd);
+    if (!snap.exportable || !snap.external_memory_fd || !snap.external_semaphore_fd || !snap.pci_bus_info)       { ret 2; }
+    if (!snap.timeline_semaphore || !snap.synchronization2)                                                      { ret 3; }
+    if (!snap.buffer_exportable || !snap.buffer_importable || !snap.buffer_dedicated_only)                       { ret 4; }
+    if (!snap.semaphore_binary_exportable || !snap.semaphore_timeline_exportable)                                { ret 5; }
+    if (snap.device_uuid[0] != 0x42 || snap.driver_uuid[0] != 0x99 || snap.pci_bus != 3 || snap.pci_device != 4) { ret 6; }
+    if (ms.vk12_nodes > 1 || ms.vk13_nodes > 1)                                                                  { ret 7; }
+
+    val allocs_before: u32 = ms.alloc_mem_calls;
+    var ext_buf:       ExternalBuffer;
+    if (!alloc_exportable(?bd, 128, 0, 0, ?ext_buf))                                                          { ret 8; }
+    if (!ext_buf.dedicated || !ext_buf.exportable || ext_buf.alloc == nil || ext_buf.alloc.block != nil)      { ret 9; }
+    if (ms.alloc_mem_calls != allocs_before + 1 || ms.export_alloc_seen == 0 || ms.dedicated_alloc_seen == 0) { ret 10; }
+    if (ms.ext_buf_create_seen == 0)                                                                          { ret 11; }
+
+    var b1:  B.Buffer  = B.Buffer{device: ?bd, dtype: B.DType.single{}, bytes: 128};
+    var dev: *D.Device = D.resolve_device(?bd);
+    if (!bd.allocate(bd.context, ?dev.allocator, ?b1)) { ret 12; }
+    val w1: *D.Allocation = b1.handle;
+    if (!w1.dedicated || !w1.exportable || w1.block != nil) { ret 13; }
+    if (ms.alloc_mem_calls != allocs_before + 2)            { ret 14; }
+
+    # verify sync2 release/acquire barriers
+    var sem: ExternalSemaphore;
+    if (!create_exportable_semaphore(?bd, 1, 0, ?sem))                                                     { ret 15; }
+    if (!release_to_external(?bd, ?b1, 0, 0, ?sem, 1, 1))                                                  { ret 16; }
+    if (ms.barrier2_calls != 1 || ms.submit2_calls != 1 || ms.last_dst_family != vk.QUEUE_FAMILY_EXTERNAL) { ret 17; }
+    if (!acquire_from_external(?bd, ?b1, 0, 0, ?sem, 1, 1))                                                { ret 18; }
+    if (ms.barrier2_calls != 2 || ms.submit2_calls != 2 || ms.last_src_family != vk.QUEUE_FAMILY_EXTERNAL) { ret 19; }
+
+    destroy_semaphore(?bd, ?sem);
+    free_external_buffer(?bd, ?ext_buf);
+    bd.release(bd.context, ?b1);
+    bd.close(bd.context);
+    if (ms.destroy_dev_calls != 1) { ret 20; }
+}
+
+test interop__deferred_release_while_pinned {
+    var bd: B.Device;
+    if (!open_mock(1, ?bd)) { ret 1; }
+    var dev: *D.Device = D.resolve_device(?bd);
+
+    var buf: B.Buffer = B.Buffer{device: ?bd, dtype: B.DType.single{}, bytes: 64};
+    if (!bd.allocate(bd.context, ?dev.allocator, ?buf)) { ret 2; }
+    val w: *D.Allocation = buf.handle;
+
+    var pin: Pin;
+    if (!pin_buffer(?bd, ?buf, Access.read{}, ?pin)) { ret 3; }
+    if (w.pins != 1 || w.write_pins != 0)            { ret 4; }
+
+    # read pin allows reads, rejects writes
+    var host: [16]f32;
+    if (!bd.transfer(bd.context, ?buf, 0, ?host[0], 64, 0)) { ret 5; }
+    if (bd.transfer(bd.context, ?buf, 0, ?host[0], 64, 1))  { ret 6; }
+
+    val destroys_before: u32 = ms.destroy_buf_calls;
+    val frees_before:    u32 = ms.free_mem_calls;
+    bd.release(bd.context, ?buf);
+    if (buf.handle != nil || buf.mapped != nil)                                                               { ret 7; }
+    if (w.deferred_free != 1 || ms.destroy_buf_calls != destroys_before || ms.free_mem_calls != frees_before) { ret 8; }
+
+    unpin_buffer(?bd, ?pin);
+    if (ms.destroy_buf_calls != destroys_before + 1 || ms.free_mem_calls != frees_before + 1) { ret 9; }
+    bd.close(bd.context);
+}
+
+test interop__quarantine_across_tape_and_close {
+    var bd: B.Device;
+    if (!open_mock(1, ?bd)) { ret 1; }
+
+    var tape: T.Tape;
+    if (!T.init(?tape, 0))    { ret 2; }
+    if (!T.place(?tape, ?bd)) { ret 2; }
+
+    var dims: [1]usize  = [1]usize{16};
+    val x:    *T.Tensor = T.blank_as(?tape, ?dims[0], 1, 0, B.DType.single{});
+    if (x == nil) { ret 3; }
+    val b:         *B.Buffer     = x.store.buffer;
+    val old_w:     *D.Allocation = b.handle;
+    var alias_buf: *B.Buffer     = x.store.buffer;
+
+    var pin: Pin;
+    if (!pin_buffer(?bd, b, Access.write{}, ?pin)) { ret 4; }
+
+    # write pin rejects concurrent local reads and writes
+    var host: [16]f32;
+    if (bd.transfer(bd.context, b, 0, ?host[0], 64, 0)) { ret 5; }
+    if (bd.transfer(bd.context, b, 0, ?host[0], 64, 1)) { ret 6; }
+
+    # unproven timeout quarantine detaches b and keeps old_w alive
+    val destroys_before: u32 = ms.destroy_buf_calls;
+    val frees_before:    u32 = ms.free_mem_calls;
+    quarantine_pin(?bd, ?pin, nil, 0);
+    if (b.handle != nil || b.mapped != nil || alias_buf.handle != nil || old_w.quarantined != 1) { ret 7; }
+
+    # reads and non-overwrite writes against detached buffer or alias are rejected
+    if (bd.transfer(bd.context, alias_buf, 0, ?host[0], 64, 0)) { ret 8; }
+    var read_cmd: B.Command = B.command(B.Kind.pointwise{B.Pointwise.copy{}});
+    read_cmd.a       = B.View{buffer: alias_buf, strides: [B.RANK]usize{0, 0, 0, 1}};
+    read_cmd.y       = B.View{buffer: alias_buf, strides: [B.RANK]usize{0, 0, 0, 1}};
+    read_cmd.dims[3] = 16;
+    if (bd.dispatch(bd.context, ?read_cmd)) { ret 9; }
+
+    # tape reset recycles the detached slot, blank_as returns it detached (never old_w), and a write-only fill recovers it
+    T.drop(x);
+    T.reset(?tape);
+    val y: *T.Tensor = T.blank_as(?tape, ?dims[0], 1, 0, B.DType.single{});
+    if (y == nil) { ret 10; }
+    val yb: *B.Buffer = y.store.buffer;
+    if (yb.handle == old_w) { ret 11; }
+    if (yb.handle == nil) {
+        if (bd.transfer(bd.context, yb, 0, ?host[0], 64, 0)) { ret 14; }
+        var fill_cmd: B.Command = B.command(B.Kind.pointwise{B.Pointwise.fill{}});
+        fill_cmd.y       = B.View{buffer: yb, strides: [B.RANK]usize{0, 0, 0, 1}};
+        fill_cmd.dims[3] = 16;
+        fill_cmd.alpha   = 0.0;
+        fill_cmd.beta    = 0.0;
+        if (!bd.dispatch(bd.context, ?fill_cmd)) { ret 15; }
+    }
+    if (yb.handle == nil || yb.handle == old_w) { ret 16; }
+
+    T.drop(y);
+    T.dnit(?tape);
+    if (old_w.quarantined != 1 || ms.destroy_buf_calls != destroys_before + 1 || ms.free_mem_calls != frees_before + 1) { ret 12; }
+
+    # close must NOT destroy device or instance while unproven quarantine remains
+    bd.close(bd.context);
+    if (ms.destroy_dev_calls != 0 || ms.destroy_inst_calls != 0) { ret 13; }
+}
+
+test interop__reclaim_quarantine_by_timeline_semaphore {
+    var bd: B.Device;
+    if (!open_mock(1, ?bd)) { ret 1; }
+    var dev: *D.Device = D.resolve_device(?bd);
+
+    var buf: B.Buffer = B.Buffer{device: ?bd, dtype: B.DType.single{}, bytes: 64};
+    if (!bd.allocate(bd.context, ?dev.allocator, ?buf)) { ret 2; }
+    var sem: ExternalSemaphore;
+    if (!create_exportable_semaphore(?bd, 1, 0, ?sem)) { ret 3; }
+
+    var pin: Pin;
+    if (!pin_buffer(?bd, ?buf, Access.read{}, ?pin)) { ret 4; }
+    quarantine_pin(?bd, ?pin, ?sem, 5);
+
+    ms.sem_counter = 4;
+    if (reclaim_quarantine(?bd) != 0) { ret 5; }
+
+    # destroy_semaphore skips destroying a semaphore referenced by an active quarantine entry
+    var sem_copy: ExternalSemaphore = sem;
+    destroy_semaphore(?bd, ?sem_copy);
+    if (ms.destroy_sem_calls != 0) { ret 6; }
+
+    ms.sem_counter = 5;
+    if (reclaim_quarantine(?bd) != 1) { ret 7; }
+
+    destroy_semaphore(?bd, ?sem);
+    if (ms.destroy_sem_calls != 1) { ret 8; }
+
+    bd.close(bd.context);
+    if (ms.destroy_dev_calls != 1 || ms.destroy_inst_calls != 1) { ret 9; }
+}
+
+test interop__fallback_v12_barriers_and_external_quarantine {
+    ms = MockState{api_version: (1u32 << 22) | (2u32 << 12), dedicated_only: 1};
+    var cfg: D.Config = D.Config{loader: mock_gipa:~vk.GetInstanceProcAddr, exportable: 1};
+    val drv: B.Driver = D.configured(?cfg);
+    var bd:  B.Device;
+    if (!drv.open(drv.context, 0, ?bd)) { ret 1; }
+    val snap: Info = info(?bd);
+    if (!snap.timeline_semaphore || snap.synchronization2) { ret 2; }
+    if (ms.vk12_nodes > 1 || ms.vk13_nodes != 0)           { ret 3; }
+
+    var ext_buf: ExternalBuffer;
+    if (!alloc_exportable(?bd, 64, 0, 0, ?ext_buf)) { ret 4; }
+    var sem: ExternalSemaphore;
+    if (!create_exportable_semaphore(?bd, 1, 0, ?sem)) { ret 5; }
+    var wrap: B.Buffer = B.Buffer{device: ?bd, dtype: B.DType.single{}, bytes: ext_buf.size, handle: ext_buf.alloc};
+    if (!release_to_external(?bd, ?wrap, 0, 0, ?sem, 1, 1))                       { ret 6; }
+    if (ms.barrier1_calls != 1 || ms.submit1_calls != 1 || ms.submit2_calls != 0) { ret 7; }
+    if (!acquire_from_external(?bd, ?wrap, 0, 0, ?sem, 1, 1))                     { ret 8; }
+    if (ms.barrier1_calls != 2 || ms.submit1_calls != 2)                          { ret 9; }
+
+    quarantine_external(?bd, ?ext_buf, ?sem, 3);
+    if (!ext_buf.quarantined || ext_buf.alloc != nil) { ret 10; }
+    ms.sem_counter = 2;
+    if (reclaim_quarantine(?bd) != 0) { ret 11; }
+    ms.sem_counter = 3;
+    if (reclaim_quarantine(?bd) != 1) { ret 12; }
+    destroy_semaphore(?bd, ?sem);
+    bd.close(bd.context);
+    if (ms.destroy_dev_calls != 1) { ret 13; }
+}
+
+test interop__import_fd_ownership_contract {
+    var bd: B.Device;
+    if (!open_mock(1, ?bd)) { ret 1; }
+
+    var ext_buf: ExternalBuffer;
+    var sem:     ExternalSemaphore;
+
+    # failed vkAllocateMemory leaves fd untouched for caller close
+    var mem_fd: i32 = 42;
+    ms.fail_alloc_mem = 1;
+    if (import_memory_fd(?bd, ?mem_fd, 64, 0, ?ext_buf) || mem_fd != 42) { ret 2; }
+    ms.fail_alloc_mem = 0;
+
+    # failed vkBindBufferMemory after vkAllocateMemory success consumes fd (sets it to -1)
+    ms.fail_bind_mem = 1;
+    val frees_before: u32 = ms.free_mem_calls;
+    if (import_memory_fd(?bd, ?mem_fd, 64, 0, ?ext_buf) || mem_fd != -1) { ret 3; }
+    if (ms.free_mem_calls != frees_before + 1)                           { ret 4; }
+    ms.fail_bind_mem = 0;
+
+    # successful memory import consumes fd
+    mem_fd = 43;
+    if (!import_memory_fd(?bd, ?mem_fd, 64, 0, ?ext_buf) || mem_fd != -1) { ret 5; }
+    free_external_buffer(?bd, ?ext_buf);
+
+    # failed semaphore import leaves fd untouched, success consumes it
+    var sem_fd: i32 = 55;
+    ms.fail_import_sem = 1;
+    if (import_semaphore_fd(?bd, ?sem_fd, 1, ?sem) || sem_fd != 55) { ret 6; }
+    ms.fail_import_sem = 0;
+    if (!import_semaphore_fd(?bd, ?sem_fd, 1, ?sem) || sem_fd != -1) { ret 7; }
+    destroy_semaphore(?bd, ?sem);
+
+    bd.close(bd.context);
+}
+
+test interop__live_two_device_round_trip {
+    # bare raw-syscall test targets cannot load libvulkan.so.1, so run the live round-trip on a gnu-linked host harness
+    ret 77;
+}
