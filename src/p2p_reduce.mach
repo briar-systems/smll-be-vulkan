@@ -23,15 +23,19 @@ rec Push {
 }
 
 #[gpu.storage(0, 0, "readonly")]
-var peer: Words;
+var peer:   Words;
 #[gpu.storage(0, 1)]
-var acc:  Words;
+var acc:    Words;
 #[gpu.storage(0, 2, "writeonly")]
-var out:  Words;
+var out:    Words;
 #[gpu.push]
-var p:    Push;
-#[gpu.builtin("global_invocation")]
-var gid:  u32x3;
+var p:      Push;
+#[gpu.builtin("workgroup_id")]
+var wg_id:  u32x3;
+#[gpu.builtin("num_workgroups")]
+var num_wg: u32x3;
+#[gpu.builtin("local_invocation_index")]
+var lane:   u32;
 
 val OP_SUM:  u32 = 0;
 val OP_MEAN: u32 = 1;
@@ -488,7 +492,10 @@ fun f64_to_f32_bits(a: U64) u32 {
         }
     }
     if (f32_exp >= 255) { ret sa | F32_EXP; }
-    if (f32_exp == 0)   { ret sa | (q & F32_MANT); }
+    if (f32_exp == 0) {
+        if ((q & 0x00800000u32) != 0) { ret sa | 0x00800000u32; }
+        ret sa | (q & F32_MANT);
+    }
     ret sa | (f32_exp::u32 << 23) | (q & F32_MANT);
 }
 
@@ -569,7 +576,7 @@ fun finish_half_or_bfloat(word_idx: u32) {
 #[gpu.stage("compute")]
 #[gpu.workgroup(64, 1, 1)]
 fun main() {
-    val i: u32 = gid[0];
+    val i: u32 = (wg_id[1] * num_wg[0] + wg_id[0]) * 64 + lane;
 
     if (p.phase == PHASE_FINISH && (p.dtype == DTYPE_HALF || p.dtype == DTYPE_BFLOAT)) {
         finish_half_or_bfloat(i);

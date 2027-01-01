@@ -2592,6 +2592,16 @@ fun barrier(d: *Device, f: *Frame) {
     emit_barrier(d, f, 0);
 }
 
+# clear cached pipeline and descriptor bindings so the next backend dispatch rebinds cleanly
+# ---
+# f: recording frame whose cached bindings are invalidated
+pub fun invalidate_bindings(f: *Frame) {
+    if (f == nil) { ret; }
+    f.pipeline = NO_PIPELINE;
+    f.bound    = nil;
+    f.beside   = nil;
+}
+
 # start recording into the current frame, first waiting for its previous submission
 # ---
 # d:   open Vulkan device

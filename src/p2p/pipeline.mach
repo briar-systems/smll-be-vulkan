@@ -18,6 +18,7 @@ val P2P_REDUCE_CODE: [_]u8;
 
 val BINDINGS:   u32 = 3;
 val WORKGROUP:  u32 = 64;
+val MAX_WG_X:   u32 = 65535;
 val ENTRY_NAME: *u8 = "main";
 
 # push constants matching src/p2p_reduce.mach Push block
@@ -311,6 +312,7 @@ pub fun dispatch(
         D.order_frame(dev, f, peer_buf.buffer, acc_buf.buffer, nil, acc_buf.buffer);
     }
 
+    D.invalidate_bindings(f);
     dev.commands.vkCmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
     dev.commands.vkCmdBindDescriptorSets(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, ?set, 0, nil);
     dev.commands.vkCmdPushConstants(f.cmd, p.layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, $size_of(Push)::u32, push);
@@ -320,6 +322,12 @@ pub fun dispatch(
         threads = (push.count + 1) >> 1;
     }
     val groups: u32 = (threads + WORKGROUP - 1) / WORKGROUP;
-    dev.commands.vkCmdDispatch(f.cmd, groups, 1, 1);
+    var gx:     u32 = groups;
+    var gy:     u32 = 1;
+    if (gx > MAX_WG_X) {
+        gx = MAX_WG_X;
+        gy = (groups + gx - 1) / gx;
+    }
+    dev.commands.vkCmdDispatch(f.cmd, gx, gy, 1);
     ret 1;
 }

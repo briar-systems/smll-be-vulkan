@@ -500,7 +500,10 @@ pub fun f64_to_f32_bits(a: U64) u32 {
         }
     }
     if (f32_exp >= 255) { ret sa | F32_EXP; }
-    if (f32_exp == 0)   { ret sa | (q & F32_MANT); }
+    if (f32_exp == 0) {
+        if ((q & 0x00800000u32) != 0) { ret sa | 0x00800000u32; }
+        ret sa | (q & F32_MANT);
+    }
     ret sa | (f32_exp::u32 << 23) | (q & F32_MANT);
 }
 

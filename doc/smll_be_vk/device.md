@@ -35,6 +35,7 @@ Uses types from [`smll_be_vk.cooperative`](cooperative.md).
 | [`free_allocation`](#free_allocation) | destroy a buffer and its backing memory without touching any block pool if dedicated |
 | [`release_alloc`](#release_alloc) | wait for pending work and release an unpinned, unquarantined allocation back to its owner |
 | [`order_frame`](#order_frame) | order the next command of a frame, reading a, b and w and writing y, after every earlier access it conflicts with |
+| [`invalidate_bindings`](#invalidate_bindings) | clear cached pipeline and descriptor bindings so the next backend dispatch rebinds cleanly |
 | [`begin_frame`](#begin_frame) | start recording into the current frame, first waiting for its previous submission |
 | [`flush_frames`](#flush_frames) | submit the current frame, if any commands were recorded, and move to the next |
 | [`settle_frames`](#settle_frames) | submit recorded work and wait until the queue has finished all of it |
@@ -681,6 +682,18 @@ a barrier precedes it when it reads or writes a buffer an unordered command wrot
 | `b` | second read buffer or nil |
 | `w` | third read buffer or nil |
 | `y` | written buffer or nil |
+
+### invalidate_bindings
+
+```mach
+pub fun invalidate_bindings(f: *Frame)
+```
+
+clear cached pipeline and descriptor bindings so the next backend dispatch rebinds cleanly
+
+| Parameter | |
+| :--- | :--- |
+| `f` | recording frame whose cached bindings are invalidated |
 
 ### begin_frame
 
