@@ -8227,12 +8227,15 @@ test paired_dispatch__checks_eligibility {
 }
 
 test sdpa_spirv_modules_valid {
-    var mods: [7]Shader = [7]Shader{
+    var mods: [10]Shader = [10]Shader{
         Shader{code: ?SDPA_CODE, size: $length_of(SDPA_CODE)},
+        Shader{code: ?SDPA_VERIFY_CODE, size: $length_of(SDPA_VERIFY_CODE)},
         Shader{code: ?SDPA_TILE64_CODE, size: $length_of(SDPA_TILE64_CODE)},
         Shader{code: ?SDPA_GRAD_CODE, size: $length_of(SDPA_GRAD_CODE)},
         Shader{code: ?SDPA_HALF_CODE, size: $length_of(SDPA_HALF_CODE)},
         Shader{code: ?SDPA_BFLOAT_CODE, size: $length_of(SDPA_BFLOAT_CODE)},
+        Shader{code: ?SDPA_VERIFY_HALF_CODE, size: $length_of(SDPA_VERIFY_HALF_CODE)},
+        Shader{code: ?SDPA_VERIFY_BFLOAT_CODE, size: $length_of(SDPA_VERIFY_BFLOAT_CODE)},
         Shader{code: ?SDPA_GRAD_HALF_CODE, size: $length_of(SDPA_GRAD_HALF_CODE)},
         Shader{code: ?SDPA_GRAD_BFLOAT_CODE, size: $length_of(SDPA_GRAD_BFLOAT_CODE)}
     };
@@ -8443,12 +8446,12 @@ test sdpa_verify_routing {
     # single routes to shared-KV verify_64 (up to 16 rows) and verify_128 (up to group * rows <= 32)
     if (choose_sdpa(?d, ?q) != SDPA_VERIFY_64) { ret 1; }
     q.sdpa.rows = 16;
-    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_64) { ret 13; }
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_64) { ret 2; }
     q.sdpa.depth = 128;
     q.sdpa.width = 128;
     if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 3; }
     q.sdpa.rows = 8;
-    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_128) { ret 2; }
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_128) { ret 4; }
 
     # half and bfloat select cooperative verify (q16 for group * rows <= 16, q32 above 16)
     q.y          = fh;
@@ -8458,60 +8461,126 @@ test sdpa_verify_routing {
     q.sdpa.rows  = 4;
     q.sdpa.depth = 64;
     q.sdpa.width = 64;
-    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_HALF_64) { ret 4; }
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_HALF_64) { ret 5; }
     q.sdpa.depth = 128;
     q.sdpa.width = 128;
-    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_HALF_128) { ret 5; }
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_HALF_128) { ret 6; }
     q.sdpa.rows = 5;
-    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_HALF_128_Q32) { ret 6; }
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_HALF_128_Q32) { ret 7; }
     q.sdpa.rows = 16;
-    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 14; }
+    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 8; }
     q.sdpa.depth = 64;
     q.sdpa.width = 64;
-    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_HALF_64_Q32) { ret 7; }
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_HALF_64_Q32) { ret 9; }
 
     q.y         = fb;
     q.a         = fb;
     q.b         = fb;
     q.more[0]   = fb;
     q.sdpa.rows = 4;
-    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_BF_64) { ret 8; }
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_BF_64) { ret 10; }
     q.sdpa.rows = 8;
-    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_BF_64_Q32) { ret 9; }
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_BF_64_Q32) { ret 11; }
     q.sdpa.depth = 128;
     q.sdpa.width = 128;
-    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_BF_128_Q32) { ret 10; }
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_BF_128_Q32) { ret 12; }
     q.sdpa.rows = 16;
-    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 15; }
+    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 13; }
     q.sdpa.rows = 8;
 
     # missing cooperative modules fall back cleanly to Vulkan 1.1 verify kernels
     d.sdpa_verify_modules[C.BFLOAT] = nil;
-    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_128) { ret 11; }
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_128) { ret 14; }
+    d.sdpa_verify_modules[C.BFLOAT] = 0x300::usize:~ptr;
+
+    # group = 2, rows = 3 (g * r = 6) uses q16 / verify_64
+    q.sdpa.group = 2;
+    q.sdpa.rows  = 3;
+    q.sdpa.depth = 64;
+    q.sdpa.width = 64;
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_BF_64) { ret 15; }
+    q.y       = fh;
+    q.a       = fh;
+    q.b       = fh;
+    q.more[0] = fh;
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_HALF_64) { ret 16; }
+    q.y       = fs;
+    q.a       = fs;
+    q.b       = fs;
+    q.more[0] = fs;
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_64) { ret 17; }
+
+    # group = 2, rows = 16, d = 128 (g * r = 32 <= SDPA_VERIFY_WIDE_MAX_Q) stays fused on q32 / verify_128
+    q.sdpa.rows  = 16;
+    q.sdpa.depth = 128;
+    q.sdpa.width = 128;
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_128) { ret 18; }
+    q.y       = fh;
+    q.a       = fh;
+    q.b       = fh;
+    q.more[0] = fh;
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_HALF_128_Q32) { ret 19; }
+    q.y       = fb;
+    q.a       = fb;
+    q.b       = fb;
+    q.more[0] = fb;
+    if (choose_sdpa(?d, ?q) != SDPA_VERIFY_COOP_BF_128_Q32) { ret 20; }
 
     # decode fast path stays untouched for rows <= 2
-    q.sdpa.rows = 1;
-    if (choose_sdpa(?d, ?q) != SDPA_DECODE_128) { ret 12; }
+    q.sdpa.group = 4;
+    q.sdpa.rows  = 1;
+    if (choose_sdpa(?d, ?q) != SDPA_DECODE_128) { ret 21; }
     q.sdpa.rows  = 2;
     q.sdpa.depth = 64;
     q.sdpa.width = 64;
-    if (choose_sdpa(?d, ?q) != SDPA_DECODE_64) { ret 13; }
+    if (choose_sdpa(?d, ?q) != SDPA_DECODE_64) { ret 22; }
 
     # rejects rows > 16, group == 1, depth > 128, packed starts, and short shared memory
     q.sdpa.rows = 17;
-    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 14; }
+    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 23; }
     q.sdpa.rows  = 4;
     q.sdpa.group = 1;
-    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 15; }
+    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 24; }
     q.sdpa.group = 4;
     q.sdpa.depth = 129;
-    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 16; }
+    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 25; }
     q.sdpa.depth  = 64;
     q.sdpa.starts = opt[B.DType].some{B.DType.int32{}};
-    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 17; }
+    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 26; }
     q.sdpa.starts                       = opt[B.DType].none{};
     d.limits.maxComputeSharedMemorySize = SDPA_VERIFY_SHARED - 1;
-    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 18; }
+    if (choose_sdpa(?d, ?q) != SDPA_NONE) { ret 27; }
+
+    # encode_sdpa preserves causal flag for first = 0 (visible = 1) and first > 0 (visible = 253)
+    var buf_q: B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    var buf_k: B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    var buf_v: B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    var buf_y: B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    var sp0:   B.Sdpa    = B.Sdpa{scale: 0.125, visible: 1, depth: 64, group: 4};
+    var cmd:   B.Command = B.Command{
+        kind: B.Kind.sdpa{sp0}, dims: [B.RANK]usize{1, 8, 4, 64}, inner: 256, alpha: 1.0, beta: 0.0,
+        a:    B.View{buffer: ?buf_q, strides: [B.RANK]usize{2048, 256, 64, 1}},
+        b:    B.View{buffer: ?buf_k, strides: [B.RANK]usize{32768, 16384, 64, 1}},
+        more: [B.MORE]B.View{B.View{buffer: ?buf_v, strides: [B.RANK]usize{32768, 16384, 64, 1}}, B.View{}, B.View{}},
+        y:    B.View{buffer: ?buf_y, strides: [B.RANK]usize{2048, 256, 64, 1}}
+    };
+    val enc0: L.Sdpa = encode_sdpa(?cmd, ?sp0);
+    if (enc0.visible != 1 || (enc0.flags & L.SDPA_CAUSAL) == 0) { ret 28; }
+    var sp1: B.Sdpa = B.Sdpa{scale: 0.125, visible: 253, depth: 64, group: 4};
+    cmd.kind = B.Kind.sdpa{sp1};
+    val enc1: L.Sdpa = encode_sdpa(?cmd, ?sp1);
+    if (enc1.visible != 253 || (enc1.flags & L.SDPA_CAUSAL) == 0) { ret 29; }
+
+    # RDNA 3.5 native-64 offers require narrowing to 32 lanes for cooperative SDPA modules
+    var half_sz: C.Size = C.Size{format: C.HALF, high: 16, deep: 16, wide: 16};
+    var bf_sz:   C.Size = C.Size{format: C.BFLOAT, high: 16, deep: 16, wide: 16};
+    d.matrices.native          = 64;
+    d.matrices.lanes           = 32;
+    d.matrices.sizes[C.HALF]   = ?half_sz;
+    d.matrices.sizes[C.BFLOAT] = ?bf_sz;
+    if (!sdpa_coop_fits(?d, C.HALF) || !sdpa_coop_fits(?d, C.BFLOAT)) { ret 30; }
+    d.matrices.lanes = 64;
+    if (sdpa_coop_fits(?d, C.HALF) || sdpa_coop_fits(?d, C.BFLOAT)) { ret 31; }
 }
 
 test sdpa_lse_and_grad_routing {
