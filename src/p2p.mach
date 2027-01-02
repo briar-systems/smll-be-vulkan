@@ -1,13 +1,11 @@
 # in-process single-host Vulkan peer-to-peer transport implementing smll.dist.Group
 #
-# coordinates world ranks inside one process over exportable Vulkan devices
-# using opaque-FD buffer and timeline-semaphore handoff with strict one-to-one
-# VK_QUEUE_FAMILY_EXTERNAL ownership transfers and the pure Vulkan 1.1
-# p2p_reduce shader. falls back transparently to host-staged collectives and
-# point-to-point transfers matching smll.dist.rendezvous bit-for-bit whenever
-# any participating device is non-exportable or peer FD import fails. designed
-# so multi-process bootstrap (#144) can reuse p2p.math, p2p.pipeline, the peer
-# handle table, GPU execution engine, and timeout quarantine directly
+# independent handles on the same physical GPU and driver can exchange opaque
+# FDs for buffers and timeline semaphores using VK_QUEUE_FAMILY_EXTERNAL
+# ownership transfers and the Vulkan 1.1 p2p_reduce shader. distinct GPUs use
+# host staging. collectives check every rank before exchanging descriptors.
+# send and recv also check their endpoints when they run before a collective.
+# unavailable interop or a failed import selects host staging as well.
 
 use B:   smll.backend;
 use D:   smll.dist;
@@ -42,7 +40,7 @@ pub val COMM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 # transport mode selected lazily on the first collective or full-world P2P setup
 # ---
 # pending:     no full-world transport probe has completed yet
-# peer_gpu:    GPU-to-GPU opaque-FD transport with p2p_reduce is active
+# peer_gpu:    opaque-FD transport on one physical GPU with p2p_reduce is active
 # host_staged: transparent host-staged fallback matching smll.dist.rendezvous
 pub tag Mode: u8 {
     pending;
@@ -785,13 +783,25 @@ pub fun mode(f: *Fabric) Mode {
     ret out;
 }
 
-# whether GPU-to-GPU peer transport is active on f
+# whether opaque-FD peer transport is active on f
 # ---
 # f:   fabric to inspect, nil reports zero
 # ret: one when Mode.peer_gpu is active, zero otherwise
 pub fun peer_gpu_active(f: *Fabric) u1 {
     val m: Mode = mode(f);
     ret sel m.peer_gpu;
+}
+
+# opaque FD memory and semaphore imports require both UUIDs to match.
+# an unavailable identity is zero-filled and cannot establish compatibility.
+fun opaque_fd_compatible(a: *B.Device, b: *B.Device) u1 {
+    val left:  I.Info = I.info(a);
+    val right: I.Info = I.info(b);
+    val size:  usize  = vk.UUID_SIZE::usize;
+    ret !memory.raw_is_zero(?left.device_uuid[0], size) &&
+        !memory.raw_is_zero(?left.driver_uuid[0], size) &&
+        memory.raw_equal(?left.device_uuid[0], ?right.device_uuid[0], size) &&
+        memory.raw_equal(?left.driver_uuid[0], ?right.driver_uuid[0], size);
 }
 
 # lazily probe export/import across all world ranks for collective GPU P2P (caller holds f.lock)
@@ -816,11 +826,12 @@ fun probe_collective_gpu(f: *Fabric) u1 {
         ret 1;
     }
 
-    # require matching shard strides across all ranks
+    # check the entire world before exporting even the first pair of handles
     val stride: usize = f.ranks[0].gpu.slot_stride;
     r = 1;
     for (r < f.world) {
-        if (f.ranks[r].gpu.slot_stride != stride || stride % max_align != 0) {
+        if (f.ranks[r].gpu.slot_stride != stride || stride % max_align != 0 ||
+            !opaque_fd_compatible(f.ranks[0].device, f.ranks[r].device)) {
             f.mode = Mode.host_staged{};
             ret 0;
         }
@@ -942,7 +953,8 @@ fun ensure_p2p_pair_gpu(f: *Fabric, sr: usize, dr: usize) u1 {
     pair.attempted = 1;
 
     if (!f.ranks[sr].active || !f.ranks[dr].active ||
-        !f.ranks[sr].exportable || !f.ranks[dr].exportable) {
+        !f.ranks[sr].exportable || !f.ranks[dr].exportable ||
+        !opaque_fd_compatible(f.ranks[sr].device, f.ranks[dr].device)) {
         if (f.active_groups == f.world) { f.mode = Mode.host_staged{}; }
         ret 0;
     }
@@ -3438,6 +3450,8 @@ test p2p_fabric__host_staged_collectives_and_p2p {
 # mock-Vulkan test verifying FD export/import, Mode.peer_gpu activation, handoffs, and timeout quarantine
 #[testing]
 rec P2PMock {
+    device_id:     u8;
+    driver_id:     u8;
     next_handle:   usize;
     next_buf:      usize;
     next_mem:      usize;
@@ -3521,7 +3535,17 @@ fun pm_phys_props(phys: vk.PhysicalDevice, out: *vk.PhysicalDeviceProperties) {
 
 #[testing]
 #[convention("platform")]
-fun pm_phys_props2(phys: vk.PhysicalDevice, out: *vk.PhysicalDeviceProperties2) {}
+fun pm_phys_props2(phys: vk.PhysicalDevice, out: *vk.PhysicalDeviceProperties2) {
+    var cur: *vk.BaseOutStructure = out.pNext;
+    for (cur != nil) {
+        if (cur.sType == vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) {
+            val id: *vk.PhysicalDeviceIDProperties = cur::ptr;
+            id.deviceUUID[15] = pm.device_id;
+            id.driverUUID[15] = pm.driver_id;
+        }
+        cur = cur.pNext;
+    }
+}
 
 #[testing]
 #[convention("platform")]
@@ -3802,8 +3826,63 @@ fun pm_gipa(inst: vk.Instance, name: *u8) vk.VoidFunction {
     ret nil;
 }
 
+# vary the last rank so an early exchange between the first two is observable
+#[testing]
+fun check_identity_fallback(a: *A.Allocator, device: u8, driver: u8, last_device: u8, last_driver: u8) u1 {
+    pm = P2PMock{device_id: device, driver_id: driver};
+    var cfg:     Dev.Config = Dev.Config{loader: pm_gipa:~vk.GetInstanceProcAddr, exportable: 1};
+    val drv:     B.Driver   = Dev.configured(?cfg);
+    var devices: [3]B.Device;
+    var groups:  [3]D.Group;
+    var f:       Fabric;
+    val started: D.Error    = init_with_chunk(?f, a, 3, 256);
+    if (!sel started.ok) { ret 0; }
+    var opened: usize = 0;
+    fin {
+        for (opened > 0) {
+            opened = opened - 1;
+            D.dnit(?groups[opened]);
+            devices[opened].close(devices[opened].context);
+        }
+        close(?f);
+    }
+    for (opened < 3) {
+        val rank: usize = opened;
+        if (rank == 2) {
+            pm.device_id = last_device;
+            pm.driver_id = last_driver;
+        }
+        if (!drv.open(drv.context, 0, ?devices[rank])) { ret 0; }
+        opened = opened + 1;
+        val joined: D.Error = join(?f, ?groups[rank], rank, ?devices[rank], 500);
+        if (!sel joined.ok || !f.ranks[rank].gpu.local_ready) { ret 0; }
+    }
+
+    # probe the directed pair first so collective fallback cannot mask it
+    mutex.lock(?f.lock);
+    val pair:      u1   = ensure_p2p_pair_gpu(?f, 1, 2);
+    val pair_mode: Mode = f.mode;
+    val coll:      u1   = probe_collective_gpu(?f);
+    mutex.unlock(?f.lock);
+    ret !pair && sel pair_mode.host_staged && !coll && sel f.mode.host_staged && !f.faulted &&
+        pm.export_mem == 0 && pm.import_mem == 0 && pm.export_sem == 0 && pm.import_sem == 0;
+}
+
+test p2p_fabric__opaque_fd_identity {
+    var t:     testing.Testing;
+    val began: err[A.Error] = testing.init(?t);
+    if (sel began.err) { ret 1; }
+    fin { testing.dnit(?t); }
+    val a: *A.Allocator = testing.allocator_of(?t);
+    if (!check_identity_fallback(a, 1, 2, 3, 2)) { ret 2; }
+    if (!check_identity_fallback(a, 1, 2, 1, 3)) { ret 3; }
+    if (!check_identity_fallback(a, 0, 2, 0, 2)) { ret 4; }
+    if (!check_identity_fallback(a, 1, 0, 1, 0)) { ret 5; }
+    if (!testing.clean(?t))                      { ret 6; }
+}
+
 test p2p_fabric__mock_peer_gpu_and_timeout_quarantine {
-    pm = P2PMock{};
+    pm = P2PMock{device_id: 1, driver_id: 2};
     var cfg: Dev.Config = Dev.Config{loader: pm_gipa:~vk.GetInstanceProcAddr, exportable: 1};
     val drv: B.Driver   = Dev.configured(?cfg);
     var d0:  B.Device;
