@@ -9,6 +9,17 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.24.3] - 2027-01-02
+
+### Changed
+
+- Two-rank host-staged `single` means in all-reduce and reduce-scatter now read both arrays directly. The reduction still adds in rank order and divides in `f64` before narrowing once ([#159](https://github.com/briar-systems/smll-be-vulkan/issues/159), [#162](https://github.com/briar-systems/smll-be-vulkan/pull/162)).
+
+### Fixed
+
+- Mach can now resolve smll-be-vulkan with SMLL 0.29.x. Versions 0.25.x through 0.28.x remain supported.
+- `p2p.join` now rejects a group with only `all_to_all` or `all_to_all_v` set without changing the group or claiming a rank. Vulkan leaves both operations unbound ([#158](https://github.com/briar-systems/smll-be-vulkan/issues/158), [#160](https://github.com/briar-systems/smll-be-vulkan/pull/160)).
+
 ## [0.24.2] - 2027-01-02
 
 ### Fixed
