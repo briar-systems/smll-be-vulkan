@@ -1,0 +1,671 @@
+# deadline-bounded local-socket I/O, FD-marker framing, and peer health polling
+
+use std.system.capability;
+
+$if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_FILES && capability.HAS_PROCESS && capability.HAS_THREADS && capability.HAS_ENTROPY) {
+    use D:        smll.dist;
+    use G:        smll_be_vk.p2p.gpu;
+    use W:        smll_be_vk.p2p.local.wire;
+    use clock:    std.chrono.time;
+    use io_error: std.io.error;
+    use std.io.lifecycle;
+    use net_local: std.net.local;
+    use std.system.os;
+    use std.types.bool.true;
+    use std.types.error.err;
+    use std.types.result.res;
+    use std.types.size.usize;
+
+    # capacity of a peer connection's FIFO control-header inbox
+    pub val INBOX_CAP: usize = 4;
+
+    # maximum single poll wait slice in milliseconds so faults and deadlines stay responsive
+    pub val WAIT_SLICE_MS: u64 = 5;
+
+    # sleep interval in milliseconds between nonblocking write retries
+    pub val WRITE_RETRY_MS: u64 = 1;
+
+    # wait_readable_slice return codes
+    pub val WAIT_SLICE:    u8 = 0;
+    pub val WAIT_READABLE: u8 = 1;
+    pub val WAIT_EXPIRED:  u8 = 2;
+    pub val WAIT_ERROR:    u8 = 3;
+
+    val NSEC_PER_MS: u64 = 1000000;
+    val STEP_RETRY:  u8  = 255;
+
+    # per-peer local-socket connection state with partial header buffer and FIFO control inbox
+    # ---
+    # stream:     underlying nonblocking local byte stream
+    # open:       nonzero while stream has not been closed
+    # lost:       nonzero once EOF, disconnect, or CTRL_LEAVE was observed
+    # faulted:    nonzero once a fatal framing, backend, or peer CTRL_FAULT error occurred
+    # fault_err:  recorded fatal error when faulted is nonzero
+    # rx_buf:     partial control-header receive buffer
+    # rx_got:     number of valid bytes currently buffered in rx_buf (0..48)
+    # inbox:      FIFO ring buffer of unread decoded control headers
+    # inbox_head: index of the oldest entry in inbox
+    # inbox_len:  number of valid entries currently queued in inbox
+    pub rec PeerConn {
+        stream:     net_local.Stream;
+        open:       u1;
+        lost:       u1;
+        faulted:    u1;
+        fault_err:  D.Error;
+        rx_buf:     [48]u8;
+        rx_got:     usize;
+        inbox:      [4]W.CtrlHeader;
+        inbox_head: usize;
+        inbox_len:  usize;
+    }
+
+    # initialize a PeerConn over an open nonblocking stream
+    # ---
+    # peer:   destination connection record
+    # stream: open stream taken into peer ownership
+    pub fun peer_init(peer: *PeerConn, stream: net_local.Stream) {
+        if (peer == nil) { ret; }
+        peer.stream     = stream;
+        peer.open       = 1;
+        peer.lost       = 0;
+        peer.faulted    = 0;
+        peer.fault_err  = D.Error.ok{};
+        peer.rx_got     = 0;
+        peer.inbox_head = 0;
+        peer.inbox_len  = 0;
+    }
+
+    # close a PeerConn stream if still open
+    # ---
+    # peer:     connection record to close
+    # graceful: nonzero for lifecycle.GRACEFUL shutdown, zero for lifecycle.ABORTIVE
+    pub fun peer_close(peer: *PeerConn, graceful: u1) {
+        if (peer == nil || peer.open == 0) { ret; }
+        var mode: lifecycle.Mode = lifecycle.ABORTIVE;
+        if (graceful != 0) { mode = lifecycle.GRACEFUL; }
+        val ignored: err[io_error.Error] = net_local.stream_close(?peer.stream, mode);
+        if (sel ignored.err) {
+            peer.open = 0;
+            ret;
+        }
+        peer.open = 0;
+    }
+
+    # push a decoded control header into the peer's FIFO inbox
+    # ---
+    # peer: destination connection record
+    # hdr:  control header to enqueue
+    # ret:  1 on success, 0 if arguments are nil or inbox is full
+    pub fun inbox_push(peer: *PeerConn, hdr: *W.CtrlHeader) u1 {
+        if (peer == nil || hdr == nil)   { ret 0; }
+        if (peer.inbox_len >= INBOX_CAP) { ret 0; }
+        val slot: usize = (peer.inbox_head + peer.inbox_len) % INBOX_CAP;
+        peer.inbox[slot] = @hdr;
+        peer.inbox_len   = peer.inbox_len + 1;
+        ret 1;
+    }
+
+    # pop the oldest control header from the peer's FIFO inbox
+    # ---
+    # peer: source connection record
+    # out:  destination header record
+    # ret:  1 on success, 0 if arguments are nil or inbox is empty
+    pub fun inbox_pop(peer: *PeerConn, out: *W.CtrlHeader) u1 {
+        if (peer == nil || out == nil) { ret 0; }
+        if (peer.inbox_len == 0)       { ret 0; }
+        @out            = peer.inbox[peer.inbox_head];
+        peer.inbox_head = (peer.inbox_head + 1) % INBOX_CAP;
+        peer.inbox_len  = peer.inbox_len - 1;
+        ret 1;
+    }
+
+    # inspect a queued control header at logical FIFO index idx without removing it
+    # ---
+    # peer: source connection record
+    # idx:  zero-based offset from inbox_head
+    # out:  destination header record
+    # ret:  1 on success, 0 if arguments are nil or idx >= inbox_len
+    pub fun inbox_peek_at(peer: *PeerConn, idx: usize, out: *W.CtrlHeader) u1 {
+        if (peer == nil || out == nil) { ret 0; }
+        if (idx >= peer.inbox_len)     { ret 0; }
+        val slot: usize = (peer.inbox_head + idx) % INBOX_CAP;
+        @out = peer.inbox[slot];
+        ret 1;
+    }
+
+    # remove the queued control header at logical FIFO index idx while preserving order
+    # ---
+    # peer: connection record to mutate
+    # idx:  zero-based offset from inbox_head
+    pub fun inbox_remove_at(peer: *PeerConn, idx: usize) {
+        if (peer == nil || idx >= peer.inbox_len) { ret; }
+        if (idx == 0) {
+            peer.inbox_head = (peer.inbox_head + 1) % INBOX_CAP;
+            peer.inbox_len  = peer.inbox_len - 1;
+            ret;
+        }
+        var k: usize = idx;
+        for (k + 1 < peer.inbox_len) {
+            val dst_slot: usize = (peer.inbox_head + k) % INBOX_CAP;
+            val src_slot: usize = (peer.inbox_head + k + 1) % INBOX_CAP;
+            peer.inbox[dst_slot] = peer.inbox[src_slot];
+            k                    = k + 1;
+        }
+        peer.inbox_len = peer.inbox_len - 1;
+    }
+
+    # return nonzero when peer's FIFO inbox holds a DATA header whose payload follows on the socket
+    # ---
+    # peer: connection record to inspect
+    # ret:  1 if CTRL_COLL_DATA or CTRL_P2P_DATA is queued in inbox, 0 otherwise
+    pub fun inbox_has_data(peer: *PeerConn) u1 {
+        if (peer == nil) { ret 0; }
+        var i: usize = 0;
+        for (i < peer.inbox_len) {
+            var hdr: W.CtrlHeader;
+            if (inbox_peek_at(peer, i, ?hdr) == 0) { brk; }
+            if (hdr.kind == W.CTRL_COLL_DATA || hdr.kind == W.CTRL_P2P_DATA) {
+                ret 1;
+            }
+            i = i + 1;
+        }
+        ret 0;
+    }
+
+    fun remaining_slice_ms(deadline: clock.Instant, out_ms: *u64) u8 {
+        var ns: u64 = 0;
+        val d:  u8  = G.remaining_wait_ns(deadline, ?ns);
+        if (d == G.DEADLINE_EXPIRED)   { ret WAIT_EXPIRED; }
+        if (d == G.DEADLINE_CLOCK_ERR) { ret WAIT_ERROR; }
+        var ms: u64 = (ns + (NSEC_PER_MS - 1)) / NSEC_PER_MS;
+        if (ms == 0)            { ms = 1; }
+        if (ms > WAIT_SLICE_MS) { ms = WAIT_SLICE_MS; }
+        @out_ms = ms;
+        ret WAIT_READABLE;
+    }
+
+    # wait up to WAIT_SLICE_MS (clamped to deadline) for a socket handle to become readable
+    # ---
+    # handle:   native socket handle
+    # deadline: monotonic deadline
+    # ret:      WAIT_READABLE, WAIT_SLICE (slice elapsed or interrupted before deadline),
+    #           WAIT_EXPIRED, or WAIT_ERROR
+    pub fun wait_readable_slice(handle: usize, deadline: clock.Instant) u8 {
+        var slice_ms: u64 = 0;
+        val check:    u8  = remaining_slice_ms(deadline, ?slice_ms);
+        if (check != WAIT_READABLE) { ret check; }
+        val ready: i64 = os.sock_wait_readable(handle, slice_ms);
+        if (ready > 0)                                    { ret WAIT_READABLE; }
+        if (ready == 0)                                   { ret WAIT_SLICE; }
+        if (os.error_kind(ready) == io_error.INTERRUPTED) { ret WAIT_SLICE; }
+        ret WAIT_ERROR;
+    }
+
+    # switch a local stream socket into nonblocking mode
+    # ---
+    # stream: open stream to configure
+    # ret:    1 on success, 0 if stream is nil or OS call fails
+    pub fun set_nonblocking(stream: *net_local.Stream) u1 {
+        if (stream == nil) { ret 0; }
+        ret os.sock_set_nonblocking(stream.handle, true) >= 0;
+    }
+
+    # accept one connection before deadline and immediately place it in nonblocking mode
+    # ---
+    # ln:       listening local socket
+    # deadline: monotonic deadline
+    # out:      receives the accepted nonblocking stream on W.IO_OK
+    # ret:      W.IO_OK, W.IO_TIMEOUT, or W.IO_BACKEND_ERR
+    pub fun accept_deadline(ln: *net_local.Listener, deadline: clock.Instant, out: *net_local.Stream) u8 {
+        if (ln == nil || out == nil) { ret W.IO_BACKEND_ERR; }
+        for {
+            val waited: u8 = wait_readable_slice(ln.handle, deadline);
+            if (waited == WAIT_EXPIRED) { ret W.IO_TIMEOUT; }
+            if (waited == WAIT_ERROR)   { ret W.IO_BACKEND_ERR; }
+            if (waited == WAIT_SLICE)   { cnt; }
+            val r: res[net_local.Stream, io_error.Error] = net_local.accept(ln);
+            if (sel r.err) {
+                val kind: io_error.Kind = r.err.kind;
+                if (kind == io_error.WOULD_BLOCK || kind == io_error.INTERRUPTED) { cnt; }
+                ret W.IO_BACKEND_ERR;
+            }
+            var accepted: net_local.Stream = r.ok;
+            if (!set_nonblocking(?accepted)) {
+                val ignored: err[io_error.Error] = net_local.stream_close(?accepted, lifecycle.ABORTIVE);
+                if (sel ignored.err) { ret W.IO_BACKEND_ERR; }
+                ret W.IO_BACKEND_ERR;
+            }
+            @out = accepted;
+            ret W.IO_OK;
+        }
+    }
+
+    # connect to a local endpoint before deadline and immediately place the stream in nonblocking mode
+    # ---
+    # ep:       remote local endpoint
+    # deadline: monotonic deadline
+    # out:      receives the connected nonblocking stream on W.IO_OK
+    # ret:      W.IO_OK, W.IO_TIMEOUT, or W.IO_BACKEND_ERR
+    pub fun connect_deadline(ep: net_local.Endpoint, deadline: clock.Instant, out: *net_local.Stream) u8 {
+        if (out == nil) { ret W.IO_BACKEND_ERR; }
+        for {
+            val r: res[net_local.Stream, io_error.Error] = net_local.connect(ep);
+            if (sel r.err) {
+                val kind: io_error.Kind = r.err.kind;
+                if (kind == io_error.NOT_FOUND
+                    || kind == io_error.REFUSED
+                    || kind == io_error.WOULD_BLOCK
+                    || kind == io_error.INTERRUPTED) {
+                    val d: u8 = G.check_deadline(deadline);
+                    if (d == G.DEADLINE_EXPIRED)   { ret W.IO_TIMEOUT; }
+                    if (d == G.DEADLINE_CLOCK_ERR) { ret W.IO_BACKEND_ERR; }
+                    os.sleep((WRITE_RETRY_MS * NSEC_PER_MS)::i64);
+                    cnt;
+                }
+                ret W.IO_BACKEND_ERR;
+            }
+            var connected: net_local.Stream = r.ok;
+            if (!set_nonblocking(?connected)) {
+                val ignored: err[io_error.Error] = net_local.stream_close(?connected, lifecycle.ABORTIVE);
+                if (sel ignored.err) { ret W.IO_BACKEND_ERR; }
+                ret W.IO_BACKEND_ERR;
+            }
+            @out = connected;
+            ret W.IO_OK;
+        }
+    }
+
+    fun classify_io_err(kind: io_error.Kind) u8 {
+        if (kind == io_error.WOULD_BLOCK || kind == io_error.INTERRUPTED)                  { ret STEP_RETRY; }
+        if (kind == io_error.CLOSED || kind == io_error.RESET || kind == io_error.ABORTED) { ret W.IO_PEER_LOST; }
+        if (kind == io_error.RANGE)                                                        { ret W.IO_FRAMING_ERR; }
+        ret W.IO_BACKEND_ERR;
+    }
+
+    # read up to len plain bytes without accepting descriptor rights on FD-passing targets
+    fun read_plain_step(stream: *net_local.Stream, buf: *u8, len: usize, out_got: *usize) u8 {
+        if (net_local.capabilities().descriptor_passing) {
+            val r: res[net_local.Received, io_error.Error] = net_local.stream_read_descriptors(stream, buf, len, nil, 0);
+            if (sel r.err)             { ret classify_io_err(r.err.kind); }
+            if (r.ok.descriptors != 0) { ret W.IO_FRAMING_ERR; }
+            if (r.ok.bytes == 0)       { ret W.IO_PEER_LOST; }
+            @out_got = r.ok.bytes;
+            ret W.IO_OK;
+        }
+        val r: res[usize, io_error.Error] = net_local.stream_read(stream, buf, len);
+        if (sel r.err) { ret classify_io_err(r.err.kind); }
+        if (r.ok == 0) { ret W.IO_PEER_LOST; }
+        @out_got = r.ok;
+        ret W.IO_OK;
+    }
+
+    # read exactly len plain bytes before deadline without accepting descriptor rights
+    # ---
+    # stream:   nonblocking local stream
+    # buf:      destination buffer
+    # len:      exact number of bytes to read
+    # deadline: monotonic deadline
+    # ret:      W.IO_OK, W.IO_TIMEOUT, W.IO_PEER_LOST, W.IO_FRAMING_ERR, or W.IO_BACKEND_ERR
+    pub fun read_plain_exact_deadline(stream: *net_local.Stream, buf: *u8, len: usize, deadline: clock.Instant) u8 {
+        if (stream == nil) { ret W.IO_BACKEND_ERR; }
+        if (len == 0)      { ret W.IO_OK; }
+        if (buf == nil)    { ret W.IO_BACKEND_ERR; }
+        var got: usize = 0;
+        for (got < len) {
+            val waited: u8 = wait_readable_slice(stream.handle, deadline);
+            if (waited == WAIT_EXPIRED) { ret W.IO_TIMEOUT; }
+            if (waited == WAIT_ERROR)   { ret W.IO_BACKEND_ERR; }
+            if (waited == WAIT_SLICE)   { cnt; }
+            var chunk: usize = 0;
+            val st:    u8    = read_plain_step(stream, ?buf[got], len - got, ?chunk);
+            if (st == STEP_RETRY) { cnt; }
+            if (st != W.IO_OK)    { ret st; }
+            got = got + chunk;
+        }
+        ret W.IO_OK;
+    }
+
+    fun invalidate_fd_slots(fds: *net_local.Descriptor, count: usize) {
+        if (fds == nil) { ret; }
+        var i: usize = 0;
+        for (i < count) {
+            fds[i] = net_local.descriptor_invalid();
+            i      = i + 1;
+        }
+    }
+
+    # read the single FD_MARKER byte together with expected_count descriptors before deadline
+    # ---
+    # stream:         nonblocking local stream
+    # fds:            caller array receiving expected_count descriptors (pre-filled invalid)
+    # expected_count: exact descriptor count expected (1..=W.MAX_FD_BATCH)
+    # deadline:       monotonic deadline
+    # ret:            W.IO_OK, W.IO_TIMEOUT, W.IO_PEER_LOST, W.IO_FRAMING_ERR, or W.IO_BACKEND_ERR
+    pub fun read_fd_marker_deadline(stream: *net_local.Stream, fds: *net_local.Descriptor, expected_count: usize, deadline: clock.Instant) u8 {
+        invalidate_fd_slots(fds, expected_count);
+        if (stream == nil || fds == nil)                            { ret W.IO_FRAMING_ERR; }
+        if (expected_count == 0 || expected_count > W.MAX_FD_BATCH) { ret W.IO_FRAMING_ERR; }
+        if (!net_local.capabilities().descriptor_passing)           { ret W.IO_FRAMING_ERR; }
+        var marker: u8 = 0;
+        for {
+            val waited: u8 = wait_readable_slice(stream.handle, deadline);
+            if (waited == WAIT_EXPIRED) { ret W.IO_TIMEOUT; }
+            if (waited == WAIT_ERROR)   { ret W.IO_BACKEND_ERR; }
+            if (waited == WAIT_SLICE)   { cnt; }
+            val r: res[net_local.Received, io_error.Error] = net_local.stream_read_descriptors(stream, ?marker, 1, fds, expected_count);
+            if (sel r.err) {
+                val st: u8 = classify_io_err(r.err.kind);
+                if (st == STEP_RETRY) { cnt; }
+                ret st;
+            }
+            if (r.ok.bytes == 0) {
+                if (r.ok.descriptors != 0) {
+                    val ignored: err[io_error.Error] = net_local.descriptor_close_all(fds, expected_count);
+                    if (sel ignored.err) { ret W.IO_PEER_LOST; }
+                }
+                ret W.IO_PEER_LOST;
+            }
+            if (r.ok.bytes != 1 || marker != W.FD_MARKER || r.ok.descriptors != expected_count) {
+                val ignored: err[io_error.Error] = net_local.descriptor_close_all(fds, expected_count);
+                if (sel ignored.err) { ret W.IO_FRAMING_ERR; }
+                ret W.IO_FRAMING_ERR;
+            }
+            ret W.IO_OK;
+        }
+    }
+
+    # write all len plain bytes before deadline
+    # ---
+    # stream:   nonblocking local stream
+    # buf:      source buffer
+    # len:      exact number of bytes to write
+    # deadline: monotonic deadline
+    # ret:      W.IO_OK, W.IO_TIMEOUT, W.IO_PEER_LOST, or W.IO_BACKEND_ERR
+    pub fun write_plain_all_deadline(stream: *net_local.Stream, buf: *u8, len: usize, deadline: clock.Instant) u8 {
+        if (stream == nil) { ret W.IO_BACKEND_ERR; }
+        if (len == 0)      { ret W.IO_OK; }
+        if (buf == nil)    { ret W.IO_BACKEND_ERR; }
+        var sent: usize = 0;
+        for (sent < len) {
+            val r: res[usize, io_error.Error] = net_local.stream_write(stream, ?buf[sent], len - sent);
+            if (sel r.err) {
+                val st: u8 = classify_io_err(r.err.kind);
+                if (st == STEP_RETRY) {
+                    val d: u8 = G.check_deadline(deadline);
+                    if (d == G.DEADLINE_EXPIRED)   { ret W.IO_TIMEOUT; }
+                    if (d == G.DEADLINE_CLOCK_ERR) { ret W.IO_BACKEND_ERR; }
+                    os.sleep((WRITE_RETRY_MS * NSEC_PER_MS)::i64);
+                    cnt;
+                }
+                ret st;
+            }
+            if (r.ok == 0) {
+                val d: u8 = G.check_deadline(deadline);
+                if (d == G.DEADLINE_EXPIRED)   { ret W.IO_TIMEOUT; }
+                if (d == G.DEADLINE_CLOCK_ERR) { ret W.IO_BACKEND_ERR; }
+                os.sleep((WRITE_RETRY_MS * NSEC_PER_MS)::i64);
+                cnt;
+            }
+            sent = sent + r.ok;
+        }
+        ret W.IO_OK;
+    }
+
+    # write the single FD_MARKER byte together with borrowed descriptors before deadline
+    #
+    # retries only while zero bytes have been accepted so descriptors are never sent twice
+    # ---
+    # stream:   nonblocking local stream
+    # fds:      borrowed descriptors (caller retains ownership)
+    # count:    number of descriptors to send (1..=W.MAX_FD_BATCH)
+    # deadline: monotonic deadline
+    # ret:      W.IO_OK, W.IO_TIMEOUT, W.IO_PEER_LOST, W.IO_FRAMING_ERR, or W.IO_BACKEND_ERR
+    pub fun write_fd_marker_deadline(stream: *net_local.Stream, fds: *net_local.Descriptor, count: usize, deadline: clock.Instant) u8 {
+        if (stream == nil || fds == nil)                  { ret W.IO_FRAMING_ERR; }
+        if (count == 0 || count > W.MAX_FD_BATCH)         { ret W.IO_FRAMING_ERR; }
+        if (!net_local.capabilities().descriptor_passing) { ret W.IO_FRAMING_ERR; }
+        var marker: u8 = W.FD_MARKER;
+        for {
+            val r: res[usize, io_error.Error] = net_local.stream_write_descriptors(stream, ?marker, 1, fds, count);
+            if (sel r.err) {
+                val st: u8 = classify_io_err(r.err.kind);
+                if (st == STEP_RETRY) {
+                    val d: u8 = G.check_deadline(deadline);
+                    if (d == G.DEADLINE_EXPIRED)   { ret W.IO_TIMEOUT; }
+                    if (d == G.DEADLINE_CLOCK_ERR) { ret W.IO_BACKEND_ERR; }
+                    os.sleep((WRITE_RETRY_MS * NSEC_PER_MS)::i64);
+                    cnt;
+                }
+                ret st;
+            }
+            if (r.ok == 1) { ret W.IO_OK; }
+            if (r.ok > 1)  { ret W.IO_BACKEND_ERR; }
+            val d: u8 = G.check_deadline(deadline);
+            if (d == G.DEADLINE_EXPIRED)   { ret W.IO_TIMEOUT; }
+            if (d == G.DEADLINE_CLOCK_ERR) { ret W.IO_BACKEND_ERR; }
+            os.sleep((WRITE_RETRY_MS * NSEC_PER_MS)::i64);
+        }
+    }
+
+    fun record_io_failure(peer: *PeerConn, st: u8) D.Error {
+        if (st == W.IO_PEER_LOST) {
+            peer.lost = 1;
+            ret D.Error.peer_lost{};
+        }
+        if (st == W.IO_FRAMING_ERR) {
+            peer.faulted   = 1;
+            peer.fault_err = D.Error.mismatch{};
+            ret D.Error.mismatch{};
+        }
+        if (st == W.IO_TIMEOUT) {
+            ret D.Error.timeout{};
+        }
+        peer.faulted   = 1;
+        peer.fault_err = D.Error.backend{};
+        ret D.Error.backend{};
+    }
+
+    fun check_peer_live(peer: *PeerConn) D.Error {
+        if (peer == nil)       { ret D.Error.backend{}; }
+        if (peer.lost != 0)    { ret D.Error.peer_lost{}; }
+        if (peer.faulted != 0) { ret peer.fault_err; }
+        if (peer.open == 0)    { ret D.Error.peer_lost{}; }
+        ret D.Error.ok{};
+    }
+
+    fun decode_buffered_ctrl(peer: *PeerConn, out: *W.CtrlHeader) D.Error {
+        var hdr: W.CtrlHeader;
+        val ok:  u1 = W.decode_ctrl_header(?peer.rx_buf, ?hdr);
+        peer.rx_got = 0;
+        if (ok == 0) {
+            peer.faulted   = 1;
+            peer.fault_err = D.Error.mismatch{};
+            ret D.Error.mismatch{};
+        }
+        if (hdr.kind == W.CTRL_FAULT) {
+            val decoded: D.Error = W.decode_error(hdr.err_code);
+            peer.faulted = 1;
+            if (sel decoded.ok) {
+                peer.fault_err = D.Error.backend{};
+            }
+            or {
+                peer.fault_err = decoded;
+            }
+            ret peer.fault_err;
+        }
+        if (hdr.kind == W.CTRL_LEAVE) {
+            peer.lost = 1;
+            ret D.Error.peer_lost{};
+        }
+        @out = hdr;
+        ret D.Error.ok{};
+    }
+
+    # non-blockingly drain available control headers into peer's inbox and surface faults or disconnects
+    #
+    # stops immediately after queueing CTRL_COLL_DATA or CTRL_P2P_DATA so trailing payload bytes
+    # are never consumed as a control header
+    # ---
+    # peer: connection record to inspect
+    # ret:  D.Error.ok when healthy, or the observed fault/disconnect error
+    pub fun poll_peer_health(peer: *PeerConn) D.Error {
+        if (peer == nil)       { ret D.Error.backend{}; }
+        if (peer.faulted != 0) { ret peer.fault_err; }
+        if (peer.lost != 0) {
+            if (peer.inbox_len > 0) { ret D.Error.ok{}; }
+            ret D.Error.peer_lost{};
+        }
+        if (peer.open == 0)            { ret D.Error.peer_lost{}; }
+        if (inbox_has_data(peer) != 0) { ret D.Error.ok{}; }
+        for (peer.inbox_len < INBOX_CAP) {
+            val ready: i64 = os.sock_wait_readable(peer.stream.handle, 0);
+            if (ready == 0) { ret D.Error.ok{}; }
+            if (ready < 0) {
+                if (os.error_kind(ready) == io_error.INTERRUPTED) { ret D.Error.ok{}; }
+                peer.faulted   = 1;
+                peer.fault_err = D.Error.backend{};
+                ret D.Error.backend{};
+            }
+            var got: usize = 0;
+            val st:  u8    = read_plain_step(?peer.stream, ?peer.rx_buf[peer.rx_got], W.CTRL_HDR_BYTES - peer.rx_got, ?got);
+            if (st == STEP_RETRY) { ret D.Error.ok{}; }
+            if (st != W.IO_OK) {
+                val fail: D.Error = record_io_failure(peer, st);
+                if (peer.faulted == 0 && peer.lost != 0 && peer.inbox_len > 0) {
+                    ret D.Error.ok{};
+                }
+                ret fail;
+            }
+            peer.rx_got = peer.rx_got + got;
+            if (peer.rx_got == W.CTRL_HDR_BYTES) {
+                var hdr:     W.CtrlHeader;
+                val decoded: D.Error = decode_buffered_ctrl(peer, ?hdr);
+                if (!sel decoded.ok) {
+                    if (peer.faulted == 0 && peer.lost != 0 && peer.inbox_len > 0) {
+                        ret D.Error.ok{};
+                    }
+                    ret decoded;
+                }
+                if (inbox_push(peer, ?hdr) == 0) {
+                    peer.faulted   = 1;
+                    peer.fault_err = D.Error.backend{};
+                    ret D.Error.backend{};
+                }
+                if (hdr.kind == W.CTRL_COLL_DATA || hdr.kind == W.CTRL_P2P_DATA) {
+                    ret D.Error.ok{};
+                }
+            }
+        }
+        ret D.Error.ok{};
+    }
+
+    fun send_all_with_health(peer: *PeerConn, data: *u8, len: usize, deadline: clock.Instant) D.Error {
+        val live: D.Error = check_peer_live(peer);
+        if (!sel live.ok) { ret live; }
+        if (len == 0)     { ret D.Error.ok{}; }
+        if (data == nil)  { ret D.Error.backend{}; }
+        var sent: usize = 0;
+        for (sent < len) {
+            val r: res[usize, io_error.Error] = net_local.stream_write(?peer.stream, ?data[sent], len - sent);
+            if (sel r.err) {
+                val kind: io_error.Kind = r.err.kind;
+                if (kind == io_error.WOULD_BLOCK) {
+                    val health: D.Error = poll_peer_health(peer);
+                    if (!sel health.ok) { ret health; }
+                    val d: u8 = G.check_deadline(deadline);
+                    if (d == G.DEADLINE_EXPIRED)   { ret D.Error.timeout{}; }
+                    if (d == G.DEADLINE_CLOCK_ERR) { ret D.Error.backend{}; }
+                    os.sleep((WRITE_RETRY_MS * NSEC_PER_MS)::i64);
+                    cnt;
+                }
+                if (kind == io_error.INTERRUPTED) {
+                    val d: u8 = G.check_deadline(deadline);
+                    if (d == G.DEADLINE_EXPIRED)   { ret D.Error.timeout{}; }
+                    if (d == G.DEADLINE_CLOCK_ERR) { ret D.Error.backend{}; }
+                    cnt;
+                }
+                ret record_io_failure(peer, classify_io_err(kind));
+            }
+            if (r.ok == 0) {
+                val d: u8 = G.check_deadline(deadline);
+                if (d == G.DEADLINE_EXPIRED)   { ret D.Error.timeout{}; }
+                if (d == G.DEADLINE_CLOCK_ERR) { ret D.Error.backend{}; }
+                os.sleep((WRITE_RETRY_MS * NSEC_PER_MS)::i64);
+                cnt;
+            }
+            sent = sent + r.ok;
+        }
+        ret D.Error.ok{};
+    }
+
+    # encode and send a 48-byte control header before deadline while polling peer health on backpressure
+    # ---
+    # peer:     destination connection record
+    # hdr:      control header to encode and send
+    # deadline: monotonic deadline
+    # ret:      D.Error.ok on success, or timeout/fault/peer_lost/mismatch/backend error
+    pub fun send_ctrl_header(peer: *PeerConn, hdr: *W.CtrlHeader, deadline: clock.Instant) D.Error {
+        var buf: [48]u8;
+        if (W.encode_ctrl_header(hdr, ?buf) == 0) { ret D.Error.mismatch{}; }
+        ret send_all_with_health(peer, ?buf[0], W.CTRL_HDR_BYTES, deadline);
+    }
+
+    # send a payload buffer before deadline while polling peer health on backpressure
+    # ---
+    # peer:     destination connection record
+    # data:     source payload bytes
+    # len:      number of bytes to send
+    # deadline: monotonic deadline
+    # ret:      D.Error.ok on success, or timeout/fault/peer_lost/backend error
+    pub fun send_payload_chunked(peer: *PeerConn, data: *u8, len: usize, deadline: clock.Instant) D.Error {
+        ret send_all_with_health(peer, data, len, deadline);
+    }
+
+    # receive the next control header from FIFO inbox or socket before deadline
+    # ---
+    # peer:     source connection record
+    # out:      destination control header
+    # deadline: monotonic deadline
+    # ret:      D.Error.ok on success, or timeout/fault/peer_lost/mismatch/backend error
+    pub fun recv_ctrl_header(peer: *PeerConn, out: *W.CtrlHeader, deadline: clock.Instant) D.Error {
+        if (peer == nil || out == nil) { ret D.Error.backend{}; }
+        if (peer.faulted != 0)         { ret peer.fault_err; }
+        if (inbox_pop(peer, out) != 0) { ret D.Error.ok{}; }
+        if (peer.lost != 0)            { ret D.Error.peer_lost{}; }
+        if (peer.open == 0)            { ret D.Error.peer_lost{}; }
+        for {
+            val waited: u8 = wait_readable_slice(peer.stream.handle, deadline);
+            if (waited == WAIT_EXPIRED) { ret D.Error.timeout{}; }
+            if (waited == WAIT_ERROR) {
+                peer.faulted   = 1;
+                peer.fault_err = D.Error.backend{};
+                ret D.Error.backend{};
+            }
+            if (waited == WAIT_SLICE) { cnt; }
+            var got: usize = 0;
+            val st:  u8    = read_plain_step(?peer.stream, ?peer.rx_buf[peer.rx_got], W.CTRL_HDR_BYTES - peer.rx_got, ?got);
+            if (st == STEP_RETRY) { cnt; }
+            if (st != W.IO_OK)    { ret record_io_failure(peer, st); }
+            peer.rx_got = peer.rx_got + got;
+            if (peer.rx_got == W.CTRL_HDR_BYTES) {
+                ret decode_buffered_ctrl(peer, out);
+            }
+        }
+    }
+
+    # receive exactly len payload bytes before deadline with no buffered control headers present
+    # ---
+    # peer:     source connection record
+    # buf:      destination payload buffer
+    # len:      exact number of payload bytes to read
+    # deadline: monotonic deadline
+    # ret:      D.Error.ok on success, or mismatch/timeout/fault/peer_lost/backend error
+    pub fun recv_payload_exact(peer: *PeerConn, buf: *u8, len: usize, deadline: clock.Instant) D.Error {
+        val live: D.Error = check_peer_live(peer);
+        if (!sel live.ok)                            { ret live; }
+        if (peer.rx_got != 0 || peer.inbox_len != 0) { ret D.Error.mismatch{}; }
+        val st: u8 = read_plain_exact_deadline(?peer.stream, buf, len, deadline);
+        if (st == W.IO_OK) { ret D.Error.ok{}; }
+        ret record_io_failure(peer, st);
+    }
+}

@@ -1,0 +1,1394 @@
+# rank-local Vulkan GPU P2P execution, identity checks, validation, and link state
+#
+# shared by the in-process Fabric (smll_be_vk.p2p) and future multi-process
+# transports without depending on Fabric, Mutex, Condition, or sockets.
+
+use B:     smll.backend;
+use D:     smll.dist;
+use T:     smll.tensor;
+use Dev:   smll_be_vk.device;
+use I:     smll_be_vk.interop;
+use PM:    smll_be_vk.p2p.math;
+use PP:    smll_be_vk.p2p.pipeline;
+use A:     std.allocator;
+use clock: std.chrono.time;
+use std.memory;
+use std.system.os;
+use std.types.result.res;
+use std.types.size.usize;
+use vk.lib.vk;
+
+# default chunk size in bytes for GPU and host-staged collective and P2P transfers
+pub val COMM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+# nanoseconds per second for monotonic deadline arithmetic
+pub val NSEC_PER_SEC: i64 = 1000000000;
+
+# maximum value representable in usize
+pub val MAX_USIZE: usize = ~(0::usize);
+
+# maximum single semaphore wait slice in nanoseconds so faults interrupt waits promptly
+pub val WAIT_SLICE_NS: u64 = 10000000;
+
+# minimum storage buffer offset alignment assumed when device limits are smaller or unavailable
+pub val MIN_SB_ALIGN: usize = 256;
+
+# collective operation codes shared across coordination and GPU executors
+pub val OP_ALL_REDUCE:     u8 = 1;
+pub val OP_ALL_GATHER:     u8 = 2;
+pub val OP_REDUCE_SCATTER: u8 = 3;
+pub val OP_BROADCAST:      u8 = 4;
+
+# deadline check status codes
+pub val DEADLINE_OK:        u8 = 0;
+pub val DEADLINE_EXPIRED:   u8 = 1;
+pub val DEADLINE_CLOCK_ERR: u8 = 2;
+
+# exportable device identity and diagnostic PCI metadata for opaque-FD peer validation
+# ---
+# exportable:   nonzero when the device supports opaque-FD buffer and timeline semaphore interop
+# sb_align:     effective storage buffer offset alignment (>= MIN_SB_ALIGN when exportable)
+# device_uuid:  physical device UUID from PhysicalDeviceIDProperties
+# driver_uuid:  driver UUID from PhysicalDeviceIDProperties
+# pci_bus_info: nonzero when diagnostic PCI bus fields are populated
+# pci_domain:   diagnostic PCI domain (never used for compatibility checks)
+# pci_bus:      diagnostic PCI bus (never used for compatibility checks)
+# pci_device:   diagnostic PCI device (never used for compatibility checks)
+# pci_function: diagnostic PCI function (never used for compatibility checks)
+pub rec PeerIdentity {
+    exportable:   u1;
+    sb_align:     usize;
+    device_uuid:  [16]u8;
+    driver_uuid:  [16]u8;
+    pci_bus_info: u1;
+    pci_domain:   u32;
+    pci_bus:      u32;
+    pci_device:   u32;
+    pci_function: u32;
+}
+
+# local and imported GPU handles owned by one rank for collective communication
+pub rec RankGpu {
+    pipe:             PP.Pipeline;
+    comm_buf:         I.ExternalBuffer;
+    acc_buf:          I.ExternalBuffer;
+    reduced_buf:      I.ExternalBuffer;
+    ring_buf:         I.ExternalBuffer;
+    ready_sem:        *I.ExternalSemaphore;
+    done_sem:         *I.ExternalSemaphore;
+    imp_comm_buf:     *I.ExternalBuffer;
+    imp_ready_sem:    *I.ExternalSemaphore;
+    imp_done_sem:     *I.ExternalSemaphore;
+    ring_ready_sem:   I.ExternalSemaphore;
+    ring_done_sem:    I.ExternalSemaphore;
+    imp_ring_buf:     I.ExternalBuffer;
+    imp_ring_ready:   I.ExternalSemaphore;
+    imp_ring_done:    I.ExternalSemaphore;
+    coll_send_val:    *u64;
+    coll_recv_val:    *u64;
+    ring_send_val:    u64;
+    ring_recv_val:    u64;
+    comm_quarantined: u1;
+    ring_quarantined: u1;
+    local_ready:      u1;
+    slot_stride:      usize;
+}
+
+# sender-owned directed GPU P2P buffer and timeline semaphore handles
+pub rec P2PSendLink {
+    attempted:    u1;
+    ready:        u1;
+    buf_bytes:    usize;
+    src_buf:      I.ExternalBuffer;
+    ready_sem:    I.ExternalSemaphore;
+    imp_done_sem: I.ExternalSemaphore;
+    sem_val:      u64;
+    quarantined:  u1;
+}
+
+# receiver-owned directed GPU P2P buffer and timeline semaphore handles
+pub rec P2PRecvLink {
+    attempted:     u1;
+    ready:         u1;
+    buf_bytes:     usize;
+    dst_imp_buf:   I.ExternalBuffer;
+    done_sem:      I.ExternalSemaphore;
+    imp_ready_sem: I.ExternalSemaphore;
+    sem_val:       u64;
+    quarantined:   u1;
+}
+
+# coordination callbacks injected into rank-local GPU executors
+# ---
+# ctx:         opaque coordinator state pointer passed to each callback
+# check_fault: returns ok while healthy, or a fatal error to abort semaphore waits
+# barrier:     synchronizes all ranks; nonzero second arg latches writes_started
+# mark_writes: records that receiver destination writes are about to begin
+pub rec CoordOps {
+    ctx:         ptr;
+    check_fault: fun(ptr) D.Error;
+    barrier:     fun(ptr, u1, clock.Instant) D.Error;
+    mark_writes: fun(ptr);
+}
+
+# validated contiguous tensor metadata used by preflight and executors
+pub rec TensorDesc {
+    dtype: B.DType;
+    first: usize;
+    last:  usize;
+    bytes: usize;
+}
+
+# round value up to a multiple of align, returning zero on usize overflow
+# ---
+# value: byte or element count to align
+# align: alignment factor (values <= 1 leave value unchanged)
+# ret:   aligned value, or zero when alignment overflows usize
+pub fun align_up(value: usize, align: usize) usize {
+    if (align <= 1) { ret value; }
+    val rem: usize = value % align;
+    if (rem == 0)                          { ret value; }
+    if (value > MAX_USIZE - (align - rem)) { ret 0; }
+    ret value + (align - rem);
+}
+
+# number of 8-byte words needed to store bytes
+# ---
+# bytes: byte count
+# ret:   ceil(bytes / 8)
+pub fun bytes_to_words(bytes: usize) usize {
+    ret bytes / 8 + ((bytes & 7) != 0)::usize;
+}
+
+# check the fields of the resolved Group, including callbacks added after SMLL 0.25
+# ---
+# g:   non-nil destination group
+# ret: one when every field is in its empty state
+pub fun group_is_empty(g: *D.Group) u1 {
+    $each field in $fields(D.Group) {
+        $if (field.type == D.Error) {
+            if (!sel g.[field].ok) { ret 0; }
+        }
+        $or ($is_integer(field.type)) {
+            if (g.[field] != 0) { ret 0; }
+        }
+        $or {
+            if (g.[field] != nil) { ret 0; }
+        }
+    }
+    ret 1;
+}
+
+# close a valid POSIX file descriptor and reset the slot to -1
+# ---
+# fd: pointer to a file descriptor, safe on nil or negative values
+pub fun close_fd(fd: *i32) {
+    if (fd != nil && @fd >= 0) {
+        os.close((@fd)::usize);
+        @fd = -1;
+    }
+}
+
+# check whether the current monotonic instant is strictly before deadline
+# ---
+# deadline: target monotonic instant
+# ret:      DEADLINE_OK, DEADLINE_EXPIRED, or DEADLINE_CLOCK_ERR
+pub fun check_deadline(deadline: clock.Instant) u8 {
+    val now: clock.InstantClock = clock.instant();
+    if (sel now.err)                                                      { ret DEADLINE_CLOCK_ERR; }
+    if (now.ok.sec < 0 || now.ok.nsec < 0 || now.ok.nsec >= NSEC_PER_SEC) { ret DEADLINE_CLOCK_ERR; }
+    if (!clock.instant_before(now.ok, deadline))                          { ret DEADLINE_EXPIRED; }
+    ret DEADLINE_OK;
+}
+
+# compute the next bounded wait slice in nanoseconds before deadline
+# ---
+# deadline: target monotonic instant
+# out_ns:   receives a value in 1..=WAIT_SLICE_NS when DEADLINE_OK is returned
+# ret:      DEADLINE_OK, DEADLINE_EXPIRED, or DEADLINE_CLOCK_ERR
+pub fun remaining_wait_ns(deadline: clock.Instant, out_ns: *u64) u8 {
+    val now: clock.InstantClock = clock.instant();
+    if (sel now.err)                                                      { ret DEADLINE_CLOCK_ERR; }
+    if (now.ok.sec < 0 || now.ok.nsec < 0 || now.ok.nsec >= NSEC_PER_SEC) { ret DEADLINE_CLOCK_ERR; }
+    if (!clock.instant_before(now.ok, deadline))                          { ret DEADLINE_EXPIRED; }
+
+    var dsec:  i64 = deadline.sec - now.ok.sec;
+    var dnsec: i64 = deadline.nsec - now.ok.nsec;
+    if (dnsec < 0) {
+        dsec  = dsec - 1;
+        dnsec = dnsec + NSEC_PER_SEC;
+    }
+    if (dsec < 0 || (dsec == 0 && dnsec <= 0)) { ret DEADLINE_EXPIRED; }
+    if (dsec > 0 || dnsec::u64 > WAIT_SLICE_NS) {
+        @out_ns = WAIT_SLICE_NS;
+    }
+    or {
+        @out_ns = dnsec::u64;
+    }
+    ret DEADLINE_OK;
+}
+
+# check whether dev supports opaque-FD external buffer and timeline semaphore interop
+# ---
+# dev:          backend device to inspect
+# sb_align_out: receives the effective storage buffer offset alignment on success
+# ret:          one when exportable, zero otherwise
+pub fun device_is_exportable(dev: *B.Device, sb_align_out: *usize) u1 {
+    val info: I.Info = I.info(dev);
+    if (!info.exportable || !info.external_memory_fd || !info.external_semaphore_fd || !info.timeline_semaphore) {
+        ret 0;
+    }
+    if (!info.buffer_exportable || !info.buffer_importable ||
+        !info.semaphore_timeline_exportable || !info.semaphore_timeline_importable) {
+        ret 0;
+    }
+    val resolved: *Dev.Device = Dev.resolve_device(dev);
+    var sb:       usize       = MIN_SB_ALIGN;
+    if (resolved != nil && resolved.limits.minStorageBufferOffsetAlignment::usize > sb) {
+        sb = resolved.limits.minStorageBufferOffsetAlignment::usize;
+    }
+    if (sb_align_out != nil) { @sb_align_out = sb; }
+    ret 1;
+}
+
+# capture exportability, alignment, UUIDs, and diagnostic PCI metadata for dev
+# ---
+# dev: backend device to inspect
+# ret: PeerIdentity snapshot by value
+pub fun capture_identity(dev: *B.Device) PeerIdentity {
+    val info: I.Info = I.info(dev);
+    var sb:   usize  = MIN_SB_ALIGN;
+    val exp:  u1     = device_is_exportable(dev, ?sb);
+    ret PeerIdentity{
+        exportable:   exp,
+        sb_align:     sb,
+        device_uuid:  info.device_uuid,
+        driver_uuid:  info.driver_uuid,
+        pci_bus_info: info.pci_bus_info,
+        pci_domain:   info.pci_domain,
+        pci_bus:      info.pci_bus,
+        pci_device:   info.pci_device,
+        pci_function: info.pci_function
+    };
+}
+
+# opaque-FD imports require both identities to be exportable with matching non-zero device and driver UUIDs.
+# pci_* fields are diagnostic only and are never compared here.
+# ---
+# a:   first peer identity
+# b:   second peer identity
+# ret: one when compatible for opaque-FD interop, zero otherwise
+pub fun identity_compatible(a: *PeerIdentity, b: *PeerIdentity) u1 {
+    if (a == nil || b == nil)                   { ret 0; }
+    if (a.exportable == 0 || b.exportable == 0) { ret 0; }
+    val size: usize = vk.UUID_SIZE::usize;
+    ret !memory.raw_is_zero(?a.device_uuid[0], size) &&
+        !memory.raw_is_zero(?a.driver_uuid[0], size) &&
+        memory.raw_equal(?a.device_uuid[0], ?b.device_uuid[0], size) &&
+        memory.raw_equal(?a.driver_uuid[0], ?b.driver_uuid[0], size);
+}
+
+# release imported GPU collective handles held by one rank
+# ---
+# g:     rank GPU state holding imported handles
+# world: rank count sizing per-peer arrays
+# dev:   device owning the imported handles
+pub fun destroy_rank_imports(g: *RankGpu, world: usize, dev: *B.Device) {
+    if (g == nil || dev == nil) { ret; }
+    if (g.imp_comm_buf != nil) {
+        var k: usize = 0;
+        for (k < world) {
+            if (g.imp_comm_buf[k].alloc != nil && !g.imp_comm_buf[k].quarantined) {
+                I.free_external_buffer(dev, ?g.imp_comm_buf[k]);
+            }
+            k = k + 1;
+        }
+    }
+    if (g.imp_ready_sem != nil) {
+        var k: usize = 0;
+        for (k < world) {
+            if (g.imp_ready_sem[k].semaphore != nil) { I.destroy_semaphore(dev, ?g.imp_ready_sem[k]); }
+            k = k + 1;
+        }
+    }
+    if (g.imp_done_sem != nil) {
+        var k: usize = 0;
+        for (k < world) {
+            if (g.imp_done_sem[k].semaphore != nil) { I.destroy_semaphore(dev, ?g.imp_done_sem[k]); }
+            k = k + 1;
+        }
+    }
+    if (g.imp_ring_buf.alloc != nil && !g.imp_ring_buf.quarantined) { I.free_external_buffer(dev, ?g.imp_ring_buf); }
+    if (g.imp_ring_ready.semaphore != nil)                          { I.destroy_semaphore(dev, ?g.imp_ring_ready); }
+    if (g.imp_ring_done.semaphore != nil)                           { I.destroy_semaphore(dev, ?g.imp_ring_done); }
+}
+
+# release local and imported GPU collective handles and host arrays owned by one rank
+# ---
+# g:     rank GPU state to tear down and zero
+# alloc: allocator owning per-peer host arrays
+# world: rank count sizing per-peer arrays
+# dev:   device owning the Vulkan handles
+pub fun destroy_rank_gpu(g: *RankGpu, alloc: *A.Allocator, world: usize, dev: *B.Device) {
+    if (g == nil) { ret; }
+    destroy_rank_imports(g, world, dev);
+
+    if (dev != nil) {
+        if (g.ready_sem != nil) {
+            var p: usize = 0;
+            for (p < world) {
+                if (g.ready_sem[p].semaphore != nil) { I.destroy_semaphore(dev, ?g.ready_sem[p]); }
+                p = p + 1;
+            }
+        }
+        if (g.done_sem != nil) {
+            var p: usize = 0;
+            for (p < world) {
+                if (g.done_sem[p].semaphore != nil) { I.destroy_semaphore(dev, ?g.done_sem[p]); }
+                p = p + 1;
+            }
+        }
+        if (g.ring_ready_sem.semaphore != nil)                        { I.destroy_semaphore(dev, ?g.ring_ready_sem); }
+        if (g.ring_done_sem.semaphore != nil)                         { I.destroy_semaphore(dev, ?g.ring_done_sem); }
+        if (g.comm_buf.alloc != nil && !g.comm_buf.quarantined)       { I.free_external_buffer(dev, ?g.comm_buf); }
+        if (g.acc_buf.alloc != nil && !g.acc_buf.quarantined)         { I.free_external_buffer(dev, ?g.acc_buf); }
+        if (g.reduced_buf.alloc != nil && !g.reduced_buf.quarantined) { I.free_external_buffer(dev, ?g.reduced_buf); }
+        if (g.ring_buf.alloc != nil && !g.ring_buf.quarantined)       { I.free_external_buffer(dev, ?g.ring_buf); }
+        if (g.pipe.ready != 0)                                        { PP.destroy(?g.pipe, dev); }
+    }
+
+    if (alloc != nil) {
+        if (g.ready_sem != nil)     { A.deallocate[I.ExternalSemaphore](alloc, g.ready_sem, world); }
+        if (g.done_sem != nil)      { A.deallocate[I.ExternalSemaphore](alloc, g.done_sem, world); }
+        if (g.imp_comm_buf != nil)  { A.deallocate[I.ExternalBuffer](alloc, g.imp_comm_buf, world); }
+        if (g.imp_ready_sem != nil) { A.deallocate[I.ExternalSemaphore](alloc, g.imp_ready_sem, world); }
+        if (g.imp_done_sem != nil)  { A.deallocate[I.ExternalSemaphore](alloc, g.imp_done_sem, world); }
+        if (g.coll_send_val != nil) { A.deallocate[u64](alloc, g.coll_send_val, world); }
+        if (g.coll_recv_val != nil) { A.deallocate[u64](alloc, g.coll_recv_val, world); }
+    }
+    @g = RankGpu{};
+}
+
+# create local exportable buffers, semaphores, and compute pipeline for one rank
+# ---
+# g:           destination rank GPU record
+# alloc:       allocator owning per-peer host arrays and pipeline descriptor handles
+# world:       total rank count
+# rank:        local rank index in 0..world
+# chunk_bytes: aligned transfer chunk byte size
+# device:      open exportable backend device
+# sb_align:    storage buffer offset alignment for per-peer comm_buf shards
+# ret:         one on success, zero on failure (g cleaned up and zeroed)
+pub fun init_local_gpu(g: *RankGpu, alloc: *A.Allocator, world: usize, rank: usize,
+    chunk_bytes: usize, device: *B.Device, sb_align: usize) u1 {
+    if (g == nil || alloc == nil || device == nil || world == 0 || rank >= world || chunk_bytes == 0) {
+        ret 0;
+    }
+    val stride: usize = align_up(chunk_bytes, sb_align);
+    if (stride == 0 || world > MAX_USIZE / stride) { ret 0; }
+    val comm_size: usize = stride * world;
+    if (chunk_bytes > MAX_USIZE / 2) { ret 0; }
+    var acc_size: usize = chunk_bytes * 2;
+    if (acc_size < 16) { acc_size = 16; }
+
+    g.slot_stride = stride;
+    if (!PP.init(?g.pipe, device, alloc, world)) { ret 0; }
+    if (!I.alloc_exportable(device, comm_size, 0, 0, ?g.comm_buf)) {
+        destroy_rank_gpu(g, alloc, world, device);
+        ret 0;
+    }
+    if (!I.alloc_exportable(device, acc_size, 0, 0, ?g.acc_buf)) {
+        destroy_rank_gpu(g, alloc, world, device);
+        ret 0;
+    }
+    if (!I.alloc_exportable(device, stride, 0, 0, ?g.reduced_buf)) {
+        destroy_rank_gpu(g, alloc, world, device);
+        ret 0;
+    }
+    if (!I.alloc_exportable(device, chunk_bytes, 0, 0, ?g.ring_buf)) {
+        destroy_rank_gpu(g, alloc, world, device);
+        ret 0;
+    }
+
+    if (world > 1) {
+        val rs: res[*I.ExternalSemaphore, A.Error] = A.zallocate[I.ExternalSemaphore](alloc, world);
+        if (sel rs.err) {
+            destroy_rank_gpu(g, alloc, world, device);
+            ret 0;
+        }
+        g.ready_sem = rs.ok;
+        val ds: res[*I.ExternalSemaphore, A.Error] = A.zallocate[I.ExternalSemaphore](alloc, world);
+        if (sel ds.err) {
+            destroy_rank_gpu(g, alloc, world, device);
+            ret 0;
+        }
+        g.done_sem = ds.ok;
+        val ic: res[*I.ExternalBuffer, A.Error] = A.zallocate[I.ExternalBuffer](alloc, world);
+        if (sel ic.err) {
+            destroy_rank_gpu(g, alloc, world, device);
+            ret 0;
+        }
+        g.imp_comm_buf = ic.ok;
+        val ir: res[*I.ExternalSemaphore, A.Error] = A.zallocate[I.ExternalSemaphore](alloc, world);
+        if (sel ir.err) {
+            destroy_rank_gpu(g, alloc, world, device);
+            ret 0;
+        }
+        g.imp_ready_sem = ir.ok;
+        val id: res[*I.ExternalSemaphore, A.Error] = A.zallocate[I.ExternalSemaphore](alloc, world);
+        if (sel id.err) {
+            destroy_rank_gpu(g, alloc, world, device);
+            ret 0;
+        }
+        g.imp_done_sem = id.ok;
+        val sv: res[*u64, A.Error] = A.zallocate[u64](alloc, world);
+        if (sel sv.err) {
+            destroy_rank_gpu(g, alloc, world, device);
+            ret 0;
+        }
+        g.coll_send_val = sv.ok;
+        val rv: res[*u64, A.Error] = A.zallocate[u64](alloc, world);
+        if (sel rv.err) {
+            destroy_rank_gpu(g, alloc, world, device);
+            ret 0;
+        }
+        g.coll_recv_val = rv.ok;
+
+        var p: usize = 0;
+        for (p < world) {
+            g.coll_send_val[p] = 1;
+            g.coll_recv_val[p] = 1;
+            if (p != rank) {
+                if (!I.create_exportable_semaphore(device, 1, 0, ?g.ready_sem[p]) ||
+                    !I.create_exportable_semaphore(device, 1, 0, ?g.done_sem[p])) {
+                    destroy_rank_gpu(g, alloc, world, device);
+                    ret 0;
+                }
+            }
+            p = p + 1;
+        }
+        if (!I.create_exportable_semaphore(device, 1, 0, ?g.ring_ready_sem) ||
+            !I.create_exportable_semaphore(device, 1, 0, ?g.ring_done_sem)) {
+            destroy_rank_gpu(g, alloc, world, device);
+            ret 0;
+        }
+    }
+
+    g.ring_send_val = 1;
+    g.ring_recv_val = 1;
+    g.local_ready   = 1;
+    ret 1;
+}
+
+# quarantine bitmask flags for quarantine_rank_comm
+pub val Q_COMM_OUT: u8 = 1;
+pub val Q_RING_OUT: u8 = 2;
+pub val Q_RING_IN:  u8 = 4;
+
+# quarantine any in-flight collective or ring external buffers owned by one rank
+pub fun quarantine_rank_comm(dev: *B.Device, g: *RankGpu, w: usize, flags: u8, comm_in_mask: *u1) {
+    if ((flags & Q_COMM_OUT) != 0 && !g.comm_quarantined) {
+        g.comm_quarantined = 1;
+        I.quarantine_external(dev, ?g.comm_buf, nil, 0);
+    }
+    if (comm_in_mask != nil && g.imp_comm_buf != nil) {
+        var k: usize = 0;
+        for (k < w) {
+            if (comm_in_mask[k] != 0) {
+                I.quarantine_external(dev, ?g.imp_comm_buf[k], nil, 0);
+            }
+            k = k + 1;
+        }
+    }
+    if ((flags & Q_RING_OUT) != 0 && !g.ring_quarantined) {
+        g.ring_quarantined = 1;
+        I.quarantine_external(dev, ?g.ring_buf, nil, 0);
+    }
+    if ((flags & Q_RING_IN) != 0) {
+        I.quarantine_external(dev, ?g.imp_ring_buf, nil, 0);
+    }
+}
+
+# destroy sender-owned P2P GPU handles and zero link
+# ---
+# link: sender link state to tear down
+# dev:  sender backend device owning the handles
+pub fun destroy_p2p_send(link: *P2PSendLink, dev: *B.Device) {
+    if (link == nil) { ret; }
+    if (dev != nil) {
+        if (link.src_buf.alloc != nil && !link.src_buf.quarantined) { I.free_external_buffer(dev, ?link.src_buf); }
+        if (link.ready_sem.semaphore != nil)                        { I.destroy_semaphore(dev, ?link.ready_sem); }
+        if (link.imp_done_sem.semaphore != nil)                     { I.destroy_semaphore(dev, ?link.imp_done_sem); }
+    }
+    @link = P2PSendLink{};
+}
+
+# destroy receiver-owned P2P GPU handles and zero link
+# ---
+# link: receiver link state to tear down
+# dev:  receiver backend device owning the handles
+pub fun destroy_p2p_recv(link: *P2PRecvLink, dev: *B.Device) {
+    if (link == nil) { ret; }
+    if (dev != nil) {
+        if (link.dst_imp_buf.alloc != nil && !link.dst_imp_buf.quarantined) { I.free_external_buffer(dev, ?link.dst_imp_buf); }
+        if (link.imp_ready_sem.semaphore != nil)                            { I.destroy_semaphore(dev, ?link.imp_ready_sem); }
+        if (link.done_sem.semaphore != nil)                                 { I.destroy_semaphore(dev, ?link.done_sem); }
+    }
+    @link = P2PRecvLink{};
+}
+
+# quarantine sender-owned P2P external buffer after an unproven handoff or teardown
+# ---
+# link: sender link state
+# dev:  sender backend device owning src_buf
+pub fun quarantine_p2p_send(link: *P2PSendLink, dev: *B.Device) {
+    if (link == nil || dev == nil || link.quarantined != 0) { ret; }
+    link.quarantined = 1;
+    if (link.src_buf.alloc != nil && !link.src_buf.quarantined) {
+        I.quarantine_external(dev, ?link.src_buf, nil, 0);
+    }
+}
+
+# quarantine receiver-owned P2P external buffer after an unproven handoff or teardown
+# ---
+# link: receiver link state
+# dev:  receiver backend device owning dst_imp_buf
+pub fun quarantine_p2p_recv(link: *P2PRecvLink, dev: *B.Device) {
+    if (link == nil || dev == nil || link.quarantined != 0) { ret; }
+    link.quarantined = 1;
+    if (link.dst_imp_buf.alloc != nil && !link.dst_imp_buf.quarantined) {
+        I.quarantine_external(dev, ?link.dst_imp_buf, nil, 0);
+    }
+}
+
+# validate a tensor descriptor and compute its backing element span and byte length
+# ---
+# x:      tensor to inspect
+# device: expected owning device
+# out:    receives validated TensorDesc on ok
+# ret:    ok on success, device on device mismatch, or shape on invalid backing/layout
+pub fun check_tensor_desc(x: *T.Tensor, device: *B.Device, out: *TensorDesc) D.Error {
+    if (x.store == nil || x.store.buffer == nil || x.store.root == nil || x.store.root.store == nil) {
+        ret D.Error.shape{};
+    }
+    if (x.store.released != 0 || x.store.unloaded != 0 ||
+        x.store.root.store.released != 0 || x.store.root.store.unloaded != 0) {
+        ret D.Error.shape{};
+    }
+    val buf: *B.Buffer = x.store.buffer;
+    if (buf.device != device)                               { ret D.Error.device{}; }
+    if (x.rank > T.MAX_RANK)                                { ret D.Error.shape{}; }
+    if (x.rank != 0 && (x.dims == nil || x.strides == nil)) { ret D.Error.shape{}; }
+
+    val elem_size: usize = B.size(buf.dtype);
+    if (elem_size == 0) { ret D.Error.shape{}; }
+
+    var prod: usize = 1;
+    var span: usize = 0;
+    var i:    usize = 0;
+    for (i < x.rank) {
+        val d: usize = x.dims[i];
+        if (d == 0 || prod > MAX_USIZE / d) { ret D.Error.shape{}; }
+        prod = prod * d;
+        val step: usize = d - 1;
+        val st:   usize = x.strides[i];
+        if (step != 0 && st > MAX_USIZE / step) { ret D.Error.shape{}; }
+        val term: usize = step * st;
+        if (term > MAX_USIZE - span) { ret D.Error.shape{}; }
+        span = span + term;
+        i    = i + 1;
+    }
+
+    if (prod == 0 || prod != x.count || span > MAX_USIZE - x.offset) { ret D.Error.shape{}; }
+    val last:  usize = x.offset + span;
+    var bytes: usize;
+    if (!memory.range_scaled(x.count, elem_size, ?bytes)) { ret D.Error.shape{}; }
+    if (last >= buf.bytes / elem_size)                    { ret D.Error.shape{}; }
+
+    @out = TensorDesc{dtype: buf.dtype, first: x.offset, last: last, bytes: bytes};
+    ret D.Error.ok{};
+}
+
+# convert a smll.dist ReduceOp tag into the numeric p2p_reduce opcode
+pub fun reduce_op_code(op: D.ReduceOp) u8 {
+    if (sel op.mean) { ret PM.OP_MEAN::u8; }
+    if (sel op.min)  { ret PM.OP_MIN::u8; }
+    if (sel op.max)  { ret PM.OP_MAX::u8; }
+    ret PM.OP_SUM::u8;
+}
+
+# whether dtype supports arithmetic reductions (all dtypes except int8 and uint8)
+pub fun is_arith_dtype(dtype: B.DType) u1 {
+    ret !(sel dtype.int8 || sel dtype.uint8);
+}
+
+# validate local collective tensor arguments before entering coordination
+pub fun preflight_local(op: u8, rank: usize, world: usize, root: usize,
+    src: *T.Tensor, dst: *T.Tensor, device: *B.Device,
+    src_desc: *TensorDesc, dst_desc: *TensorDesc, per_rank_count: *usize) D.Error {
+    if (world == 0 || (op == OP_BROADCAST && root >= world)) { ret D.Error.configuration{}; }
+    val needs_src: u1 = op != OP_BROADCAST || rank == root;
+    if ((needs_src != 0 && src == nil) || dst == nil) { ret D.Error.configuration{}; }
+
+    if (needs_src != 0) {
+        val src_err: D.Error = check_tensor_desc(src, device, src_desc);
+        if (!sel src_err.ok) { ret src_err; }
+    }
+    val dst_err: D.Error = check_tensor_desc(dst, device, dst_desc);
+    if (!sel dst_err.ok) { ret dst_err; }
+    if (needs_src == 0)  { @src_desc = @dst_desc; }
+
+    if (op == OP_ALL_REDUCE || op == OP_REDUCE_SCATTER) {
+        if (!is_arith_dtype(dst_desc.dtype) || (needs_src != 0 && !is_arith_dtype(src_desc.dtype))) {
+            ret D.Error.dtype{};
+        }
+    }
+    if (needs_src != 0 && !B.same(src_desc.dtype, dst_desc.dtype)) {
+        ret D.Error.dtype{};
+    }
+
+    if (needs_src != 0) {
+        val src_buf: *B.Buffer = src.store.buffer;
+        val dst_buf: *B.Buffer = dst.store.buffer;
+        if (src_buf != dst_buf) {
+            if (src_buf.mapped != nil && dst_buf.mapped != nil &&
+                memory.ranges_overlap(src_buf.mapped::*u8, src_buf.bytes, dst_buf.mapped::*u8, dst_buf.bytes)) {
+                ret D.Error.alias{};
+            }
+        }
+        or (op == OP_ALL_GATHER || op == OP_REDUCE_SCATTER) {
+            ret D.Error.alias{};
+        }
+        or {
+            val exact_in_place: u1 = src.offset == 0 && dst.offset == 0 && src.count == dst.count &&
+                T.dense(src) && T.dense(dst);
+            if (!exact_in_place) {
+                val same_span: u1 = src.offset == dst.offset && src.count == dst.count;
+                val overlaps:  u1 = src_desc.first <= dst_desc.last && dst_desc.first <= src_desc.last;
+                if (overlaps && !same_span) { ret D.Error.alias{}; }
+            }
+        }
+    }
+
+    val dst_root: *T.Storage = dst.store.root.store;
+    if (dst_root.owner == nil || dst_root.slot == nil || dst_root.binding != nil) {
+        ret D.Error.shape{};
+    }
+    if (needs_src != 0 && (!T.dense(src) || src_desc.bytes > src.store.buffer.bytes)) { ret D.Error.shape{}; }
+    if (!T.dense(dst) || dst_desc.bytes > dst.store.buffer.bytes)                     { ret D.Error.shape{}; }
+    if ((needs_src != 0 && src_desc.bytes > MAX_USIZE - 7) || dst_desc.bytes > MAX_USIZE - 7) {
+        ret D.Error.shape{};
+    }
+
+    if (op == OP_ALL_REDUCE || op == OP_BROADCAST) {
+        if (needs_src != 0 && src.count != dst.count) { ret D.Error.shape{}; }
+        @per_rank_count = dst.count;
+    }
+    or (op == OP_ALL_GATHER) {
+        if (src.count > MAX_USIZE / world || src.count * world != dst.count) { ret D.Error.shape{}; }
+        @per_rank_count = src.count;
+    }
+    or {
+        if (dst.count > MAX_USIZE / world || dst.count * world != src.count) { ret D.Error.shape{}; }
+        @per_rank_count = dst.count;
+    }
+    ret D.Error.ok{};
+}
+
+# validate a point-to-point send source tensor
+pub fun preflight_p2p_src(src: *T.Tensor, device: *B.Device, out_desc: *TensorDesc) D.Error {
+    if (src == nil) { ret D.Error.configuration{}; }
+    val desc_err: D.Error = check_tensor_desc(src, device, out_desc);
+    if (!sel desc_err.ok) { ret desc_err; }
+    if (!T.dense(src) || out_desc.bytes > src.store.buffer.bytes || out_desc.bytes > MAX_USIZE - 7) {
+        ret D.Error.shape{};
+    }
+    ret D.Error.ok{};
+}
+
+# validate a point-to-point receive destination tensor
+pub fun preflight_p2p_dst(dst: *T.Tensor, device: *B.Device, out_desc: *TensorDesc) D.Error {
+    val src_err: D.Error = preflight_p2p_src(dst, device, out_desc);
+    if (!sel src_err.ok) { ret src_err; }
+    val dst_root: *T.Storage = dst.store.root.store;
+    if (dst_root.owner == nil || dst_root.slot == nil || dst_root.binding != nil) {
+        ret D.Error.shape{};
+    }
+    ret D.Error.ok{};
+}
+
+# mark dst storage, its root, and all severed views unloaded after a fault during writes
+pub fun mark_unusable(dst: *T.Tensor) {
+    if (dst == nil || dst.store == nil) { ret; }
+    dst.store.unloaded = 1;
+    if (dst.store.root == nil || dst.store.root.store == nil) { ret; }
+    val root_s: *T.Storage = dst.store.root.store;
+    root_s.unloaded = 1;
+    var cur: *T.Storage = root_s.severed;
+    for (cur != nil) {
+        cur.unloaded = 1;
+        cur          = cur.severed;
+    }
+}
+
+# increment the version counter on s and its root storage when distinct
+pub fun bump_storage_version(s: *T.Storage) {
+    if (s == nil) { ret; }
+    s.version = s.version + 1;
+    if (s.root != nil && s.root.store != nil && s.root.store != s) {
+        s.root.store.version = s.root.store.version + 1;
+    }
+}
+
+# compute aligned shard start and element count for shard p of count elements in all_reduce
+pub fun shard_range_balanced(count: usize, world: usize, elem_size: usize, p: usize,
+    out_start: *usize, out_len: *usize) {
+    var elem_align: usize = 1;
+    if (elem_size == 2) { elem_align = 2; }
+    val units: usize = (count + elem_align - 1) / elem_align;
+    if (count < world || units < world) {
+        if (p == 0) {
+            @out_start = 0;
+            @out_len   = count;
+        }
+        or {
+            @out_start = count;
+            @out_len   = 0;
+        }
+        ret;
+    }
+
+    val base:    usize = units / world;
+    val rem:     usize = units % world;
+    var u_start: usize = 0;
+    if (p < rem) { u_start = p * (base + 1); }
+    or           { u_start = rem * (base + 1) + (p - rem) * base; }
+    var u_len: usize = base;
+    if (p < rem) { u_len = base + 1; }
+
+    val start: usize = u_start * elem_align;
+    var len:   usize = u_len * elem_align;
+    if (start >= count) {
+        @out_start = count;
+        @out_len   = 0;
+        ret;
+    }
+    if (len > count - start) { len = count - start; }
+    @out_start = start;
+    @out_len   = len;
+}
+
+# wait on a peer timeline semaphore in bounded slices until deadline or coordinator fault
+pub fun wait_peer_sem(ops: *CoordOps, dev: *B.Device, sem: *I.ExternalSemaphore,
+    value: u64, deadline: clock.Instant) D.Error {
+    for {
+        if (ops != nil && ops.check_fault != nil) {
+            val ferr: D.Error = ops.check_fault(ops.ctx);
+            if (!sel ferr.ok) { ret ferr; }
+        }
+
+        var slice_ns: u64 = 0;
+        val st:       u8  = remaining_wait_ns(deadline, ?slice_ns);
+        if (st == DEADLINE_EXPIRED)   { ret D.Error.timeout{}; }
+        if (st == DEADLINE_CLOCK_ERR) { ret D.Error.backend{}; }
+
+        if (I.wait_semaphore(dev, sem, value, slice_ns)) {
+            ret D.Error.ok{};
+        }
+    }
+}
+
+# execute one ring hop sending send_bytes from dst/reduced_buf to next and receiving recv_bytes into dst
+pub fun exec_ring_hop(
+    ops: *CoordOps,
+    dev: *B.Device,
+    rg: *RankGpu,
+    dst: *T.Tensor,
+    send_from_reduced: u1,
+    send_off: usize,
+    send_bytes: usize,
+    recv_off: usize,
+    recv_bytes: usize,
+    deadline: clock.Instant,
+    ring_out_inflight: *u1,
+    ring_in_inflight: *u1) D.Error {
+    val d: *Dev.Device = Dev.resolve_device(dev);
+    if (d == nil) { ret D.Error.backend{}; }
+
+    val sv:           u64   = rg.ring_send_val;
+    val rv:           u64   = rg.ring_recv_val;
+    val send_aligned: usize = align_up(send_bytes, 4);
+    val recv_aligned: usize = align_up(recv_bytes, 4);
+
+    if (send_bytes > 0) {
+        var ok_cp: u1 = 0;
+        if (send_from_reduced != 0) {
+            ok_cp = I.copy_external_to_external(dev, ?rg.ring_buf, 0, ?rg.reduced_buf, 0, send_bytes);
+        }
+        or {
+            ok_cp = I.copy_to_external(dev, ?rg.ring_buf, 0, dst.store.buffer, send_off, send_bytes);
+        }
+        if (!ok_cp || !I.release_external_buffer(dev, ?rg.ring_buf, 0, send_aligned, ?rg.ring_ready_sem, sv, 1)) {
+            ret D.Error.backend{};
+        }
+        @ring_out_inflight = 1;
+    }
+
+    if (recv_bytes > 0) {
+        val werr: D.Error = wait_peer_sem(ops, dev, ?rg.imp_ring_ready, rv, deadline);
+        if (!sel werr.ok) { ret werr; }
+        if (!I.acquire_external_buffer(dev, ?rg.imp_ring_buf, 0, recv_aligned, ?rg.imp_ring_ready, rv, 1)) {
+            ret D.Error.backend{};
+        }
+        @ring_in_inflight = 1;
+        if (!I.copy_from_external(dev, ?rg.imp_ring_buf, 0, dst.store.buffer, recv_off, recv_bytes)) {
+            ret D.Error.backend{};
+        }
+        if (!I.release_external_buffer(dev, ?rg.imp_ring_buf, 0, recv_aligned, ?rg.ring_done_sem, rv, 1)) {
+            ret D.Error.backend{};
+        }
+        @ring_in_inflight = 0;
+        rg.ring_recv_val  = rv + 1;
+    }
+
+    if (send_bytes > 0) {
+        val werr: D.Error = wait_peer_sem(ops, dev, ?rg.imp_ring_done, sv, deadline);
+        if (!sel werr.ok) { ret werr; }
+        if (!I.acquire_external_buffer(dev, ?rg.ring_buf, 0, send_aligned, ?rg.imp_ring_done, sv, 1)) {
+            ret D.Error.backend{};
+        }
+        @ring_out_inflight = 0;
+        rg.ring_send_val   = sv + 1;
+    }
+
+    ret D.Error.ok{};
+}
+
+# execute GPU all_reduce or reduce_scatter for one rank
+pub fun exec_gpu_reduce(
+    ops: *CoordOps,
+    alloc: *A.Allocator,
+    dev: *B.Device,
+    rg: *RankGpu,
+    rank: usize,
+    w: usize,
+    chunk_bytes: usize,
+    slot_stride: usize,
+    src: *T.Tensor,
+    dst: *T.Tensor,
+    op: u8,
+    rop: u8,
+    dtype: B.DType,
+    per_count: usize,
+    deadline: clock.Instant) D.Error {
+    if (ops == nil || ops.barrier == nil || alloc == nil || dev == nil || rg == nil || w == 0) {
+        ret D.Error.configuration{};
+    }
+    val elem_size:    usize = B.size(dtype);
+    val src_base_off: usize = src.offset * elem_size;
+    val dst_base_off: usize = dst.offset * elem_size;
+    var sh_dt:        u32   = 0;
+    if (!PM.shader_dtype_code(dtype, ?sh_dt)) { ret D.Error.dtype{}; }
+
+    var chunk_elems: usize = chunk_bytes / elem_size;
+    if (elem_size == 2 && chunk_elems > 2 && (chunk_elems & 1) != 0) {
+        chunk_elems = chunk_elems - 1;
+    }
+    if (chunk_elems == 0) { ret D.Error.configuration{}; }
+
+    var comm_in_res: res[*u1, A.Error] = A.zallocate[u1](alloc, w);
+    if (sel comm_in_res.err) { ret D.Error.allocation{}; }
+    val comm_in: *u1 = comm_in_res.ok;
+    fin { A.deallocate[u1](alloc, comm_in, w); }
+
+    var comm_out_inflight: u1 = 0;
+    var ring_out_inflight: u1 = 0;
+    var ring_in_inflight:  u1 = 0;
+
+    var off: usize = 0;
+    for (off < per_count) {
+        var cur_elems: usize = per_count - off;
+        if (cur_elems > chunk_elems) { cur_elems = chunk_elems; }
+        val chunk_byte_off: usize = off * elem_size;
+
+        # compute shard boundaries for this chunk
+        var my_start:   usize = 0;
+        var my_len:     usize = 0;
+        var my_src_off: usize = 0;
+        if (op == OP_REDUCE_SCATTER) {
+            my_start   = 0;
+            my_len     = cur_elems;
+            my_src_off = (rank * per_count + off) * elem_size;
+        }
+        or {
+            shard_range_balanced(cur_elems, w, elem_size, rank, ?my_start, ?my_len);
+            my_src_off = chunk_byte_off + my_start * elem_size;
+        }
+        val my_bytes:   usize = my_len * elem_size;
+        val my_aligned: usize = align_up(my_bytes, 4);
+
+        # copy every non-empty shard into comm_buf[rank] and release peer shards
+        var p: usize = 0;
+        for (p < w) {
+            var p_start:   usize = 0;
+            var p_len:     usize = 0;
+            var p_src_off: usize = 0;
+            if (op == OP_REDUCE_SCATTER) {
+                p_start   = 0;
+                p_len     = cur_elems;
+                p_src_off = (p * per_count + off) * elem_size;
+            }
+            or {
+                shard_range_balanced(cur_elems, w, elem_size, p, ?p_start, ?p_len);
+                p_src_off = chunk_byte_off + p_start * elem_size;
+            }
+            val p_bytes:   usize = p_len * elem_size;
+            val p_aligned: usize = align_up(p_bytes, 4);
+            if (p_bytes > 0) {
+                if (!I.copy_to_external(dev, ?rg.comm_buf, p * slot_stride, src.store.buffer, src_base_off + p_src_off, p_bytes)) {
+                    quarantine_rank_comm(dev, rg, w, (comm_out_inflight::u8 * Q_COMM_OUT) | (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), comm_in);
+                    ret D.Error.backend{};
+                }
+                if (p != rank) {
+                    val sv: u64 = rg.coll_send_val[p];
+                    if (!I.release_external_buffer(dev, ?rg.comm_buf, p * slot_stride, p_aligned, ?rg.ready_sem[p], sv, 1)) {
+                        quarantine_rank_comm(dev, rg, w, (comm_out_inflight::u8 * Q_COMM_OUT) | (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), comm_in);
+                        ret D.Error.backend{};
+                    }
+                    comm_out_inflight = 1;
+                }
+            }
+            p = p + 1;
+        }
+
+        # ensure every rank copied src before any rank begins writing dst
+        val b_err: D.Error = ops.barrier(ops.ctx, 0, deadline);
+        if (!sel b_err.ok) {
+            quarantine_rank_comm(dev, rg, w, (comm_out_inflight::u8 * Q_COMM_OUT) | (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), comm_in);
+            ret b_err;
+        }
+
+        # acquire this rank's shard from every peer
+        if (my_bytes > 0) {
+            var k: usize = 0;
+            for (k < w) {
+                if (k != rank) {
+                    val rv:   u64     = rg.coll_recv_val[k];
+                    val werr: D.Error = wait_peer_sem(ops, dev, ?rg.imp_ready_sem[k], rv, deadline);
+                    if (!sel werr.ok) {
+                        quarantine_rank_comm(dev, rg, w, (comm_out_inflight::u8 * Q_COMM_OUT) | (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), comm_in);
+                        ret werr;
+                    }
+                    if (!I.acquire_external_buffer(dev, ?rg.imp_comm_buf[k], rank * slot_stride, my_aligned, ?rg.imp_ready_sem[k], rv, 1)) {
+                        quarantine_rank_comm(dev, rg, w, (comm_out_inflight::u8 * Q_COMM_OUT) | (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), comm_in);
+                        ret D.Error.backend{};
+                    }
+                    comm_in[k] = 1;
+                }
+                k = k + 1;
+            }
+
+            # run init -> fold (fixed rank order 0..world-1) -> finish
+            var k2: usize = 0;
+            for (k2 < w) {
+                var peer_ptr: *I.ExternalBuffer = ?rg.comm_buf;
+                if (k2 != rank) { peer_ptr = ?rg.imp_comm_buf[k2]; }
+                var phase: u32 = PP.PHASE_FOLD;
+                if (k2 == 0) { phase = PP.PHASE_INIT; }
+                var pc: PP.Push = PP.Push{
+                    count:           my_len::u32,
+                    op:              rop::u32,
+                    dtype:           sh_dt,
+                    phase:           phase,
+                    world:           w::u32,
+                    in_elem_offset:  0,
+                    out_elem_offset: 0
+                };
+                if (!PP.dispatch(?rg.pipe, dev, peer_ptr, rank * slot_stride, my_aligned, ?rg.acc_buf, ?rg.reduced_buf, my_aligned, ?pc)) {
+                    quarantine_rank_comm(dev, rg, w, (comm_out_inflight::u8 * Q_COMM_OUT) | (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), comm_in);
+                    ret D.Error.backend{};
+                }
+                k2 = k2 + 1;
+            }
+            var pc_fin: PP.Push = PP.Push{
+                count:           my_len::u32,
+                op:              rop::u32,
+                dtype:           sh_dt,
+                phase:           PP.PHASE_FINISH,
+                world:           w::u32,
+                in_elem_offset:  0,
+                out_elem_offset: 0
+            };
+            if (!PP.dispatch(?rg.pipe, dev, ?rg.comm_buf, rank * slot_stride, my_aligned, ?rg.acc_buf, ?rg.reduced_buf, my_aligned, ?pc_fin)) {
+                quarantine_rank_comm(dev, rg, w, (comm_out_inflight::u8 * Q_COMM_OUT) | (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), comm_in);
+                ret D.Error.backend{};
+            }
+
+            # release every peer shard back to its owner
+            k = 0;
+            for (k < w) {
+                if (k != rank) {
+                    val rv: u64 = rg.coll_recv_val[k];
+                    if (!I.release_external_buffer(dev, ?rg.imp_comm_buf[k], rank * slot_stride, my_aligned, ?rg.done_sem[k], rv, 1)) {
+                        quarantine_rank_comm(dev, rg, w, (comm_out_inflight::u8 * Q_COMM_OUT) | (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), comm_in);
+                        ret D.Error.backend{};
+                    }
+                    comm_in[k]          = 0;
+                    rg.coll_recv_val[k] = rv + 1;
+                }
+                k = k + 1;
+            }
+        }
+
+        # reclaim every shard this rank released to peers
+        p = 0;
+        for (p < w) {
+            if (p != rank) {
+                var p_start: usize = 0;
+                var p_len:   usize = 0;
+                if (op == OP_REDUCE_SCATTER) {
+                    p_len = cur_elems;
+                }
+                or {
+                    shard_range_balanced(cur_elems, w, elem_size, p, ?p_start, ?p_len);
+                }
+                val p_bytes:   usize = p_len * elem_size;
+                val p_aligned: usize = align_up(p_bytes, 4);
+                if (p_bytes > 0) {
+                    val sv:   u64     = rg.coll_send_val[p];
+                    val werr: D.Error = wait_peer_sem(ops, dev, ?rg.imp_done_sem[p], sv, deadline);
+                    if (!sel werr.ok) {
+                        quarantine_rank_comm(dev, rg, w, (comm_out_inflight::u8 * Q_COMM_OUT) | (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), comm_in);
+                        ret werr;
+                    }
+                    if (!I.acquire_external_buffer(dev, ?rg.comm_buf, p * slot_stride, p_aligned, ?rg.imp_done_sem[p], sv, 1)) {
+                        quarantine_rank_comm(dev, rg, w, (comm_out_inflight::u8 * Q_COMM_OUT) | (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), comm_in);
+                        ret D.Error.backend{};
+                    }
+                    rg.coll_send_val[p] = sv + 1;
+                }
+            }
+            p = p + 1;
+        }
+        comm_out_inflight = 0;
+
+        # mark writes_started across all ranks before writing reduced shards into dst
+        val w_err: D.Error = ops.barrier(ops.ctx, 1, deadline);
+        if (!sel w_err.ok) {
+            quarantine_rank_comm(dev, rg, w, (comm_out_inflight::u8 * Q_COMM_OUT) | (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), comm_in);
+            ret w_err;
+        }
+
+        if (op == OP_REDUCE_SCATTER) {
+            if (my_bytes > 0 && !I.copy_from_external(dev, ?rg.reduced_buf, 0, dst.store.buffer, dst_base_off + chunk_byte_off, my_bytes)) {
+                quarantine_rank_comm(dev, rg, w, (comm_out_inflight::u8 * Q_COMM_OUT) | (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), comm_in);
+                ret D.Error.backend{};
+            }
+        }
+        or {
+            if (my_bytes > 0 && !I.copy_from_external(dev, ?rg.reduced_buf, 0, dst.store.buffer, dst_base_off + my_src_off, my_bytes)) {
+                quarantine_rank_comm(dev, rg, w, (comm_out_inflight::u8 * Q_COMM_OUT) | (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), comm_in);
+                ret D.Error.backend{};
+            }
+            if (w > 1) {
+                var s: usize = 0;
+                for (s < w - 1) {
+                    val send_orig: usize = (rank + w - s) % w;
+                    val recv_orig: usize = (rank + w - s - 1) % w;
+                    var ss:        usize = 0;
+                    var sl:        usize = 0;
+                    var rs:        usize = 0;
+                    var rl:        usize = 0;
+                    shard_range_balanced(cur_elems, w, elem_size, send_orig, ?ss, ?sl);
+                    shard_range_balanced(cur_elems, w, elem_size, recv_orig, ?rs, ?rl);
+                    val hop_err: D.Error = exec_ring_hop(
+                        ops, dev, rg, dst,
+                        (s == 0)::u1,
+                        dst_base_off + chunk_byte_off + ss * elem_size,
+                        sl * elem_size,
+                        dst_base_off + chunk_byte_off + rs * elem_size,
+                        rl * elem_size,
+                        deadline,
+                        ?ring_out_inflight,
+                        ?ring_in_inflight);
+                    if (!sel hop_err.ok) {
+                        quarantine_rank_comm(dev, rg, w, (comm_out_inflight::u8 * Q_COMM_OUT) | (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), comm_in);
+                        ret hop_err;
+                    }
+                    s = s + 1;
+                }
+            }
+        }
+
+        off = off + cur_elems;
+    }
+
+    if (!B.sync(dev)) { ret D.Error.backend{}; }
+    ret D.Error.ok{};
+}
+
+# execute GPU ring all_gather for one rank (raw byte-preserving across all 7 dtypes)
+pub fun exec_gpu_all_gather(
+    ops: *CoordOps,
+    dev: *B.Device,
+    rg: *RankGpu,
+    rank: usize,
+    w: usize,
+    chunk_bytes: usize,
+    src: *T.Tensor,
+    dst: *T.Tensor,
+    dtype: B.DType,
+    per_count: usize,
+    deadline: clock.Instant) D.Error {
+    if (ops == nil || ops.barrier == nil || dev == nil || rg == nil || w == 0) {
+        ret D.Error.configuration{};
+    }
+    val elem_size:    usize = B.size(dtype);
+    val src_base_off: usize = src.offset * elem_size;
+    val dst_base_off: usize = dst.offset * elem_size;
+    val chunk_elems:  usize = chunk_bytes / elem_size;
+    if (chunk_elems == 0) { ret D.Error.configuration{}; }
+
+    val w_err: D.Error = ops.barrier(ops.ctx, 1, deadline);
+    if (!sel w_err.ok) { ret w_err; }
+
+    var ring_out_inflight: u1 = 0;
+    var ring_in_inflight:  u1 = 0;
+
+    var off: usize = 0;
+    for (off < per_count) {
+        var cur_elems: usize = per_count - off;
+        if (cur_elems > chunk_elems) { cur_elems = chunk_elems; }
+        val cbytes:  usize = cur_elems * elem_size;
+        val src_off: usize = src_base_off + off * elem_size;
+        val my_dst:  usize = dst_base_off + (rank * per_count + off) * elem_size;
+
+        if (!I.copy_to_external(dev, ?rg.ring_buf, 0, src.store.buffer, src_off, cbytes) ||
+            !I.copy_from_external(dev, ?rg.ring_buf, 0, dst.store.buffer, my_dst, cbytes)) {
+            quarantine_rank_comm(dev, rg, w, (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), nil);
+            ret D.Error.backend{};
+        }
+
+        if (w > 1) {
+            var s: usize = 0;
+            for (s < w - 1) {
+                val send_orig: usize   = (rank + w - s) % w;
+                val recv_orig: usize   = (rank + w - s - 1) % w;
+                val hop_err:   D.Error = exec_ring_hop(
+                    ops, dev, rg, dst,
+                    0,
+                    dst_base_off + (send_orig * per_count + off) * elem_size,
+                    cbytes,
+                    dst_base_off + (recv_orig * per_count + off) * elem_size,
+                    cbytes,
+                    deadline,
+                    ?ring_out_inflight,
+                    ?ring_in_inflight);
+                if (!sel hop_err.ok) {
+                    quarantine_rank_comm(dev, rg, w, (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), nil);
+                    ret hop_err;
+                }
+                s = s + 1;
+            }
+        }
+        off = off + cur_elems;
+    }
+
+    if (!B.sync(dev)) { ret D.Error.backend{}; }
+    ret D.Error.ok{};
+}
+
+# execute GPU ring broadcast starting at root (raw byte-preserving across all 7 dtypes)
+pub fun exec_gpu_broadcast(
+    ops: *CoordOps,
+    dev: *B.Device,
+    rg: *RankGpu,
+    rank: usize,
+    w: usize,
+    chunk_bytes: usize,
+    src: *T.Tensor,
+    dst: *T.Tensor,
+    root: usize,
+    total_bytes: usize,
+    deadline: clock.Instant) D.Error {
+    if (ops == nil || ops.barrier == nil || dev == nil || rg == nil || w == 0) {
+        ret D.Error.configuration{};
+    }
+    val dst_base_off: usize = dst.offset * B.size(dst.store.buffer.dtype);
+    var src_base_off: usize = 0;
+    if (rank == root) {
+        src_base_off = src.offset * B.size(src.store.buffer.dtype);
+    }
+
+    # mark writes_started across all ranks before writing dst
+    val b_err: D.Error = ops.barrier(ops.ctx, 1, deadline);
+    if (!sel b_err.ok) { ret b_err; }
+
+    var ring_out_inflight: u1 = 0;
+    var ring_in_inflight:  u1 = 0;
+
+    var off: usize = 0;
+    for (off < total_bytes) {
+        var cbytes: usize = total_bytes - off;
+        if (cbytes > chunk_bytes) { cbytes = chunk_bytes; }
+        val aligned: usize = align_up(cbytes, 4);
+
+        if (rank == root) {
+            if (!I.copy_to_external(dev, ?rg.ring_buf, 0, src.store.buffer, src_base_off + off, cbytes) ||
+                !I.copy_from_external(dev, ?rg.ring_buf, 0, dst.store.buffer, dst_base_off + off, cbytes)) {
+                quarantine_rank_comm(dev, rg, w, (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), nil);
+                ret D.Error.backend{};
+            }
+        }
+
+        if (w > 1) {
+            var s: usize = 0;
+            for (s < w - 1) {
+                val sender:   usize = (root + s) % w;
+                val receiver: usize = (root + s + 1) % w;
+                if (rank == sender) {
+                    val sv: u64 = rg.ring_send_val;
+                    if (!I.release_external_buffer(dev, ?rg.ring_buf, 0, aligned, ?rg.ring_ready_sem, sv, 1)) {
+                        quarantine_rank_comm(dev, rg, w, (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), nil);
+                        ret D.Error.backend{};
+                    }
+                    ring_out_inflight = 1;
+                    val werr: D.Error = wait_peer_sem(ops, dev, ?rg.imp_ring_done, sv, deadline);
+                    if (!sel werr.ok) {
+                        quarantine_rank_comm(dev, rg, w, (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), nil);
+                        ret werr;
+                    }
+                    if (!I.acquire_external_buffer(dev, ?rg.ring_buf, 0, aligned, ?rg.imp_ring_done, sv, 1)) {
+                        quarantine_rank_comm(dev, rg, w, (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), nil);
+                        ret D.Error.backend{};
+                    }
+                    ring_out_inflight = 0;
+                    rg.ring_send_val  = sv + 1;
+                }
+                or (rank == receiver) {
+                    val rv:   u64     = rg.ring_recv_val;
+                    val werr: D.Error = wait_peer_sem(ops, dev, ?rg.imp_ring_ready, rv, deadline);
+                    if (!sel werr.ok) {
+                        quarantine_rank_comm(dev, rg, w, (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), nil);
+                        ret werr;
+                    }
+                    if (!I.acquire_external_buffer(dev, ?rg.imp_ring_buf, 0, aligned, ?rg.imp_ring_ready, rv, 1)) {
+                        quarantine_rank_comm(dev, rg, w, (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), nil);
+                        ret D.Error.backend{};
+                    }
+                    ring_in_inflight = 1;
+                    if (!I.copy_from_external(dev, ?rg.imp_ring_buf, 0, dst.store.buffer, dst_base_off + off, cbytes)) {
+                        quarantine_rank_comm(dev, rg, w, (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), nil);
+                        ret D.Error.backend{};
+                    }
+                    if (s + 1 < w - 1 &&
+                        !I.copy_external_to_external(dev, ?rg.ring_buf, 0, ?rg.imp_ring_buf, 0, cbytes)) {
+                        quarantine_rank_comm(dev, rg, w, (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), nil);
+                        ret D.Error.backend{};
+                    }
+                    if (!I.release_external_buffer(dev, ?rg.imp_ring_buf, 0, aligned, ?rg.ring_done_sem, rv, 1)) {
+                        quarantine_rank_comm(dev, rg, w, (ring_out_inflight::u8 * Q_RING_OUT) | (ring_in_inflight::u8 * Q_RING_IN), nil);
+                        ret D.Error.backend{};
+                    }
+                    ring_in_inflight = 0;
+                    rg.ring_recv_val = rv + 1;
+                }
+                s = s + 1;
+            }
+        }
+        off = off + cbytes;
+    }
+
+    if (!B.sync(dev)) { ret D.Error.backend{}; }
+    ret D.Error.ok{};
+}
+
+# execute the sender half of a GPU P2P transfer, advancing link.sem_val after sync
+pub fun exec_gpu_p2p_send(
+    ops: *CoordOps,
+    link: *P2PSendLink,
+    dev: *B.Device,
+    tensor: *T.Tensor,
+    total_bytes: usize,
+    deadline: clock.Instant) D.Error {
+    if (link == nil || dev == nil || tensor == nil) { ret D.Error.configuration{}; }
+    if (total_bytes > 0 && link.buf_bytes == 0)     { ret D.Error.configuration{}; }
+    val base_off: usize = tensor.offset * B.size(tensor.store.buffer.dtype);
+    var inflight: u1    = 0;
+    var off:      usize = 0;
+    var v:        u64   = link.sem_val;
+
+    for (off < total_bytes) {
+        var cbytes: usize = total_bytes - off;
+        if (cbytes > link.buf_bytes) { cbytes = link.buf_bytes; }
+        val aligned: usize = align_up(cbytes, 4);
+
+        if (!I.copy_to_external(dev, ?link.src_buf, 0, tensor.store.buffer, base_off + off, cbytes) ||
+            !I.release_external_buffer(dev, ?link.src_buf, 0, aligned, ?link.ready_sem, v, 1)) {
+            if (inflight != 0) { quarantine_p2p_send(link, dev); }
+            ret D.Error.backend{};
+        }
+        inflight = 1;
+        val werr: D.Error = wait_peer_sem(ops, dev, ?link.imp_done_sem, v, deadline);
+        if (!sel werr.ok) {
+            quarantine_p2p_send(link, dev);
+            ret werr;
+        }
+        if (!I.acquire_external_buffer(dev, ?link.src_buf, 0, aligned, ?link.imp_done_sem, v, 1)) {
+            quarantine_p2p_send(link, dev);
+            ret D.Error.backend{};
+        }
+        inflight = 0;
+
+        v   = v + 1;
+        off = off + cbytes;
+    }
+
+    if (!B.sync(dev)) { ret D.Error.backend{}; }
+    link.sem_val = v;
+    ret D.Error.ok{};
+}
+
+# execute the receiver half of a GPU P2P transfer, advancing link.sem_val after sync
+pub fun exec_gpu_p2p_recv(
+    ops: *CoordOps,
+    link: *P2PRecvLink,
+    dev: *B.Device,
+    tensor: *T.Tensor,
+    total_bytes: usize,
+    deadline: clock.Instant) D.Error {
+    if (link == nil || dev == nil || tensor == nil) { ret D.Error.configuration{}; }
+    if (total_bytes > 0 && link.buf_bytes == 0)     { ret D.Error.configuration{}; }
+    val base_off: usize = tensor.offset * B.size(tensor.store.buffer.dtype);
+    var off:      usize = 0;
+    var v:        u64   = link.sem_val;
+
+    for (off < total_bytes) {
+        var cbytes: usize = total_bytes - off;
+        if (cbytes > link.buf_bytes) { cbytes = link.buf_bytes; }
+        val aligned: usize = align_up(cbytes, 4);
+
+        val werr: D.Error = wait_peer_sem(ops, dev, ?link.imp_ready_sem, v, deadline);
+        if (!sel werr.ok) { ret werr; }
+        if (!I.acquire_external_buffer(dev, ?link.dst_imp_buf, 0, aligned, ?link.imp_ready_sem, v, 1)) {
+            quarantine_p2p_recv(link, dev);
+            ret D.Error.backend{};
+        }
+        if (ops != nil && ops.mark_writes != nil) {
+            ops.mark_writes(ops.ctx);
+        }
+
+        if (!I.copy_from_external(dev, ?link.dst_imp_buf, 0, tensor.store.buffer, base_off + off, cbytes) ||
+            !I.release_external_buffer(dev, ?link.dst_imp_buf, 0, aligned, ?link.done_sem, v, 1)) {
+            quarantine_p2p_recv(link, dev);
+            ret D.Error.backend{};
+        }
+
+        v   = v + 1;
+        off = off + cbytes;
+    }
+
+    if (!B.sync(dev)) { ret D.Error.backend{}; }
+    link.sem_val = v;
+    ret D.Error.ok{};
+}

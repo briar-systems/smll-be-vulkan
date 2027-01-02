@@ -1,0 +1,1412 @@
+# local-socket multi-process bootstrap, peer authentication, mesh connect, and opaque-FD handoff
+
+use std.system.capability;
+
+$if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_FILES && capability.HAS_PROCESS && capability.HAS_THREADS && capability.HAS_ENTROPY) {
+    use B: smll.backend;
+    use D: smll.dist;
+    use I: smll_be_vk.interop;
+    use smll_be_vk.p2p;
+    use G:        smll_be_vk.p2p.gpu;
+    use E:        smll_be_vk.p2p.local.exec;
+    use IO:       smll_be_vk.p2p.local.io;
+    use W:        smll_be_vk.p2p.local.wire;
+    use A:        std.allocator;
+    use clock:    std.chrono.time;
+    use io_error: std.io.error;
+    use std.io.lifecycle;
+    use std.memory;
+    use net_local: std.net.local;
+    use net_ep:    std.net.local.endpoint;
+    use std.system.os;
+    use std.types.error.err;
+    use std.types.result.res;
+    use std.types.size.usize;
+
+    val POSIX_MODE_OWNER_RW: u32   = 0x180;
+    val TMP_DIR_CAP:         usize = 128;
+    val MAX_RAW_FD:          usize = 0x7fffffff;
+    val MAX_SB_ALIGN:        usize = 65536;
+    val MAX_I64:             i64   = 0x7fffffffffffffff;
+    val NSEC_PER_MS:         i64   = 1000000;
+    val EP_HDR_BYTES:        usize = 110;
+    val BOOT_HELLO_LEN:      usize = 203;
+    val BOOT_PLAN_LEN:       usize = 37;
+    val PEER_MSG_LEN:        usize = 32;
+    val STATUS_MSG_LEN:      usize = 9;
+    val FD_HDR_LEN:          usize = 24;
+
+    # configuration for joining a local-socket multi-process group
+    # ---
+    # endpoint:           rank-0 rendezvous endpoint (ignored when world == 1)
+    # world:              total rank count (>= 1)
+    # rank:               local rank index in 0..world
+    # timeout_ms:         per-call runtime timeout in 1..=D.MAX_TIMEOUT_MS
+    # startup_timeout_ms: bootstrap deadline in milliseconds (0 defaults to timeout_ms)
+    # chunk_bytes:        transfer chunk size in bytes (0 defaults to G.COMM_CHUNK_BYTES; rounded up to 4)
+    pub rec Config {
+        endpoint:           net_local.Endpoint;
+        world:              usize;
+        rank:               usize;
+        timeout_ms:         u64;
+        startup_timeout_ms: u64;
+        chunk_bytes:        usize;
+    }
+
+    # owned listening socket bound for rank-0 local-socket bootstrap
+    # ---
+    # socket:   underlying bound std.net.local listener
+    # endpoint: endpoint the listener is bound to
+    # active:   nonzero while socket is owned and open
+    pub rec Listener {
+        socket:   net_local.Listener;
+        endpoint: net_local.Endpoint;
+        active:   u1;
+    }
+
+    rec FdTurnCtx {
+        st:        *E.LocalState;
+        peer_rank: usize;
+        deadline:  clock.Instant;
+        failed:    u1;
+    }
+
+    rec BootRank0Ctx {
+        st:        *E.LocalState;
+        sock:      *net_local.Listener;
+        local_uid: u64;
+        ids:       *G.PeerIdentity;
+        caps:      *u32;
+        peer_weps: *W.WireEndpoint;
+        token:     [16]u8;
+        deadline:  clock.Instant;
+    }
+
+    fun map_io_err(st: u8) D.Error {
+        if (st == W.IO_TIMEOUT)     { ret D.Error.timeout{}; }
+        if (st == W.IO_PEER_LOST)   { ret D.Error.peer_lost{}; }
+        if (st == W.IO_FRAMING_ERR) { ret D.Error.mismatch{}; }
+        ret D.Error.backend{};
+    }
+
+    fun check_deadline_err(deadline: clock.Instant) D.Error {
+        val d: u8 = G.check_deadline(deadline);
+        if (d == G.DEADLINE_EXPIRED)   { ret D.Error.timeout{}; }
+        if (d == G.DEADLINE_CLOCK_ERR) { ret D.Error.backend{}; }
+        ret D.Error.ok{};
+    }
+
+    fun compute_deadline(ms: u64, out: *clock.Instant) u1 {
+        val now: clock.InstantClock = clock.instant();
+        if (sel now.err)                                                        { ret 0; }
+        if (now.ok.sec < 0 || now.ok.nsec < 0 || now.ok.nsec >= G.NSEC_PER_SEC) { ret 0; }
+        val add_sec: i64 = (ms / 1000)::i64;
+        if (now.ok.sec > MAX_I64 - add_sec - 1) {
+            @out = clock.Instant{sec: MAX_I64, nsec: G.NSEC_PER_SEC - 1};
+            ret 1;
+        }
+        var sec:  i64 = now.ok.sec + add_sec;
+        var nsec: i64 = now.ok.nsec + ((ms % 1000)::i64) * NSEC_PER_MS;
+        if (nsec >= G.NSEC_PER_SEC) {
+            nsec = nsec - G.NSEC_PER_SEC;
+            sec  = sec + 1;
+        }
+        @out = clock.Instant{sec: sec, nsec: nsec};
+        ret 1;
+    }
+
+    fun normalize_chunk_bytes(raw: usize) usize {
+        if (raw == 0) { ret G.COMM_CHUNK_BYTES; }
+        ret G.align_up(raw, 4);
+    }
+
+    fun validate_common(g: *D.Group, alloc: *A.Allocator, device: *B.Device, cfg: *Config, out_chunk: *usize, out_startup: *u64) D.Error {
+        if (g == nil || !G.group_is_empty(g))                                       { ret D.Error.configuration{}; }
+        if (alloc == nil || alloc.fn_allocate == nil || alloc.fn_deallocate == nil) { ret D.Error.configuration{}; }
+        if (device == nil || device.transfer == nil)                                { ret D.Error.configuration{}; }
+        if (cfg.world == 0 || cfg.rank >= cfg.world)                                { ret D.Error.configuration{}; }
+        if (cfg.timeout_ms == 0 || cfg.timeout_ms > D.MAX_TIMEOUT_MS)               { ret D.Error.configuration{}; }
+        var startup_ms: u64 = cfg.startup_timeout_ms;
+        if (startup_ms == 0)               { startup_ms = cfg.timeout_ms; }
+        if (startup_ms > D.MAX_TIMEOUT_MS) { ret D.Error.configuration{}; }
+        val chunk: usize = normalize_chunk_bytes(cfg.chunk_bytes);
+        if (chunk == 0 || chunk > G.MAX_USIZE / 2) { ret D.Error.configuration{}; }
+        @out_chunk   = chunk;
+        @out_startup = startup_ms;
+        ret D.Error.ok{};
+    }
+
+    fun alloc_state(alloc: *A.Allocator, device: *B.Device, world: usize, rank: usize, chunk_bytes: usize, out: **E.LocalState) D.Error {
+        @out = nil;
+        if (world > G.MAX_USIZE / $size_of(IO.PeerConn) ||
+            world > G.MAX_USIZE / $size_of(G.P2PSendLink) ||
+            world > G.MAX_USIZE / $size_of(G.P2PRecvLink) ||
+            world > G.MAX_USIZE / $size_of(u64)) {
+            ret D.Error.configuration{};
+        }
+        val sr: res[*E.LocalState, A.Error] = A.zallocate[E.LocalState](alloc, 1);
+        if (sel sr.err) { ret D.Error.allocation{}; }
+        val st: *E.LocalState = sr.ok;
+        st.magic       = E.LOCAL_STATE_MAGIC;
+        st.alloc       = @alloc;
+        st.device      = device;
+        st.world       = world;
+        st.rank        = rank;
+        st.chunk_bytes = chunk_bytes;
+        st.mode        = W.MODE_PENDING;
+
+        if (world > 1) {
+            val pr: res[*IO.PeerConn, A.Error] = A.zallocate[IO.PeerConn](?st.alloc, world);
+            if (sel pr.err) {
+                E.free_state_storage(st);
+                ret D.Error.allocation{};
+            }
+            st.peers = pr.ok;
+            val ps: res[*G.P2PSendLink, A.Error] = A.zallocate[G.P2PSendLink](?st.alloc, world);
+            if (sel ps.err) {
+                E.free_state_storage(st);
+                ret D.Error.allocation{};
+            }
+            st.p2p_send = ps.ok;
+            val pv: res[*G.P2PRecvLink, A.Error] = A.zallocate[G.P2PRecvLink](?st.alloc, world);
+            if (sel pv.err) {
+                E.free_state_storage(st);
+                ret D.Error.allocation{};
+            }
+            st.p2p_recv = pv.ok;
+            val ss: res[*u64, A.Error] = A.zallocate[u64](?st.alloc, world);
+            if (sel ss.err) {
+                E.free_state_storage(st);
+                ret D.Error.allocation{};
+            }
+            st.p2p_send_seq = ss.ok;
+            val rs: res[*u64, A.Error] = A.zallocate[u64](?st.alloc, world);
+            if (sel rs.err) {
+                E.free_state_storage(st);
+                ret D.Error.allocation{};
+            }
+            st.p2p_recv_seq = rs.ok;
+        }
+        if (!B.attach(device)) {
+            E.free_state_storage(st);
+            ret D.Error.configuration{};
+        }
+        st.attached = 1;
+        @out        = st;
+        ret D.Error.ok{};
+    }
+
+    fun unwind_state(st: *E.LocalState) {
+        if (st == nil) { ret; }
+        E.close_all_peers(st, 0);
+        E.destroy_state_gpu(st);
+        if (st.attached != 0 && st.device != nil) {
+            B.detach(st.device);
+            st.attached = 0;
+        }
+        E.free_state_storage(st);
+    }
+
+    # bind an owned local listener socket using REJECT_STALE and owner-only permissions on POSIX FILESYSTEM
+    # ---
+    # ln:       destination Listener record
+    # endpoint: target local endpoint
+    # ret:      D.Error.ok on success, configuration on nil ln, or backend on bind failure
+    pub fun listen(ln: *Listener, endpoint: net_local.Endpoint) D.Error {
+        if (ln == nil) { ret D.Error.configuration{}; }
+        @ln = Listener{};
+        var opts: net_local.ListenOptions = net_local.default_listen_options();
+        opts.ownership = net_local.OWNED;
+        opts.stale     = net_local.REJECT_STALE;
+        $if ($mach.build.sys == $mach.sys.linux || $mach.build.sys == $mach.sys.darwin) {
+            if (endpoint.kind == net_local.FILESYSTEM) {
+                opts.permissions = POSIX_MODE_OWNER_RW;
+            }
+        }
+        val r: res[net_local.Listener, io_error.Error] = net_local.listen(endpoint, opts);
+        if (sel r.err) { ret D.Error.backend{}; }
+        ln.socket   = r.ok;
+        ln.endpoint = endpoint;
+        ln.active   = 1;
+        ret D.Error.ok{};
+    }
+
+    # close and reset an owned bootstrap listener socket if active
+    # ---
+    # ln: Listener to close (safe on nil or inactive listeners)
+    pub fun close_listener(ln: *Listener) {
+        if (ln == nil || ln.active == 0) { ret; }
+        val ignored: err[io_error.Error] = net_local.listener_close(?ln.socket);
+        if (sel ignored.err) {
+            @ln = Listener{};
+            ret;
+        }
+        @ln = Listener{};
+    }
+
+    # return the negotiated transport mode for a joined local-socket group
+    # ---
+    # g:   group handle to inspect
+    # ret: peer_gpu, host_staged, or pending if g is nil or not a local-socket group
+    pub fun mode(g: *D.Group) p2p.Mode {
+        val st: *E.LocalState = E.state_from_group(g);
+        if (st == nil)                     { ret p2p.Mode.pending{}; }
+        if (st.mode == W.MODE_PEER_GPU)    { ret p2p.Mode.peer_gpu{}; }
+        if (st.mode == W.MODE_HOST_STAGED) { ret p2p.Mode.host_staged{}; }
+        ret p2p.Mode.pending{};
+    }
+
+    # report whether a joined local-socket group is actively running peer-GPU opaque-FD transport
+    # ---
+    # g:   group handle to inspect
+    # ret: 1 when MODE_PEER_GPU is active, 0 otherwise
+    pub fun peer_gpu_active(g: *D.Group) u1 {
+        val st: *E.LocalState = E.state_from_group(g);
+        if (st == nil) { ret 0; }
+        ret st.mode == W.MODE_PEER_GPU;
+    }
+
+    fun close_stream_abortive(stream: *net_local.Stream) {
+        val ignored: err[io_error.Error] = net_local.stream_close(stream, lifecycle.ABORTIVE);
+        if (sel ignored.err) { ret; }
+    }
+
+    $if ($mach.build.sys == $mach.sys.darwin) {
+        #[library("libsystem")]
+        ext fun geteuid() u32;
+    }
+
+    fun capture_local_uid(out_uid: *u64) u1 {
+        @out_uid = 0;
+        $if ($mach.build.sys == $mach.sys.linux) {
+            var st: os.stat_t;
+            if (os.stat_path(os.working_dir(), "/proc/self", ?st, 0) < 0) { ret 0; }
+            @out_uid = st.st_uid::u64;
+            ret 1;
+        }
+        $or ($mach.build.sys == $mach.sys.darwin) {
+            @out_uid = geteuid()::u64;
+            ret 1;
+        }
+        $or {
+            ret 1;
+        }
+    }
+
+    fun peer_uid_allowed(stream: *net_local.Stream, local_uid: u64) u1 {
+        $if ($mach.build.sys == $mach.sys.linux || $mach.build.sys == $mach.sys.darwin) {
+            val id: res[net_local.PeerIdentity, io_error.Error] = net_local.peer_identity(stream);
+            if (sel id.err)      { ret 0; }
+            if (!id.ok.has_user) { ret 0; }
+            ret id.ok.user == local_uid;
+        }
+        $or {
+            ret 1;
+        }
+    }
+
+    fun accept_authed_deadline(ln: *net_local.Listener, local_uid: u64, deadline: clock.Instant, out: *net_local.Stream) u8 {
+        for {
+            var stream: net_local.Stream;
+            val st:     u8 = IO.accept_deadline(ln, deadline, ?stream);
+            if (st != W.IO_OK) { ret st; }
+            if (peer_uid_allowed(?stream, local_uid) == 0) {
+                close_stream_abortive(?stream);
+                val d: u8 = G.check_deadline(deadline);
+                if (d == G.DEADLINE_EXPIRED)   { ret W.IO_TIMEOUT; }
+                if (d == G.DEADLINE_CLOCK_ERR) { ret W.IO_BACKEND_ERR; }
+                cnt;
+            }
+            @out = stream;
+            ret W.IO_OK;
+        }
+    }
+
+    fun hex_digit(v: u8) u8 {
+        if (v < 10) { ret '0' + v; }
+        ret 'a' + (v - 10);
+    }
+
+    fun append_byte(dst: *u8, pos: *usize, cap: usize, b: u8) u1 {
+        if (@pos >= cap) { ret 0; }
+        dst[@pos] = b;
+        @pos      = @pos + 1;
+        ret 1;
+    }
+
+    fun append_hex_u64(dst: *u8, pos: *usize, cap: usize, v: u64) u1 {
+        var digits: [16]u8;
+        var n:      usize = 0;
+        var cur:    u64   = v;
+        if (cur == 0) {
+            ret append_byte(dst, pos, cap, '0');
+        }
+        for (cur != 0) {
+            digits[n] = hex_digit((cur & 0x0f)::u8);
+            n         = n + 1;
+            cur       = cur >> 4;
+        }
+        for (n > 0) {
+            n = n - 1;
+            if (append_byte(dst, pos, cap, digits[n]) == 0) { ret 0; }
+        }
+        ret 1;
+    }
+
+    fun append_hex_bytes(dst: *u8, pos: *usize, cap: usize, src: *u8, len: usize) u1 {
+        var i: usize = 0;
+        for (i < len) {
+            if (append_byte(dst, pos, cap, hex_digit((src[i] >> 4) & 0x0f)) == 0) { ret 0; }
+            if (append_byte(dst, pos, cap, hex_digit(src[i] & 0x0f)) == 0)        { ret 0; }
+            i = i + 1;
+        }
+        ret 1;
+    }
+
+    fun format_ephemeral_suffix(rank: usize, dst: *u8, cap: usize, out_len: *usize) u1 {
+        val pid_raw: i64 = os.getpid();
+        var pid:     u64 = 0;
+        if (pid_raw > 0) { pid = pid_raw::u64; }
+        var rnd: [4]u8;
+        if (os.random_fill(?rnd[0], 4) < 0) { ret 0; }
+        var pos: usize = 0;
+        if (append_byte(dst, ?pos, cap, 's') == 0)             { ret 0; }
+        if (append_byte(dst, ?pos, cap, 'v') == 0)             { ret 0; }
+        if (append_byte(dst, ?pos, cap, 'k') == 0)             { ret 0; }
+        if (append_byte(dst, ?pos, cap, '-') == 0)             { ret 0; }
+        if (append_hex_u64(dst, ?pos, cap, pid) == 0)          { ret 0; }
+        if (append_byte(dst, ?pos, cap, '-') == 0)             { ret 0; }
+        if (append_hex_u64(dst, ?pos, cap, rank::u64) == 0)    { ret 0; }
+        if (append_byte(dst, ?pos, cap, '-') == 0)             { ret 0; }
+        if (append_hex_bytes(dst, ?pos, cap, ?rnd[0], 4) == 0) { ret 0; }
+        @out_len = pos;
+        ret 1;
+    }
+
+    fun build_ephemeral_endpoint(rank: usize, out: *net_local.Endpoint) u1 {
+        var suffix:  [64]u8;
+        var suf_len: usize = 0;
+        if (format_ephemeral_suffix(rank, ?suffix[0], 64, ?suf_len) == 0) { ret 0; }
+
+        if (net_local.capabilities().abstract) {
+            val ar: res[net_local.Endpoint, io_error.Error] = net_local.abstract(?suffix[0], suf_len);
+            if (sel ar.err) { ret 0; }
+            @out = ar.ok;
+            ret 1;
+        }
+
+        val max_len: usize = net_ep.maximum_name_length(net_local.FILESYSTEM);
+        if (max_len == 0) { ret 0; }
+
+        var tmp:     [128]u8;
+        val tmp_got: i64   = os.temp_dir(?tmp[0], TMP_DIR_CAP);
+        var tmp_len: usize = 0;
+        var use_tmp: u1    = 0;
+        if (tmp_got > 0 && tmp_got::usize < TMP_DIR_CAP) {
+            tmp_len = tmp_got::usize;
+            for (tmp_len > 1 && (tmp[tmp_len - 1] == '/' || tmp[tmp_len - 1] == '\\')) {
+                tmp_len = tmp_len - 1;
+            }
+            if (tmp_len + 1 + suf_len + 2 <= max_len) {
+                use_tmp = 1;
+            }
+        }
+
+        var path: [128]u8;
+        var pos:  usize = 0;
+        if (use_tmp != 0) {
+            if (tmp_len == 1 && tmp[0] == '/') {
+                path[0] = '/';
+                pos     = 1;
+            }
+            or {
+                memory.raw_copy(?path[0], ?tmp[0], tmp_len);
+                pos       = tmp_len;
+                path[pos] = '/';
+                pos       = pos + 1;
+            }
+        }
+        or {
+            $if ($mach.build.sys == $mach.sys.linux || $mach.build.sys == $mach.sys.darwin) {
+                val fallback_len: usize = 5;
+                if (fallback_len + suf_len + 2 > max_len) { ret 0; }
+                memory.raw_copy(?path[0], "/tmp/", fallback_len);
+                pos = fallback_len;
+            }
+            $or {
+                ret 0;
+            }
+        }
+        if (pos + suf_len + 2 > max_len) { ret 0; }
+        memory.raw_copy(?path[pos], ?suffix[0], suf_len);
+        pos           = pos + suf_len;
+        path[pos]     = '.';
+        path[pos + 1] = 's';
+        pos           = pos + 2;
+
+        val fr: res[net_local.Endpoint, io_error.Error] = net_local.filesystem_bytes(?path[0], pos);
+        if (sel fr.err) { ret 0; }
+        @out = fr.ok;
+        ret 1;
+    }
+
+    fun local_caps_flags(id: *G.PeerIdentity) u32 {
+        var flags: u32 = 0;
+        if (net_local.capabilities().descriptor_passing) {
+            flags = flags | W.CAP_DESCRIPTOR_PASSING;
+        }
+        if (id.exportable != 0) {
+            flags = flags | W.CAP_EXPORTABLE;
+        }
+        ret flags;
+    }
+
+    fun send_boot_hello(stream: *net_local.Stream, world: usize, rank: usize, chunk_bytes: usize,
+        id: *G.PeerIdentity, peer_ep: *net_local.Endpoint, deadline: clock.Instant) D.Error {
+        var we: W.WireEndpoint;
+        if (W.encode_endpoint(peer_ep, ?we) == 0) { ret D.Error.configuration{}; }
+        var msg: W.BootHello = W.BootHello{
+            world:        world::u64,
+            rank:         rank::u64,
+            chunk_bytes:  chunk_bytes::u64,
+            caps_flags:   local_caps_flags(id),
+            sb_align:     id.sb_align::u64,
+            device_uuid:  id.device_uuid,
+            driver_uuid:  id.driver_uuid,
+            pci_bus_info: id.pci_bus_info::u8,
+            pci_domain:   id.pci_domain,
+            pci_bus:      id.pci_bus,
+            pci_device:   id.pci_device,
+            pci_function: id.pci_function,
+            peer_ep:      we,
+        };
+        var buf: [203]u8;
+        if (W.encode_boot_hello(?msg, ?buf) == 0) { ret D.Error.configuration{}; }
+        val st: u8 = IO.write_plain_all_deadline(stream, ?buf[0], BOOT_HELLO_LEN, deadline);
+        if (st != W.IO_OK) { ret map_io_err(st); }
+        ret D.Error.ok{};
+    }
+
+    fun recv_boot_hello(stream: *net_local.Stream, deadline: clock.Instant, out: *W.BootHello) D.Error {
+        var buf: [203]u8;
+        val st:  u8 = IO.read_plain_exact_deadline(stream, ?buf[0], BOOT_HELLO_LEN, deadline);
+        if (st != W.IO_OK)                       { ret map_io_err(st); }
+        if (W.decode_boot_hello(?buf, out) == 0) { ret D.Error.mismatch{}; }
+        ret D.Error.ok{};
+    }
+
+    fun send_boot_plan(stream: *net_local.Stream, plan: *W.BootPlanHeader, weps: *W.WireEndpoint, deadline: clock.Instant) D.Error {
+        var hdr_buf: [37]u8;
+        if (W.encode_boot_plan_header(plan, ?hdr_buf) == 0) { ret D.Error.backend{}; }
+        val hs: u8 = IO.write_plain_all_deadline(stream, ?hdr_buf[0], BOOT_PLAN_LEN, deadline);
+        if (hs != W.IO_OK) { ret map_io_err(hs); }
+        var i: usize = 0;
+        for (i < plan.peer_ep_count::usize) {
+            var ep_buf: [110]u8;
+            if (W.encode_wire_endpoint(?weps[i], ?ep_buf) == 0) { ret D.Error.mismatch{}; }
+            val es: u8 = IO.write_plain_all_deadline(stream, ?ep_buf[0], EP_HDR_BYTES, deadline);
+            if (es != W.IO_OK) { ret map_io_err(es); }
+            i = i + 1;
+        }
+        ret D.Error.ok{};
+    }
+
+    fun recv_boot_plan(stream: *net_local.Stream, world: usize, chunk_bytes: usize, my_id: *G.PeerIdentity,
+        peer_eps: *net_local.Endpoint, deadline: clock.Instant, out_plan: *W.BootPlanHeader) D.Error {
+        var hdr_buf: [37]u8;
+        val hs:      u8 = IO.read_plain_exact_deadline(stream, ?hdr_buf[0], BOOT_PLAN_LEN, deadline);
+        if (hs != W.IO_OK)                                      { ret map_io_err(hs); }
+        if (W.decode_boot_plan_header(?hdr_buf, out_plan) == 0) { ret D.Error.mismatch{}; }
+
+        var expected_eps: usize = 0;
+        if (world > 2)                                     { expected_eps = world - 2; }
+        if (out_plan.peer_ep_count::usize != expected_eps) { ret D.Error.mismatch{}; }
+        if (out_plan.planned_mode != W.MODE_PEER_GPU && out_plan.planned_mode != W.MODE_HOST_STAGED) {
+            ret D.Error.mismatch{};
+        }
+        if (out_plan.planned_mode == W.MODE_PEER_GPU) {
+            if (!net_local.capabilities().descriptor_passing || G.identity_compatible(my_id, my_id) == 0) {
+                ret D.Error.mismatch{};
+            }
+            if (out_plan.slot_stride == 0) { ret D.Error.mismatch{}; }
+            val stride: usize = out_plan.slot_stride::usize;
+            if (stride::u64 != out_plan.slot_stride)             { ret D.Error.mismatch{}; }
+            if (stride < chunk_bytes || stride < my_id.sb_align) { ret D.Error.mismatch{}; }
+            if (stride % my_id.sb_align != 0 || stride % 4 != 0) { ret D.Error.mismatch{}; }
+            if (world > G.MAX_USIZE / stride)                    { ret D.Error.mismatch{}; }
+        }
+        or (out_plan.slot_stride != 0) {
+            ret D.Error.mismatch{};
+        }
+
+        var i: usize = 0;
+        for (i < expected_eps) {
+            var ep_buf: [110]u8;
+            val es:     u8 = IO.read_plain_exact_deadline(stream, ?ep_buf[0], EP_HDR_BYTES, deadline);
+            if (es != W.IO_OK) { ret map_io_err(es); }
+            var we: W.WireEndpoint;
+            if (W.decode_wire_endpoint(?ep_buf, ?we) == 0)     { ret D.Error.mismatch{}; }
+            if (W.decode_endpoint(?we, ?peer_eps[i + 1]) == 0) { ret D.Error.mismatch{}; }
+            i = i + 1;
+        }
+        ret D.Error.ok{};
+    }
+
+    fun is_power_of_two(v: usize) u1 {
+        ret v != 0 && (v & (v - 1)) == 0;
+    }
+
+    fun compute_plan_mode(world: usize, chunk_bytes: usize, ids: *G.PeerIdentity, caps: *u32,
+        out_mode: *u8, out_stride: *usize) {
+        @out_mode   = W.MODE_HOST_STAGED;
+        @out_stride = 0;
+        if (!net_local.capabilities().descriptor_passing) { ret; }
+        val req_caps:     u32   = W.CAP_DESCRIPTOR_PASSING | W.CAP_EXPORTABLE;
+        var max_sb_align: usize = G.MIN_SB_ALIGN;
+        var r:            usize = 0;
+        for (r < world) {
+            if ((caps[r] & req_caps) != req_caps)                       { ret; }
+            if (ids[r].exportable == 0)                                 { ret; }
+            if (r > 0 && G.identity_compatible(?ids[0], ?ids[r]) == 0)  { ret; }
+            if (ids[r].sb_align == 0 || ids[r].sb_align > MAX_SB_ALIGN) { ret; }
+            if (ids[r].sb_align > max_sb_align)                         { max_sb_align = ids[r].sb_align; }
+            r = r + 1;
+        }
+        if (is_power_of_two(max_sb_align) == 0) { ret; }
+        val stride: usize = G.align_up(chunk_bytes, max_sb_align);
+        if (stride == 0 || stride % 4 != 0 || world > G.MAX_USIZE / stride) { ret; }
+        r = 0;
+        for (r < world) {
+            if (ids[r].sb_align == 0 || stride % ids[r].sb_align != 0) { ret; }
+            r = r + 1;
+        }
+        @out_mode   = W.MODE_PEER_GPU;
+        @out_stride = stride;
+    }
+
+    fun send_peer_hello(stream: *net_local.Stream, token: *[16]u8, rank: usize, deadline: clock.Instant) D.Error {
+        var msg: W.PeerHello = W.PeerHello{session_token: @token, rank: rank::u64};
+        var buf: [32]u8;
+        if (W.encode_peer_hello(?msg, ?buf) == 0) { ret D.Error.backend{}; }
+        val st: u8 = IO.write_plain_all_deadline(stream, ?buf[0], PEER_MSG_LEN, deadline);
+        if (st != W.IO_OK) { ret map_io_err(st); }
+        ret D.Error.ok{};
+    }
+
+    fun send_peer_ack(stream: *net_local.Stream, token: *[16]u8, rank: usize, deadline: clock.Instant) D.Error {
+        var msg: W.PeerAck = W.PeerAck{session_token: @token, rank: rank::u64};
+        var buf: [32]u8;
+        if (W.encode_peer_ack(?msg, ?buf) == 0) { ret D.Error.backend{}; }
+        val st: u8 = IO.write_plain_all_deadline(stream, ?buf[0], PEER_MSG_LEN, deadline);
+        if (st != W.IO_OK) { ret map_io_err(st); }
+        ret D.Error.ok{};
+    }
+
+    fun recv_peer_ack(stream: *net_local.Stream, token: *[16]u8, want_rank: usize, deadline: clock.Instant) D.Error {
+        var buf: [32]u8;
+        val st:  u8 = IO.read_plain_exact_deadline(stream, ?buf[0], PEER_MSG_LEN, deadline);
+        if (st != W.IO_OK) { ret map_io_err(st); }
+        var ack: W.PeerAck;
+        if (W.decode_peer_ack(?buf, ?ack) == 0) { ret D.Error.mismatch{}; }
+        if (!memory.raw_equal(?ack.session_token[0], ?token[0][0], W.SESSION_TOKEN_BYTES)) {
+            ret D.Error.mismatch{};
+        }
+        if (ack.rank != want_rank::u64) { ret D.Error.mismatch{}; }
+        ret D.Error.ok{};
+    }
+
+    fun send_boot_fd_status(stream: *net_local.Stream, failed: u1, deadline: clock.Instant) D.Error {
+        var status: u8 = W.FD_STATUS_OK;
+        if (failed != 0) { status = W.FD_STATUS_IMPORT_FAILED; }
+        var msg: W.BootFdStatus = W.BootFdStatus{status: status};
+        var buf: [9]u8;
+        if (W.encode_boot_fd_status(?msg, ?buf) == 0) { ret D.Error.backend{}; }
+        val st: u8 = IO.write_plain_all_deadline(stream, ?buf[0], STATUS_MSG_LEN, deadline);
+        if (st != W.IO_OK) { ret map_io_err(st); }
+        ret D.Error.ok{};
+    }
+
+    fun recv_boot_fd_status(stream: *net_local.Stream, deadline: clock.Instant, out_failed: *u1) D.Error {
+        var buf: [9]u8;
+        val st:  u8 = IO.read_plain_exact_deadline(stream, ?buf[0], STATUS_MSG_LEN, deadline);
+        if (st != W.IO_OK) { ret map_io_err(st); }
+        var msg: W.BootFdStatus;
+        if (W.decode_boot_fd_status(?buf, ?msg) == 0) { ret D.Error.mismatch{}; }
+        @out_failed = msg.status != W.FD_STATUS_OK;
+        ret D.Error.ok{};
+    }
+
+    fun send_boot_commit(stream: *net_local.Stream, final_mode: u8, deadline: clock.Instant) D.Error {
+        var msg: W.BootCommit = W.BootCommit{final_mode: final_mode};
+        var buf: [9]u8;
+        if (W.encode_boot_commit(?msg, ?buf) == 0) { ret D.Error.backend{}; }
+        val st: u8 = IO.write_plain_all_deadline(stream, ?buf[0], STATUS_MSG_LEN, deadline);
+        if (st != W.IO_OK) { ret map_io_err(st); }
+        ret D.Error.ok{};
+    }
+
+    fun recv_boot_commit(stream: *net_local.Stream, deadline: clock.Instant, out_mode: *u8) D.Error {
+        var buf: [9]u8;
+        val st:  u8 = IO.read_plain_exact_deadline(stream, ?buf[0], STATUS_MSG_LEN, deadline);
+        if (st != W.IO_OK) { ret map_io_err(st); }
+        var msg: W.BootCommit;
+        if (W.decode_boot_commit(?buf, ?msg) == 0) { ret D.Error.mismatch{}; }
+        @out_mode = msg.final_mode;
+        ret D.Error.ok{};
+    }
+
+    # write one framed 24-byte VKFD header followed by the FD_MARKER byte and borrowed descriptors
+    #
+    # for FD_ROLE_ABORT_LOCAL_EXPORT, writes only the 24-byte header with no marker byte or descriptors
+    # ---
+    # stream:   nonblocking local stream
+    # hdr:      batch header to encode and send
+    # fds:      borrowed descriptor array (may be nil when count == 0)
+    # count:    descriptor count matching hdr.count
+    # deadline: monotonic deadline
+    # ret:      W.IO_OK, W.IO_TIMEOUT, W.IO_PEER_LOST, W.IO_FRAMING_ERR, or W.IO_BACKEND_ERR
+    pub fun send_fd_batch(stream: *net_local.Stream, hdr: *W.FdBatchHeader, fds: *net_local.Descriptor, count: usize, deadline: clock.Instant) u8 {
+        if (stream == nil || hdr == nil) { ret W.IO_FRAMING_ERR; }
+        if (hdr.count::usize != count)   { ret W.IO_FRAMING_ERR; }
+        if (count > 0 && fds == nil)     { ret W.IO_FRAMING_ERR; }
+        var buf: [24]u8;
+        if (W.encode_fd_header(hdr, ?buf) == 0) { ret W.IO_FRAMING_ERR; }
+        val hs: u8 = IO.write_plain_all_deadline(stream, ?buf[0], FD_HDR_LEN, deadline);
+        if (hs != W.IO_OK)                                          { ret hs; }
+        if (hdr.role == W.FD_ROLE_ABORT_LOCAL_EXPORT || count == 0) { ret W.IO_OK; }
+        ret IO.write_fd_marker_deadline(stream, fds, count, deadline);
+    }
+
+    # read one framed 24-byte VKFD header and, unless FD_ROLE_ABORT_LOCAL_EXPORT, its FD_MARKER and descriptors
+    # ---
+    # stream:    nonblocking local stream
+    # out_hdr:   receives the validated decoded batch header
+    # fds:       caller array receiving descriptors (pre-filled invalid up to max_count)
+    # max_count: capacity of fds array
+    # deadline:  monotonic deadline
+    # ret:       W.IO_OK, W.IO_TIMEOUT, W.IO_PEER_LOST, W.IO_FRAMING_ERR, or W.IO_BACKEND_ERR
+    pub fun recv_fd_batch(stream: *net_local.Stream, out_hdr: *W.FdBatchHeader, fds: *net_local.Descriptor, max_count: usize, deadline: clock.Instant) u8 {
+        if (fds != nil) {
+            var i: usize = 0;
+            for (i < max_count) {
+                fds[i] = net_local.descriptor_invalid();
+                i      = i + 1;
+            }
+        }
+        if (stream == nil || out_hdr == nil) { ret W.IO_FRAMING_ERR; }
+        var buf: [24]u8;
+        val hs:  u8 = IO.read_plain_exact_deadline(stream, ?buf[0], FD_HDR_LEN, deadline);
+        if (hs != W.IO_OK)                          { ret hs; }
+        if (W.decode_fd_header(?buf, out_hdr) == 0) { ret W.IO_FRAMING_ERR; }
+        if (out_hdr.role == W.FD_ROLE_ABORT_LOCAL_EXPORT || out_hdr.count == 0) {
+            ret W.IO_OK;
+        }
+        if (out_hdr.count::usize > max_count || fds == nil) { ret W.IO_FRAMING_ERR; }
+        ret IO.read_fd_marker_deadline(stream, fds, out_hdr.count::usize, deadline);
+    }
+
+    fun close_raw_fds(fds: *i32, count: usize) {
+        var i: usize = 0;
+        for (i < count) {
+            G.close_fd(?fds[i]);
+            i = i + 1;
+        }
+    }
+
+    fun close_remaining_desc(fds: *net_local.Descriptor, start: usize, total: usize) {
+        if (start >= total) { ret; }
+        val ignored: err[io_error.Error] = net_local.descriptor_close_all(?fds[start], total - start);
+        if (sel ignored.err) { ret; }
+    }
+
+    fun send_abort_batch(ctx: *FdTurnCtx, seq: u32) u8 {
+        ctx.failed = 1;
+        E.destroy_state_gpu(ctx.st);
+        var hdr: W.FdBatchHeader = W.FdBatchHeader{
+            role:      W.FD_ROLE_ABORT_LOCAL_EXPORT,
+            count:     0,
+            byte_size: 0,
+            seq:       seq,
+        };
+        ret send_fd_batch(?ctx.st.peers[ctx.peer_rank].stream, ?hdr, nil, 0, ctx.deadline);
+    }
+
+    fun send_raw_fd_batch(ctx: *FdTurnCtx, role: u8, byte_size: u64, seq: u32, raw_fds: *i32, count: usize) u8 {
+        var descs: [4]net_local.Descriptor;
+        var i:     usize = 0;
+        for (i < count) {
+            descs[i] = net_local.descriptor_from_raw(raw_fds[i]::usize);
+            i        = i + 1;
+        }
+        var hdr: W.FdBatchHeader = W.FdBatchHeader{
+            role:      role,
+            count:     count::u16,
+            byte_size: byte_size,
+            seq:       seq,
+        };
+        val st: u8 = send_fd_batch(?ctx.st.peers[ctx.peer_rank].stream, ?hdr, ?descs[0], count, ctx.deadline);
+        close_raw_fds(raw_fds, count);
+        ret st;
+    }
+
+    fun send_buf_sem_batch(ctx: *FdTurnCtx, role: u8, seq: u32, buf: *I.ExternalBuffer, sem: *I.ExternalSemaphore) u8 {
+        var raw_fds: [2]i32;
+        raw_fds[0] = -1;
+        raw_fds[1] = -1;
+        if (I.export_memory_fd(ctx.st.device, buf, ?raw_fds[0]) == 0 ||
+            I.export_semaphore_fd(ctx.st.device, sem, ?raw_fds[1]) == 0) {
+            close_raw_fds(?raw_fds[0], 2);
+            ret send_abort_batch(ctx, seq);
+        }
+        ret send_raw_fd_batch(ctx, role, buf.size::u64, seq, ?raw_fds[0], 2);
+    }
+
+    fun send_sem_batch(ctx: *FdTurnCtx, role: u8, seq: u32, sem: *I.ExternalSemaphore) u8 {
+        var raw_fd: i32 = -1;
+        if (I.export_semaphore_fd(ctx.st.device, sem, ?raw_fd) == 0) {
+            G.close_fd(?raw_fd);
+            ret send_abort_batch(ctx, seq);
+        }
+        ret send_raw_fd_batch(ctx, role, 0, seq, ?raw_fd, 1);
+    }
+
+    fun take_raw_fd(ctx: *FdTurnCtx, fds: *net_local.Descriptor, idx: usize, total: usize, out_fd: *i32) u1 {
+        @out_fd = -1;
+        val raw_r: res[usize, io_error.Error] = net_local.descriptor_into_raw(?fds[idx]);
+        if (sel raw_r.err) {
+            close_remaining_desc(fds, idx + 1, total);
+            ctx.failed = 1;
+            E.destroy_state_gpu(ctx.st);
+            ret 0;
+        }
+        val raw_usize: usize = raw_r.ok;
+        if (raw_usize > MAX_RAW_FD) {
+            os.close(raw_usize);
+            close_remaining_desc(fds, idx + 1, total);
+            ctx.failed = 1;
+            E.destroy_state_gpu(ctx.st);
+            ret 0;
+        }
+        @out_fd = raw_usize::i32;
+        ret 1;
+    }
+
+    fun import_one_mem(ctx: *FdTurnCtx, fds: *net_local.Descriptor, idx: usize, total: usize, byte_size: usize, dst: *I.ExternalBuffer) u1 {
+        var raw_fd: i32 = -1;
+        if (take_raw_fd(ctx, fds, idx, total, ?raw_fd) == 0) { ret 0; }
+        val ok: u1 = I.import_memory_fd(ctx.st.device, ?raw_fd, byte_size, 0, dst);
+        G.close_fd(?raw_fd);
+        if (ok == 0) {
+            close_remaining_desc(fds, idx + 1, total);
+            ctx.failed = 1;
+            E.destroy_state_gpu(ctx.st);
+            ret 0;
+        }
+        ret 1;
+    }
+
+    fun import_one_sem(ctx: *FdTurnCtx, fds: *net_local.Descriptor, idx: usize, total: usize, dst: *I.ExternalSemaphore) u1 {
+        var raw_fd: i32 = -1;
+        if (take_raw_fd(ctx, fds, idx, total, ?raw_fd) == 0) { ret 0; }
+        val ok: u1 = I.import_semaphore_fd(ctx.st.device, ?raw_fd, 1, dst);
+        G.close_fd(?raw_fd);
+        if (ok == 0) {
+            close_remaining_desc(fds, idx + 1, total);
+            ctx.failed = 1;
+            E.destroy_state_gpu(ctx.st);
+            ret 0;
+        }
+        ret 1;
+    }
+
+    fun recv_expected_batch(ctx: *FdTurnCtx, want_role: u8, want_count: usize, want_byte_size: u64, want_seq: u32,
+        fds: *net_local.Descriptor, out_aborted: *u1) u8 {
+        @out_aborted = 0;
+        var hdr: W.FdBatchHeader;
+        val st:  u8 = recv_fd_batch(?ctx.st.peers[ctx.peer_rank].stream, ?hdr, fds, want_count, ctx.deadline);
+        if (st != W.IO_OK) { ret st; }
+        if (hdr.role == W.FD_ROLE_ABORT_LOCAL_EXPORT) {
+            ctx.failed = 1;
+            E.destroy_state_gpu(ctx.st);
+            @out_aborted = 1;
+            ret W.IO_OK;
+        }
+        if (hdr.role != want_role || hdr.count::usize != want_count ||
+            hdr.byte_size != want_byte_size || hdr.seq != want_seq) {
+            close_remaining_desc(fds, 0, want_count);
+            ret W.IO_FRAMING_ERR;
+        }
+        ret W.IO_OK;
+    }
+
+    fun recv_buf_sem_batch(ctx: *FdTurnCtx, role: u8, want_size: usize, seq: u32,
+        dst_buf: *I.ExternalBuffer, dst_sem: *I.ExternalSemaphore, out_aborted: *u1) u8 {
+        var fds: [2]net_local.Descriptor;
+        val st:  u8 = recv_expected_batch(ctx, role, 2, want_size::u64, seq, ?fds[0], out_aborted);
+        if (st != W.IO_OK || @out_aborted != 0) { ret st; }
+        if (ctx.failed != 0) {
+            close_remaining_desc(?fds[0], 0, 2);
+            ret W.IO_OK;
+        }
+        if (import_one_mem(ctx, ?fds[0], 0, 2, want_size, dst_buf) == 0) { ret W.IO_OK; }
+        if (import_one_sem(ctx, ?fds[0], 1, 2, dst_sem) == 0)            { ret W.IO_OK; }
+        ret W.IO_OK;
+    }
+
+    fun recv_sem_batch(ctx: *FdTurnCtx, role: u8, seq: u32, dst_sem: *I.ExternalSemaphore, out_aborted: *u1) u8 {
+        var fds: [1]net_local.Descriptor;
+        val st:  u8 = recv_expected_batch(ctx, role, 1, 0, seq, ?fds[0], out_aborted);
+        if (st != W.IO_OK || @out_aborted != 0) { ret st; }
+        if (ctx.failed != 0) {
+            close_remaining_desc(?fds[0], 0, 1);
+            ret W.IO_OK;
+        }
+        val ignored: u1 = import_one_sem(ctx, ?fds[0], 0, 1, dst_sem);
+        if (ignored == 0) { ret W.IO_OK; }
+        ret W.IO_OK;
+    }
+
+    fun fd_send_turn(ctx: *FdTurnCtx) u8 {
+        val dst: usize = ctx.peer_rank;
+        val src: usize = ctx.st.rank;
+        val w:   usize = ctx.st.world;
+        if (ctx.failed != 0) { ret send_abort_batch(ctx, 0); }
+
+        var st: u8 = send_buf_sem_batch(ctx, W.FD_ROLE_COLL_COMM, 0, ?ctx.st.gpu.comm_buf, ?ctx.st.gpu.ready_sem[dst]);
+        if (st != W.IO_OK || ctx.failed != 0) { ret st; }
+
+        st = send_sem_batch(ctx, W.FD_ROLE_COLL_DONE, 1, ?ctx.st.gpu.done_sem[dst]);
+        if (st != W.IO_OK || ctx.failed != 0) { ret st; }
+
+        if (dst == (src + 1) % w) {
+            st = send_buf_sem_batch(ctx, W.FD_ROLE_RING_FWD, 2, ?ctx.st.gpu.ring_buf, ?ctx.st.gpu.ring_ready_sem);
+            if (st != W.IO_OK || ctx.failed != 0) { ret st; }
+        }
+        if (src == (dst + 1) % w) {
+            st = send_sem_batch(ctx, W.FD_ROLE_RING_DONE, 3, ?ctx.st.gpu.ring_done_sem);
+            if (st != W.IO_OK || ctx.failed != 0) { ret st; }
+        }
+
+        st = send_buf_sem_batch(ctx, W.FD_ROLE_P2P_SEND, 4, ?ctx.st.p2p_send[dst].src_buf, ?ctx.st.p2p_send[dst].ready_sem);
+        if (st != W.IO_OK || ctx.failed != 0) { ret st; }
+
+        ret send_sem_batch(ctx, W.FD_ROLE_P2P_DONE, 5, ?ctx.st.p2p_recv[dst].done_sem);
+    }
+
+    fun fd_recv_turn(ctx: *FdTurnCtx, slot_stride: usize) u8 {
+        val src:       usize = ctx.peer_rank;
+        val dst:       usize = ctx.st.rank;
+        val w:         usize = ctx.st.world;
+        val comm_size: usize = slot_stride * w;
+        var aborted:   u1    = 0;
+
+        var st: u8 = recv_buf_sem_batch(ctx, W.FD_ROLE_COLL_COMM, comm_size, 0,
+            ?ctx.st.gpu.imp_comm_buf[src], ?ctx.st.gpu.imp_ready_sem[src], ?aborted);
+        if (st != W.IO_OK || aborted != 0) { ret st; }
+
+        st = recv_sem_batch(ctx, W.FD_ROLE_COLL_DONE, 1, ?ctx.st.gpu.imp_done_sem[src], ?aborted);
+        if (st != W.IO_OK || aborted != 0) { ret st; }
+
+        if (dst == (src + 1) % w) {
+            st = recv_buf_sem_batch(ctx, W.FD_ROLE_RING_FWD, ctx.st.chunk_bytes, 2,
+                ?ctx.st.gpu.imp_ring_buf, ?ctx.st.gpu.imp_ring_ready, ?aborted);
+            if (st != W.IO_OK || aborted != 0) { ret st; }
+        }
+        if (src == (dst + 1) % w) {
+            st = recv_sem_batch(ctx, W.FD_ROLE_RING_DONE, 3, ?ctx.st.gpu.imp_ring_done, ?aborted);
+            if (st != W.IO_OK || aborted != 0) { ret st; }
+        }
+
+        st = recv_buf_sem_batch(ctx, W.FD_ROLE_P2P_SEND, ctx.st.chunk_bytes, 4,
+            ?ctx.st.p2p_recv[src].dst_imp_buf, ?ctx.st.p2p_recv[src].imp_ready_sem, ?aborted);
+        if (st != W.IO_OK || aborted != 0) { ret st; }
+        if (ctx.failed == 0) {
+            ctx.st.p2p_recv[src].attempted = 1;
+            ctx.st.p2p_recv[src].ready     = 1;
+            ctx.st.p2p_recv[src].buf_bytes = ctx.st.chunk_bytes;
+            ctx.st.p2p_recv[src].sem_val   = 1;
+        }
+
+        st = recv_sem_batch(ctx, W.FD_ROLE_P2P_DONE, 5, ?ctx.st.p2p_send[src].imp_done_sem, ?aborted);
+        if (st != W.IO_OK || aborted != 0) { ret st; }
+        if (ctx.failed == 0) {
+            ctx.st.p2p_send[src].attempted = 1;
+            ctx.st.p2p_send[src].ready     = 1;
+            ctx.st.p2p_send[src].buf_bytes = ctx.st.chunk_bytes;
+            ctx.st.p2p_send[src].sem_val   = 1;
+        }
+        ret W.IO_OK;
+    }
+
+    fun init_local_p2p_handles(st: *E.LocalState) u1 {
+        var p: usize = 0;
+        for (p < st.world) {
+            if (p != st.rank) {
+                if (!I.alloc_exportable(st.device, st.chunk_bytes, 0, 0, ?st.p2p_send[p].src_buf)) { ret 0; }
+                if (!I.create_exportable_semaphore(st.device, 1, 0, ?st.p2p_send[p].ready_sem))    { ret 0; }
+                if (!I.create_exportable_semaphore(st.device, 1, 0, ?st.p2p_recv[p].done_sem))     { ret 0; }
+            }
+            p = p + 1;
+        }
+        ret 1;
+    }
+
+    fun run_fd_exchange_phase(st: *E.LocalState, slot_stride: usize, deadline: clock.Instant, out_failed: *u1) D.Error {
+        var failed: u1 = 0;
+        if (!G.init_local_gpu(?st.gpu, ?st.alloc, st.world, st.rank, st.chunk_bytes, st.device, slot_stride) ||
+            !init_local_p2p_handles(st)) {
+            failed = 1;
+            E.destroy_state_gpu(st);
+        }
+
+        var a: usize = 0;
+        for (a < st.world) {
+            var b: usize = a + 1;
+            for (b < st.world) {
+                if (st.rank == a) {
+                    var ctx: FdTurnCtx = FdTurnCtx{st: st, peer_rank: b, deadline: deadline, failed: failed};
+                    val s1:  u8        = fd_send_turn(?ctx);
+                    failed = ctx.failed;
+                    if (s1 != W.IO_OK) { ret map_io_err(s1); }
+                    val s2: u8 = fd_recv_turn(?ctx, slot_stride);
+                    failed = ctx.failed;
+                    if (s2 != W.IO_OK) { ret map_io_err(s2); }
+                }
+                or (st.rank == b) {
+                    var ctx: FdTurnCtx = FdTurnCtx{st: st, peer_rank: a, deadline: deadline, failed: failed};
+                    val s1:  u8        = fd_recv_turn(?ctx, slot_stride);
+                    failed = ctx.failed;
+                    if (s1 != W.IO_OK) { ret map_io_err(s1); }
+                    val s2: u8 = fd_send_turn(?ctx);
+                    failed = ctx.failed;
+                    if (s2 != W.IO_OK) { ret map_io_err(s2); }
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        @out_failed = failed;
+        ret D.Error.ok{};
+    }
+
+    fun accept_phase1_workers(ctx: *BootRank0Ctx) D.Error {
+        val w:        usize = ctx.st.world;
+        var accepted: usize = 0;
+        for (accepted < w - 1) {
+            val dl_err: D.Error = check_deadline_err(ctx.deadline);
+            if (!sel dl_err.ok) { ret dl_err; }
+            var stream: net_local.Stream;
+            val ast:    u8 = accept_authed_deadline(ctx.sock, ctx.local_uid, ctx.deadline, ?stream);
+            if (ast != W.IO_OK) { ret map_io_err(ast); }
+
+            var hello: W.BootHello;
+            val herr:  D.Error = recv_boot_hello(?stream, ctx.deadline, ?hello);
+            if (!sel herr.ok) {
+                close_stream_abortive(?stream);
+                if (sel herr.timeout || sel herr.backend) { ret herr; }
+                cnt;
+            }
+            if (hello.world != w::u64 ||
+                hello.rank == 0 || hello.rank >= w::u64 ||
+                hello.chunk_bytes != ctx.st.chunk_bytes::u64 ||
+                hello.sb_align != hello.sb_align::usize::u64) {
+                close_stream_abortive(?stream);
+                cnt;
+            }
+            val r: usize = hello.rank::usize;
+            if (ctx.st.peers[r].open != 0) {
+                close_stream_abortive(?stream);
+                cnt;
+            }
+            if (w > 2 && r <= w - 2) {
+                var check_ep: net_local.Endpoint;
+                if (W.decode_endpoint(?hello.peer_ep, ?check_ep) == 0) {
+                    close_stream_abortive(?stream);
+                    cnt;
+                }
+                ctx.peer_weps[r - 1] = hello.peer_ep;
+            }
+            IO.peer_init(?ctx.st.peers[r], stream);
+            ctx.caps[r] = hello.caps_flags;
+            ctx.ids[r]  = G.PeerIdentity{
+                exportable:   (hello.caps_flags & W.CAP_EXPORTABLE) != 0,
+                sb_align:     hello.sb_align::usize,
+                device_uuid:  hello.device_uuid,
+                driver_uuid:  hello.driver_uuid,
+                pci_bus_info: hello.pci_bus_info != 0,
+                pci_domain:   hello.pci_domain,
+                pci_bus:      hello.pci_bus,
+                pci_device:   hello.pci_device,
+                pci_function: hello.pci_function,
+            };
+            accepted = accepted + 1;
+        }
+        ret D.Error.ok{};
+    }
+
+    fun rank0_commit_mode(st: *E.LocalState, local_failed: u1, deadline: clock.Instant, out_mode: *u8) D.Error {
+        var any_failed: u1    = local_failed;
+        var p:          usize = 1;
+        for (p < st.world) {
+            var pf:   u1      = 0;
+            val rerr: D.Error = recv_boot_fd_status(?st.peers[p].stream, deadline, ?pf);
+            if (!sel rerr.ok) { ret rerr; }
+            if (pf != 0)      { any_failed = 1; }
+            p = p + 1;
+        }
+        var final_mode: u8 = W.MODE_PEER_GPU;
+        if (any_failed != 0) { final_mode = W.MODE_HOST_STAGED; }
+        p = 1;
+        for (p < st.world) {
+            val serr: D.Error = send_boot_commit(?st.peers[p].stream, final_mode, deadline);
+            if (!sel serr.ok) { ret serr; }
+            p = p + 1;
+        }
+        @out_mode = final_mode;
+        ret D.Error.ok{};
+    }
+
+    fun bootstrap_rank0(sock: *net_local.Listener, g: *D.Group,
+        alloc: *A.Allocator, device: *B.Device, cfg: *Config, chunk_bytes: usize, startup_ms: u64) D.Error {
+        var deadline: clock.Instant;
+        if (compute_deadline(startup_ms, ?deadline) == 0) { ret D.Error.backend{}; }
+
+        var local_uid: u64 = 0;
+        if (capture_local_uid(?local_uid) == 0) { ret D.Error.backend{}; }
+
+        var st:   *E.LocalState = nil;
+        val aerr: D.Error       = alloc_state(alloc, device, cfg.world, 0, chunk_bytes, ?st);
+        if (!sel aerr.ok) { ret aerr; }
+        var committed: u1 = 0;
+        fin {
+            if (committed == 0) { unwind_state(st); }
+        }
+
+        val w:  usize                         = cfg.world;
+        val ir: res[*G.PeerIdentity, A.Error] = A.zallocate[G.PeerIdentity](?st.alloc, w);
+        if (sel ir.err) { ret D.Error.allocation{}; }
+        val ids: *G.PeerIdentity = ir.ok;
+        fin { A.deallocate[G.PeerIdentity](?st.alloc, ids, w); }
+
+        val cr: res[*u32, A.Error] = A.zallocate[u32](?st.alloc, w);
+        if (sel cr.err) { ret D.Error.allocation{}; }
+        val caps: *u32 = cr.ok;
+        fin { A.deallocate[u32](?st.alloc, caps, w); }
+
+        var peer_wep_count: usize           = 0;
+        var peer_weps:      *W.WireEndpoint = nil;
+        if (w > 2) {
+            peer_wep_count = w - 2;
+            val wr: res[*W.WireEndpoint, A.Error] = A.zallocate[W.WireEndpoint](?st.alloc, peer_wep_count);
+            if (sel wr.err) { ret D.Error.allocation{}; }
+            peer_weps = wr.ok;
+        }
+        fin {
+            if (peer_weps != nil) { A.deallocate[W.WireEndpoint](?st.alloc, peer_weps, peer_wep_count); }
+        }
+
+        ids[0]  = G.capture_identity(device);
+        caps[0] = local_caps_flags(?ids[0]);
+
+        var ctx: BootRank0Ctx = BootRank0Ctx{
+            st:        st,
+            sock:      sock,
+            local_uid: local_uid,
+            ids:       ids,
+            caps:      caps,
+            peer_weps: peer_weps,
+            deadline:  deadline,
+        };
+        if (os.random_fill(?ctx.token[0], W.SESSION_TOKEN_BYTES) < 0) { ret D.Error.backend{}; }
+
+        val ph1_err: D.Error = accept_phase1_workers(?ctx);
+        if (!sel ph1_err.ok) { ret ph1_err; }
+
+        var planned_mode: u8    = W.MODE_HOST_STAGED;
+        var slot_stride:  usize = 0;
+        compute_plan_mode(w, chunk_bytes, ids, caps, ?planned_mode, ?slot_stride);
+
+        var plan: W.BootPlanHeader = W.BootPlanHeader{
+            session_token: ctx.token,
+            planned_mode:  planned_mode,
+            slot_stride:   slot_stride::u64,
+            peer_ep_count: peer_wep_count::u32,
+        };
+        var p: usize = 1;
+        for (p < w) {
+            val perr: D.Error = send_boot_plan(?st.peers[p].stream, ?plan, peer_weps, deadline);
+            if (!sel perr.ok) { ret perr; }
+            p = p + 1;
+        }
+
+        var final_mode: u8 = W.MODE_HOST_STAGED;
+        if (planned_mode == W.MODE_PEER_GPU) {
+            var local_failed: u1      = 0;
+            val fd_err:       D.Error = run_fd_exchange_phase(st, slot_stride, deadline, ?local_failed);
+            if (!sel fd_err.ok) { ret fd_err; }
+            val cerr: D.Error = rank0_commit_mode(st, local_failed, deadline, ?final_mode);
+            if (!sel cerr.ok) { ret cerr; }
+        }
+
+        if (final_mode == W.MODE_HOST_STAGED) {
+            E.destroy_state_gpu(st);
+            st.mode        = W.MODE_HOST_STAGED;
+            st.slot_stride = 0;
+            st.gpu_ready   = 0;
+        }
+        or {
+            st.mode        = W.MODE_PEER_GPU;
+            st.slot_stride = slot_stride;
+            st.gpu_ready   = 1;
+        }
+
+        E.bind_group(g, st, device, cfg.timeout_ms);
+        committed = 1;
+        ret D.Error.ok{};
+    }
+
+    fun accept_mesh_round(st: *E.LocalState, peer_ln: *Listener, token: *[16]u8, deadline: clock.Instant) D.Error {
+        var local_uid: u64 = 0;
+        if (capture_local_uid(?local_uid) == 0) { ret D.Error.backend{}; }
+        val needed:   usize = st.world - 1 - st.rank;
+        var accepted: usize = 0;
+        for (accepted < needed) {
+            val dl_err: D.Error = check_deadline_err(deadline);
+            if (!sel dl_err.ok) { ret dl_err; }
+            var stream: net_local.Stream;
+            val ast:    u8 = accept_authed_deadline(?peer_ln.socket, local_uid, deadline, ?stream);
+            if (ast != W.IO_OK) { ret map_io_err(ast); }
+
+            var buf: [32]u8;
+            val rst: u8 = IO.read_plain_exact_deadline(?stream, ?buf[0], PEER_MSG_LEN, deadline);
+            if (rst == W.IO_TIMEOUT || rst == W.IO_BACKEND_ERR) {
+                close_stream_abortive(?stream);
+                ret map_io_err(rst);
+            }
+            if (rst != W.IO_OK) {
+                close_stream_abortive(?stream);
+                cnt;
+            }
+            var hello: W.PeerHello;
+            if (W.decode_peer_hello(?buf, ?hello) == 0 ||
+                !memory.raw_equal(?hello.session_token[0], ?token[0][0], W.SESSION_TOKEN_BYTES) ||
+                hello.rank <= st.rank::u64 ||
+                hello.rank >= st.world::u64) {
+                close_stream_abortive(?stream);
+                cnt;
+            }
+            val r: usize = hello.rank::usize;
+            if (st.peers[r].open != 0) {
+                close_stream_abortive(?stream);
+                cnt;
+            }
+            val aerr: D.Error = send_peer_ack(?stream, token, st.rank, deadline);
+            if (!sel aerr.ok) {
+                close_stream_abortive(?stream);
+                ret aerr;
+            }
+            IO.peer_init(?st.peers[r], stream);
+            accepted = accepted + 1;
+        }
+        ret D.Error.ok{};
+    }
+
+    fun run_phase2_mesh(st: *E.LocalState, peer_ln: *Listener, peer_eps: *net_local.Endpoint,
+        local_uid: u64, token: *[16]u8, deadline: clock.Instant) D.Error {
+        if (st.world <= 2) { ret D.Error.ok{}; }
+        var k: usize = 1;
+        for (k <= st.world - 2) {
+            if (st.rank == k) {
+                val rerr: D.Error = accept_mesh_round(st, peer_ln, token, deadline);
+                if (!sel rerr.ok) { ret rerr; }
+                close_listener(peer_ln);
+            }
+            or (st.rank > k) {
+                var stream: net_local.Stream;
+                val cst:    u8 = IO.connect_deadline(peer_eps[k], deadline, ?stream);
+                if (cst != W.IO_OK) { ret map_io_err(cst); }
+                if (peer_uid_allowed(?stream, local_uid) == 0) {
+                    close_stream_abortive(?stream);
+                    ret D.Error.peer_rejected{};
+                }
+                val herr: D.Error = send_peer_hello(?stream, token, st.rank, deadline);
+                if (!sel herr.ok) {
+                    close_stream_abortive(?stream);
+                    ret herr;
+                }
+                val aerr: D.Error = recv_peer_ack(?stream, token, k, deadline);
+                if (!sel aerr.ok) {
+                    close_stream_abortive(?stream);
+                    ret aerr;
+                }
+                IO.peer_init(?st.peers[k], stream);
+            }
+            k = k + 1;
+        }
+        ret D.Error.ok{};
+    }
+
+    fun bootstrap_worker(g: *D.Group, alloc: *A.Allocator, device: *B.Device,
+        cfg: *Config, chunk_bytes: usize, startup_ms: u64) D.Error {
+        var deadline: clock.Instant;
+        if (compute_deadline(startup_ms, ?deadline) == 0) { ret D.Error.backend{}; }
+
+        var st:   *E.LocalState = nil;
+        val aerr: D.Error       = alloc_state(alloc, device, cfg.world, cfg.rank, chunk_bytes, ?st);
+        if (!sel aerr.ok) { ret aerr; }
+        var committed: u1 = 0;
+        fin {
+            if (committed == 0) { unwind_state(st); }
+        }
+
+        val w:       usize = cfg.world;
+        var peer_ln: Listener;
+        fin { close_listener(?peer_ln); }
+
+        var hello_ep: net_local.Endpoint = cfg.endpoint;
+        if (w > 2 && cfg.rank <= w - 2) {
+            if (build_ephemeral_endpoint(cfg.rank, ?hello_ep) == 0) { ret D.Error.backend{}; }
+            val lerr: D.Error = listen(?peer_ln, hello_ep);
+            if (!sel lerr.ok) { ret lerr; }
+        }
+
+        var peer_eps: *net_local.Endpoint = nil;
+        if (w > 2) {
+            val er: res[*net_local.Endpoint, A.Error] = A.zallocate[net_local.Endpoint](?st.alloc, w);
+            if (sel er.err) { ret D.Error.allocation{}; }
+            peer_eps = er.ok;
+        }
+        fin {
+            if (peer_eps != nil) { A.deallocate[net_local.Endpoint](?st.alloc, peer_eps, w); }
+        }
+
+        var local_uid: u64 = 0;
+        if (capture_local_uid(?local_uid) == 0) { ret D.Error.backend{}; }
+
+        var r0_stream: net_local.Stream;
+        val cst:       u8 = IO.connect_deadline(cfg.endpoint, deadline, ?r0_stream);
+        if (cst != W.IO_OK) { ret map_io_err(cst); }
+        if (peer_uid_allowed(?r0_stream, local_uid) == 0) {
+            close_stream_abortive(?r0_stream);
+            ret D.Error.peer_rejected{};
+        }
+        IO.peer_init(?st.peers[0], r0_stream);
+
+        val my_id: G.PeerIdentity = G.capture_identity(device);
+        val herr:  D.Error        = send_boot_hello(?st.peers[0].stream, w, cfg.rank, chunk_bytes, ?my_id, ?hello_ep, deadline);
+        if (!sel herr.ok) { ret herr; }
+
+        var plan: W.BootPlanHeader;
+        val perr: D.Error = recv_boot_plan(?st.peers[0].stream, w, chunk_bytes, ?my_id, peer_eps, deadline, ?plan);
+        if (!sel perr.ok) { ret perr; }
+
+        val m_err: D.Error = run_phase2_mesh(st, ?peer_ln, peer_eps, local_uid, ?plan.session_token, deadline);
+        if (!sel m_err.ok) { ret m_err; }
+
+        var final_mode: u8 = W.MODE_HOST_STAGED;
+        if (plan.planned_mode == W.MODE_PEER_GPU) {
+            var local_failed: u1      = 0;
+            val fd_err:       D.Error = run_fd_exchange_phase(st, plan.slot_stride::usize, deadline, ?local_failed);
+            if (!sel fd_err.ok) { ret fd_err; }
+            val serr: D.Error = send_boot_fd_status(?st.peers[0].stream, local_failed, deadline);
+            if (!sel serr.ok) { ret serr; }
+            val cerr: D.Error = recv_boot_commit(?st.peers[0].stream, deadline, ?final_mode);
+            if (!sel cerr.ok)                                       { ret cerr; }
+            if (local_failed != 0 && final_mode == W.MODE_PEER_GPU) { ret D.Error.mismatch{}; }
+        }
+
+        if (final_mode == W.MODE_HOST_STAGED) {
+            E.destroy_state_gpu(st);
+            st.mode        = W.MODE_HOST_STAGED;
+            st.slot_stride = 0;
+            st.gpu_ready   = 0;
+        }
+        or {
+            st.mode        = W.MODE_PEER_GPU;
+            st.slot_stride = plan.slot_stride::usize;
+            st.gpu_ready   = 1;
+        }
+
+        E.bind_group(g, st, device, cfg.timeout_ms);
+        committed = 1;
+        ret D.Error.ok{};
+    }
+
+    fun join_single_rank(g: *D.Group, alloc: *A.Allocator, device: *B.Device, cfg: *Config, chunk_bytes: usize) D.Error {
+        var st:   *E.LocalState = nil;
+        val aerr: D.Error       = alloc_state(alloc, device, 1, 0, chunk_bytes, ?st);
+        if (!sel aerr.ok) { ret aerr; }
+
+        val my_id: G.PeerIdentity = G.capture_identity(device);
+        if (my_id.exportable != 0 &&
+            G.init_local_gpu(?st.gpu, ?st.alloc, 1, 0, chunk_bytes, device, my_id.sb_align)) {
+            st.mode        = W.MODE_PEER_GPU;
+            st.slot_stride = st.gpu.slot_stride;
+            st.gpu_ready   = 1;
+        }
+        or {
+            E.destroy_state_gpu(st);
+            st.mode        = W.MODE_HOST_STAGED;
+            st.slot_stride = 0;
+            st.gpu_ready   = 0;
+        }
+        E.bind_group(g, st, device, cfg.timeout_ms);
+        ret D.Error.ok{};
+    }
+
+    # join a multi-process group as rank 0 using a pre-bound Listener
+    #
+    # validates all arguments before taking ownership of ln; once validation succeeds,
+    # ln is consumed and closed before join_listener returns on both success and error.
+    # ---
+    # ln:     active Listener owned by rank 0
+    # g:      empty destination D.Group
+    # alloc:  allocator whose backing outlives g
+    # device: backend device bound to rank 0
+    # cfg:    bootstrap configuration (world >= 2, rank == 0)
+    # ret:    D.Error.ok on success, or configuration/allocation/mismatch/timeout/peer_lost/backend
+    pub fun join_listener(ln: *Listener, g: *D.Group, alloc: *A.Allocator, device: *B.Device, cfg: Config) D.Error {
+        if (ln == nil || ln.active == 0) { ret D.Error.configuration{}; }
+        var cfg_copy:    Config  = cfg;
+        var chunk_bytes: usize   = 0;
+        var startup_ms:  u64     = 0;
+        val verr:        D.Error = validate_common(g, alloc, device, ?cfg_copy, ?chunk_bytes, ?startup_ms);
+        if (!sel verr.ok)                             { ret verr; }
+        if (cfg_copy.world < 2 || cfg_copy.rank != 0) { ret D.Error.configuration{}; }
+
+        var sock: net_local.Listener = ln.socket;
+        @ln = Listener{};
+        fin {
+            val ignored: err[io_error.Error] = net_local.listener_close(?sock);
+            if (sel ignored.err) {
+                sock = net_local.Listener{};
+            }
+        }
+        ret bootstrap_rank0(?sock, g, alloc, device, ?cfg_copy, chunk_bytes, startup_ms);
+    }
+
+    # join a local-socket multi-process group (or a socketless single-rank group when world == 1)
+    # ---
+    # g:      empty destination D.Group
+    # alloc:  allocator whose backing outlives g
+    # device: backend device bound to this rank
+    # cfg:    bootstrap configuration
+    # ret:    D.Error.ok on success, or configuration/allocation/mismatch/timeout/peer_lost/backend
+    pub fun join(g: *D.Group, alloc: *A.Allocator, device: *B.Device, cfg: Config) D.Error {
+        var cfg_copy:    Config  = cfg;
+        var chunk_bytes: usize   = 0;
+        var startup_ms:  u64     = 0;
+        val verr:        D.Error = validate_common(g, alloc, device, ?cfg_copy, ?chunk_bytes, ?startup_ms);
+        if (!sel verr.ok) { ret verr; }
+        if (cfg_copy.world == 1) {
+            ret join_single_rank(g, alloc, device, ?cfg_copy, chunk_bytes);
+        }
+        if (cfg_copy.rank == 0) {
+            var ln:   Listener;
+            val lerr: D.Error = listen(?ln, cfg_copy.endpoint);
+            if (!sel lerr.ok) { ret lerr; }
+            ret join_listener(?ln, g, alloc, device, cfg_copy);
+        }
+        ret bootstrap_worker(g, alloc, device, ?cfg_copy, chunk_bytes, startup_ms);
+    }
+}
