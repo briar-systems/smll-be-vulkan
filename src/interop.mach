@@ -688,6 +688,7 @@ fun submit_handoff(
         dev.commands.vkCmdPipelineBarrier2 != nil &&
         dev.commands.vkQueueSubmit2 != nil;
 
+    # without the maintenance8 all-stages flag, wait at ALL_COMMANDS to order the acquire itself
     if (use_sync2) {
         var b2: vk.BufferMemoryBarrier2 = vk.BufferMemoryBarrier2{
             sType:               vk.STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
@@ -732,9 +733,6 @@ fun submit_handoff(
             value:     sv,
             stageMask: vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT
         };
-        if (!is_release) {
-            sem_info.stageMask = vk.PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_2_TRANSFER_BIT;
-        }
         var sub2: vk.SubmitInfo2 = vk.SubmitInfo2{
             sType:                  vk.STRUCTURE_TYPE_SUBMIT_INFO_2,
             commandBufferInfoCount: 1,
@@ -777,7 +775,7 @@ fun submit_handoff(
         f.recording = 0;
         if (dev.commands.vkEndCommandBuffer(f.cmd) != vk.SUCCESS) { ret 0; }
 
-        var wait_stage: u32                            = vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_TRANSFER_BIT;
+        var wait_stage: u32                            = vk.PIPELINE_STAGE_ALL_COMMANDS_BIT;
         var sem_handle: vk.Semaphore                   = sem;
         var val_u:      u64                            = sem_value;
         var tl_info:    vk.TimelineSemaphoreSubmitInfo = vk.TimelineSemaphoreSubmitInfo{
@@ -1106,6 +1104,7 @@ rec MockState {
     next_handle:          usize;
     last_src_family:      u32;
     last_dst_family:      u32;
+    last_wait_stage:      u64;
     fail_alloc_mem:       u1;
     fail_bind_mem:        u1;
     fail_import_sem:      u1;
@@ -1448,14 +1447,22 @@ fun mk_barrier2(cmd: vk.CommandBuffer, dep: *vk.DependencyInfo) {
 #[testing]
 #[convention("platform")]
 fun mk_submit1(q: vk.Queue, count: u32, info: *vk.SubmitInfo, fence: vk.Fence) i32 {
-    ms.submit1_calls = ms.submit1_calls + 1;
+    ms.submit1_calls   = ms.submit1_calls + 1;
+    ms.last_wait_stage = 0;
+    if (count == 1 && info != nil && info.waitSemaphoreCount == 1 && info.pWaitDstStageMask != nil) {
+        ms.last_wait_stage = info.pWaitDstStageMask[0]::u64;
+    }
     ret vk.SUCCESS;
 }
 
 #[testing]
 #[convention("platform")]
 fun mk_submit2(q: vk.Queue, count: u32, info: *vk.SubmitInfo2, fence: vk.Fence) i32 {
-    ms.submit2_calls = ms.submit2_calls + 1;
+    ms.submit2_calls   = ms.submit2_calls + 1;
+    ms.last_wait_stage = 0;
+    if (count == 1 && info != nil && info.waitSemaphoreInfoCount == 1 && info.pWaitSemaphoreInfos != nil) {
+        ms.last_wait_stage = info.pWaitSemaphoreInfos[0].stageMask;
+    }
     ret vk.SUCCESS;
 }
 
@@ -1631,6 +1638,7 @@ test interop__dedicated_allocation_and_no_dup_features {
     if (ms.barrier2_calls != 1 || ms.submit2_calls != 1 || ms.last_dst_family != vk.QUEUE_FAMILY_EXTERNAL) { ret 17; }
     if (!acquire_from_external(?bd, ?b1, 0, 0, ?sem, 1, 1))                                                { ret 18; }
     if (ms.barrier2_calls != 2 || ms.submit2_calls != 2 || ms.last_src_family != vk.QUEUE_FAMILY_EXTERNAL) { ret 19; }
+    if (ms.last_wait_stage != vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT)                                        { ret 21; }
 
     destroy_semaphore(?bd, ?sem);
     free_external_buffer(?bd, ?ext_buf);
@@ -1783,6 +1791,7 @@ test interop__fallback_v12_barriers_and_external_quarantine {
     if (ms.barrier1_calls != 1 || ms.submit1_calls != 1 || ms.submit2_calls != 0) { ret 7; }
     if (!acquire_from_external(?bd, ?wrap, 0, 0, ?sem, 1, 1))                     { ret 8; }
     if (ms.barrier1_calls != 2 || ms.submit1_calls != 2)                          { ret 9; }
+    if (ms.last_wait_stage != vk.PIPELINE_STAGE_ALL_COMMANDS_BIT)                 { ret 14; }
 
     quarantine_external(?bd, ?ext_buf, ?sem, 3);
     if (!ext_buf.quarantined || ext_buf.alloc != nil) { ret 10; }
