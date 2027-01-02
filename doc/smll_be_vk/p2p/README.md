@@ -4,14 +4,12 @@
 
 in-process single-host Vulkan peer-to-peer transport implementing smll.dist.Group
 
-coordinates world ranks inside one process over exportable Vulkan devices
-using opaque-FD buffer and timeline-semaphore handoff with strict one-to-one
-VK_QUEUE_FAMILY_EXTERNAL ownership transfers and the pure Vulkan 1.1
-p2p_reduce shader. falls back transparently to host-staged collectives and
-point-to-point transfers matching smll.dist.rendezvous bit-for-bit whenever
-any participating device is non-exportable or peer FD import fails. designed
-so multi-process bootstrap (#144) can reuse p2p.math, p2p.pipeline, the peer
-handle table, GPU execution engine, and timeout quarantine directly
+independent handles on the same physical GPU and driver can exchange opaque
+FDs for buffers and timeline semaphores using VK_QUEUE_FAMILY_EXTERNAL
+ownership transfers and the Vulkan 1.1 p2p_reduce shader. distinct GPUs use
+host staging. collectives check every rank before exchanging descriptors.
+send and recv also check their endpoints when they run before a collective.
+unavailable interop or a failed import selects host staging as well.
 
 The directory's root module is [`smll_be_vk.p2p`](../p2p.md).
 

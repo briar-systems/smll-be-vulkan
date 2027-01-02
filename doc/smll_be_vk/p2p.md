@@ -4,14 +4,12 @@
 
 in-process single-host Vulkan peer-to-peer transport implementing smll.dist.Group
 
-coordinates world ranks inside one process over exportable Vulkan devices
-using opaque-FD buffer and timeline-semaphore handoff with strict one-to-one
-VK_QUEUE_FAMILY_EXTERNAL ownership transfers and the pure Vulkan 1.1
-p2p_reduce shader. falls back transparently to host-staged collectives and
-point-to-point transfers matching smll.dist.rendezvous bit-for-bit whenever
-any participating device is non-exportable or peer FD import fails. designed
-so multi-process bootstrap (#144) can reuse p2p.math, p2p.pipeline, the peer
-handle table, GPU execution engine, and timeout quarantine directly
+independent handles on the same physical GPU and driver can exchange opaque
+FDs for buffers and timeline semaphores using VK_QUEUE_FAMILY_EXTERNAL
+ownership transfers and the Vulkan 1.1 p2p_reduce shader. distinct GPUs use
+host staging. collectives check every rank before exchanging descriptors.
+send and recv also check their endpoints when they run before a collective.
+unavailable interop or a failed import selects host staging as well.
 
 Source: [`src/p2p.mach`](../../src/p2p.mach)
 
@@ -29,7 +27,7 @@ Source: [`src/p2p.mach`](../../src/p2p.mach)
 | [`world`](#world) | number of ranks configured on f |
 | [`faulted`](#faulted) | whether f is permanently faulted |
 | [`mode`](#mode-1) | current transport mode selected on f |
-| [`peer_gpu_active`](#peer_gpu_active) | whether GPU-to-GPU peer transport is active on f |
+| [`peer_gpu_active`](#peer_gpu_active) | whether opaque-FD peer transport is active on f |
 
 ---
 
@@ -56,7 +54,7 @@ transport mode selected lazily on the first collective or full-world P2P setup
 | Case | Payload | |
 | :--- | :--- | :--- |
 | `pending` |  | no full-world transport probe has completed yet |
-| `peer_gpu` |  | GPU-to-GPU opaque-FD transport with p2p_reduce is active |
+| `peer_gpu` |  | opaque-FD transport on one physical GPU with p2p_reduce is active |
 | `host_staged` |  | transparent host-staged fallback matching smll.dist.rendezvous |
 
 ### Fabric
@@ -238,7 +236,7 @@ current transport mode selected on f
 pub fun peer_gpu_active(f: *Fabric) u1
 ```
 
-whether GPU-to-GPU peer transport is active on f
+whether opaque-FD peer transport is active on f
 
 | Parameter | |
 | :--- | :--- |

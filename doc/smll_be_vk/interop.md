@@ -4,8 +4,8 @@
 
 opt-in external memory and semaphore interop, pinning, and timeout quarantine
 
-provides the shared foundation for cross-device Vulkan peer-to-peer memory and
-semaphore handoff without modifying smll.backend.Device or Command. POSIX
+opaque FD memory and semaphore handoff requires the same physical device
+and driver. compare device_uuid and driver_uuid from info before import. POSIX
 opaque-FD ownership follows Vulkan rules: export_*_fd returns a fresh
 caller-owned FD (or leaves out_fd at -1 on failure). import_*_fd takes fd by
 pointer and sets @fd to -1 the moment the driver accepts ownership, even if a
@@ -269,6 +269,7 @@ pub fun import_memory_fd(d: *smll.backend.Device, fd: *i32, bytes: usize, usage:
 
 import a dedicated buffer backed by a POSIX opaque FD
 
+the caller must verify that device_uuid and driver_uuid match the exporter.
 sets @fd to -1 as soon as vkAllocateMemory succeeds and takes ownership of the
 descriptor, even if vkBindBufferMemory subsequently fails. when @fd remains
 non-negative on failure or abandonment, the caller still owns it and closes it
@@ -392,6 +393,7 @@ pub fun import_semaphore_fd(d: *smll.backend.Device, fd: *i32, timeline: u1, out
 
 import a binary or timeline semaphore permanently from a POSIX opaque FD
 
+the caller must verify that device_uuid and driver_uuid match the exporter.
 sets @fd to -1 as soon as vkImportSemaphoreFdKHR succeeds and transfers
 ownership to the importing Vulkan driver. when @fd remains non-negative on
 failure or abandonment, the caller still owns it and closes it with
