@@ -2614,3 +2614,127 @@ test interop__pin_device_lifetime_and_cross_device_reject {
     if (!B.close(?da)) { ret 43; }
     if (!B.close(?db)) { ret 44; }
 }
+
+test interop__failed_wait_never_blocks_dependent_or_later_peer {
+    # Arm 1: failed external-wait fence during normal B.sync must not wait forever on dependent Frame 1
+    var bd1: B.Device;
+    if (!open_mock(1, ?bd1)) { ret 1; }
+    val dev1: *D.Device = D.resolve_device(?bd1);
+    var src1: ExternalBuffer;
+    var dst1: ExternalBuffer;
+    if (!alloc_exportable(?bd1, 64, 0, 0, ?src1)) { ret 2; }
+    if (!alloc_exportable(?bd1, 64, 0, 0, ?dst1)) { ret 3; }
+    var sem1: ExternalSemaphore;
+    if (!create_exportable_semaphore(?bd1, 1, 0, ?sem1)) { ret 4; }
+
+    ms.sem_counter = 4;
+    if (!acquire_external_buffer(?bd1, ?src1, 0, 0, ?sem1, 5, 1)) { ret 5; }
+    if (!copy_external_to_external(?bd1, ?dst1, 0, ?src1, 0, 64)) { ret 6; }
+    if (!dev1.frames[0].pending || !dev1.frames[0].external_wait || !dev1.frames[1].recording || dev1.current != 1) {
+        ret 7;
+    }
+
+    ms.wait_fence_target     = dev1.frames[0].fence;
+    ms.wait_fence_target_res = vk.ERROR_OUT_OF_HOST_MEMORY;
+    ms.wait_fences_res       = vk.SUCCESS;
+    ms.forever_wait_calls    = 0;
+    if (B.sync(?bd1))                                       { ret 8; }
+    if (ms.forever_wait_calls != 1)                         { ret 9; }
+    if (!sel dev1.frames[0].fault.wait_failed)              { ret 10; }
+    if (!dev1.frames[0].pending || !dev1.frames[1].pending) { ret 11; }
+
+    ms.wait_fence_target = nil;
+    ms.sem_counter       = 5;
+    ms.wait_fences_res   = vk.SUCCESS;
+    if (!B.sync(?bd1))                                    { ret 12; }
+    if (dev1.frames[0].pending || dev1.frames[1].pending) { ret 13; }
+
+    free_external_buffer(?bd1, ?src1);
+    free_external_buffer(?bd1, ?dst1);
+    destroy_semaphore(?bd1, ?sem1);
+    bd1.close(bd1.context);
+    if (ms.destroy_dev_calls != 1) { ret 14; }
+
+    # Arm 2: earlier local wait failure must not block forever on subsequent external wait in Frame 1
+    var bd2: B.Device;
+    if (!open_mock(1, ?bd2)) { ret 20; }
+    val dev2: *D.Device = D.resolve_device(?bd2);
+    var src2: ExternalBuffer;
+    var dst2: ExternalBuffer;
+    if (!alloc_exportable(?bd2, 64, 0, 0, ?src2)) { ret 21; }
+    if (!alloc_exportable(?bd2, 64, 0, 0, ?dst2)) { ret 22; }
+    var sem2: ExternalSemaphore;
+    if (!create_exportable_semaphore(?bd2, 1, 0, ?sem2)) { ret 23; }
+
+    if (!copy_external_to_external(?bd2, ?dst2, 0, ?src2, 0, 64)) { ret 24; }
+    if (!D.flush_frames(dev2))                                    { ret 25; }
+    ms.sem_counter = 4;
+    if (!acquire_external_buffer(?bd2, ?src2, 0, 0, ?sem2, 5, 1)) { ret 26; }
+    if (!dev2.frames[0].pending || dev2.frames[0].external_wait != 0 ||
+        !dev2.frames[1].pending || !dev2.frames[1].external_wait || dev2.current != 2) {
+        ret 27;
+    }
+
+    ms.wait_fence_target     = dev2.frames[0].fence;
+    ms.wait_fence_target_res = vk.ERROR_OUT_OF_HOST_MEMORY;
+    ms.wait_fences_res       = vk.SUCCESS;
+    ms.forever_wait_calls    = 0;
+    if (B.sync(?bd2))                                       { ret 28; }
+    if (ms.forever_wait_calls != 1)                         { ret 29; }
+    if (!sel dev2.frames[0].fault.wait_failed)              { ret 30; }
+    if (!dev2.frames[0].pending || !dev2.frames[1].pending) { ret 31; }
+
+    ms.wait_fence_target = nil;
+    ms.sem_counter       = 5;
+    ms.wait_fences_res   = vk.SUCCESS;
+    if (!B.sync(?bd2))                                    { ret 32; }
+    if (dev2.frames[0].pending || dev2.frames[1].pending) { ret 33; }
+
+    free_external_buffer(?bd2, ?src2);
+    free_external_buffer(?bd2, ?dst2);
+    destroy_semaphore(?bd2, ?sem2);
+    bd2.close(bd2.context);
+    if (ms.destroy_dev_calls != 1) { ret 34; }
+}
+
+test interop__poll_frames_drains_retained_on_idle_queue {
+    var bd: B.Device;
+    if (!open_mock(1, ?bd)) { ret 1; }
+    val dev:  *D.Device = D.resolve_device(?bd);
+    var qsem: ExternalSemaphore;
+    if (!create_exportable_semaphore(?bd, 1, 0, ?qsem)) { ret 2; }
+    var qbuf: ExternalBuffer;
+    if (!alloc_exportable(?bd, 64, 0, 0, ?qbuf)) { ret 3; }
+
+    ms.sem_counter = 4;
+    quarantine_external(?bd, ?qbuf, ?qsem, 5);
+    if (qbuf.quarantined != 1 || dev.quarantine == nil) { ret 4; }
+
+    val destroys_start: u32 = ms.destroy_buf_calls;
+    ms.forever_wait_calls = 0;
+    ms.wait_fences_res    = vk.SUCCESS;
+
+    var iter: u32 = 0;
+    for (iter < 8) {
+        var src: ExternalBuffer;
+        var dst: ExternalBuffer;
+        if (!alloc_exportable(?bd, 64, 0, 0, ?src))                { ret 5; }
+        if (!alloc_exportable(?bd, 64, 0, 0, ?dst))                { ret 6; }
+        if (!copy_external_to_external(?bd, ?dst, 0, ?src, 0, 64)) { ret 7; }
+        free_external_buffer(?bd, ?dst);
+        if (!D.flush_frames(dev)) { ret 8; }
+        free_external_buffer(?bd, ?src);
+        if (D.has_queued_or_fault(dev) != 0) { ret 9; }
+        iter = iter + 1;
+    }
+
+    if (ms.destroy_buf_calls != destroys_start + 16)    { ret 10; }
+    if (ms.forever_wait_calls != 0)                     { ret 11; }
+    if (qbuf.quarantined != 1 || dev.quarantine == nil) { ret 12; }
+
+    ms.sem_counter = 5;
+    if (reclaim_quarantine(?bd) != 1) { ret 13; }
+    destroy_semaphore(?bd, ?qsem);
+    bd.close(bd.context);
+    if (ms.destroy_dev_calls != 1) { ret 14; }
+}

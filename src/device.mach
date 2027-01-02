@@ -2057,39 +2057,12 @@ fun poll_frames(d: *Device) {
     if (d == nil || d.device == nil || d.device_lost != 0 || d.commands.vkWaitForFences == nil) { ret; }
     var k: u32 = 0;
     for (k < FRAMES) {
+        if (d.device_lost) { brk; }
         val f: *Frame = ?d.frames[(d.current + k) % FRAMES];
-        if (f.pending && (sel f.fault.none || sel f.fault.wait_failed) && f.fence != nil) {
-            val r: i32 = d.commands.vkWaitForFences(d.device, 1, ?f.fence, 1, 0);
-            if (r == vk.SUCCESS) {
-                f.pending       = 0;
-                f.external_wait = 0;
-                f.handoff_sem   = nil;
-                f.fault         = FrameFault.reset_failed{};
-                drain_retained_sems(d);
-            }
-            or (r == vk.ERROR_DEVICE_LOST) {
-                d.device_lost = 1;
-                f.fault       = FrameFault.wait_failed{};
-                brk;
-            }
-            or (r != vk.TIMEOUT) {
-                f.fault = FrameFault.wait_failed{};
-            }
-        }
-        if (!d.device_lost && sel f.fault.reset_failed && f.fence != nil && d.commands.vkResetFences != nil) {
-            val r_reset: i32 = d.commands.vkResetFences(d.device, 1, ?f.fence);
-            if (r_reset == vk.SUCCESS) {
-                f.fault = FrameFault.none{};
-                harvest(d, f);
-                if (d.device_lost) { brk; }
-            }
-            or (r_reset == vk.ERROR_DEVICE_LOST) {
-                d.device_lost = 1;
-                brk;
-            }
-        }
+        if ((f.pending || sel f.fault.reset_failed) && !retire_frame(d, f, 0)) { brk; }
         k = k + 1;
     }
+    if (!has_unproven_submission(d) && !has_recording_frame(d)) { drain_retained(d); }
 }
 
 # whether any unproven quarantined allocation still references sem
@@ -3305,24 +3278,33 @@ fun ready(d: *Device, work: usize) u1 {
     ret flush(d) && begin(d);
 }
 
-# wait for a submitted frame
-fun wait(d: *Device, f: *Frame) u1 {
-    if (d.device_lost || sel f.fault.submit_failed) { ret 0; }
-    if (f.pending) {
-        val r_wait: i32 = d.commands.vkWaitForFences(d.device, 1, ?f.fence, 1, FOREVER);
-        if (r_wait != vk.SUCCESS) {
+# retire one submitted frame by waiting or polling its fence, resetting the fence, and harvesting timestamps
+fun retire_frame(d: *Device, f: *Frame, blocking: u1) u1 {
+    if (d == nil || f == nil || d.device == nil || d.device_lost != 0 || sel f.fault.submit_failed) { ret 0; }
+    if (f.pending != 0) {
+        if (f.fence == nil || d.commands.vkWaitForFences == nil) { ret 0; }
+        var timeout: u64 = 0;
+        if (blocking) { timeout = FOREVER; }
+        val r_wait: i32 = d.commands.vkWaitForFences(d.device, 1, ?f.fence, 1, timeout);
+        if (r_wait == vk.SUCCESS) {
+            f.pending       = 0;
+            f.external_wait = 0;
+            f.handoff_sem   = nil;
+            f.fault         = FrameFault.reset_failed{};
+            drain_retained_sems(d);
+        }
+        or (r_wait == vk.TIMEOUT && !blocking) {
+            ret 0;
+        }
+        or {
             f.fault = FrameFault.wait_failed{};
             if (r_wait == vk.ERROR_DEVICE_LOST) { d.device_lost = 1; }
             ret 0;
         }
-        f.pending       = 0;
-        f.external_wait = 0;
-        f.handoff_sem   = nil;
-        f.fault         = FrameFault.reset_failed{};
-        drain_retained_sems(d);
     }
     val needs_reset: u1 = sel f.fault.reset_failed;
     if (needs_reset) {
+        if (f.fence == nil || d.commands.vkResetFences == nil) { ret 0; }
         val r_reset: i32 = d.commands.vkResetFences(d.device, 1, ?f.fence);
         if (r_reset != vk.SUCCESS) {
             if (r_reset == vk.ERROR_DEVICE_LOST) { d.device_lost = 1; }
@@ -3333,6 +3315,11 @@ fun wait(d: *Device, f: *Frame) u1 {
         if (d.device_lost) { ret 0; }
     }
     ret 1;
+}
+
+# wait for a submitted frame
+fun wait(d: *Device, f: *Frame) u1 {
+    ret retire_frame(d, f, 1);
 }
 
 # submit the current frame, if any commands were recorded, and move to the next
@@ -3386,38 +3373,12 @@ fun settle(d: *Device) u1 {
             brk;
         }
         val f: *Frame = ?d.frames[(d.current + k) % FRAMES];
-        if (!flushed && f.pending && f.external_wait) {
-            if (f.fence == nil || d.commands.vkWaitForFences == nil) {
+        if (f.pending || sel f.fault.reset_failed) {
+            val block: u1 = flushed || !f.external_wait;
+            if (!retire_frame(d, f, block)) {
                 waited = 0;
                 brk;
             }
-            val r: i32 = d.commands.vkWaitForFences(d.device, 1, ?f.fence, 1, 0);
-            if (r == vk.SUCCESS) {
-                f.pending       = 0;
-                f.external_wait = 0;
-                f.handoff_sem   = nil;
-                f.fault         = FrameFault.reset_failed{};
-                drain_retained_sems(d);
-                if (!wait(d, f)) { waited = 0; }
-            }
-            or (r == vk.ERROR_DEVICE_LOST) {
-                d.device_lost = 1;
-                f.fault       = FrameFault.wait_failed{};
-                waited        = 0;
-                brk;
-            }
-            or (r == vk.TIMEOUT) {
-                waited = 0;
-                brk;
-            }
-            or {
-                f.fault = FrameFault.wait_failed{};
-                waited  = 0;
-                brk;
-            }
-        }
-        or ((f.pending || sel f.fault.reset_failed) && !wait(d, f)) {
-            waited = 0;
         }
         k = k + 1;
     }
@@ -8275,24 +8236,29 @@ test custom_dispatch_records_and_orders_hazards {
 
 #[testing]
 rec ProfMock {
-    create_calls:   u32;
-    destroy_calls:  u32;
-    fail_create_at: u32;
-    reset_calls:    u32;
-    write_calls:    u32;
-    get_calls:      u32;
-    get_result:     i32;
-    wait_result:    i32;
-    next_pool:      usize;
-    last_stage:     i32;
-    stages:         [QUERIES * 4]i32;
-    stage_count:    u32;
-    pool_raw:       [FRAMES][QUERIES]u64;
-    auto_ticks:     u1;
-    tick_cursor:    u64;
-    harvest_order:  [FRAMES * 4]usize;
-    harvest_count:  u32;
-    copy_calls:     u32;
+    create_calls:           u32;
+    destroy_calls:          u32;
+    fail_create_at:         u32;
+    reset_calls:            u32;
+    write_calls:            u32;
+    get_calls:              u32;
+    get_result:             i32;
+    wait_result:            i32;
+    wait_fence_target:      vk.Fence;
+    wait_fence_target_res:  i32;
+    reset_fence_target:     vk.Fence;
+    reset_fence_target_res: i32;
+    reset_fence_result:     i32;
+    next_pool:              usize;
+    last_stage:             i32;
+    stages:                 [QUERIES * 4]i32;
+    stage_count:            u32;
+    pool_raw:               [FRAMES][QUERIES]u64;
+    auto_ticks:             u1;
+    tick_cursor:            u64;
+    harvest_order:          [FRAMES * 4]usize;
+    harvest_count:          u32;
+    copy_calls:             u32;
 }
 
 #[testing]
@@ -8300,10 +8266,11 @@ var pm: ProfMock;
 
 #[testing]
 fun pm_reset() {
-    pm             = ProfMock{};
-    pm.get_result  = vk.SUCCESS;
-    pm.wait_result = vk.SUCCESS;
-    pm.next_pool   = 0x900;
+    pm                    = ProfMock{};
+    pm.get_result         = vk.SUCCESS;
+    pm.wait_result        = vk.SUCCESS;
+    pm.reset_fence_result = vk.SUCCESS;
+    pm.next_pool          = 0x900;
 }
 
 #[testing]
@@ -8376,7 +8343,19 @@ fun pm_get_query_pool_results(device: vk.Device, pool: vk.QueryPool, first: u32,
 #[testing]
 #[convention("platform")]
 fun pm_wait_fences(device: vk.Device, count: u32, fences: *vk.Fence, wait_all: u32, timeout: u64) i32 {
+    if (count == 1 && fences != nil && pm.wait_fence_target != nil && fences[0] == pm.wait_fence_target) {
+        ret pm.wait_fence_target_res;
+    }
     ret pm.wait_result;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_reset_fences(device: vk.Device, count: u32, fences: *vk.Fence) i32 {
+    if (count == 1 && fences != nil && pm.reset_fence_target != nil && fences[0] == pm.reset_fence_target) {
+        ret pm.reset_fence_target_res;
+    }
+    ret pm.reset_fence_result;
 }
 
 #[testing]
@@ -8396,6 +8375,7 @@ fun wire_prof_mock(d: *Device) {
     d.commands.vkCmdWriteTimestamp   = pm_cmd_write_timestamp;
     d.commands.vkGetQueryPoolResults = pm_get_query_pool_results;
     d.commands.vkWaitForFences       = pm_wait_fences;
+    d.commands.vkResetFences         = pm_reset_fences;
     d.commands.vkCmdCopyBuffer       = pm_cmd_copy_buffer;
 }
 
@@ -8694,6 +8674,125 @@ test profiler__frames_and_wrap {
     val at: usize = stage(?d, 4);
     profile_finish_item(?d, 0);
     if (at == INVALID::usize || d.current != 1) { ret 23; }
+}
+
+test profiler__poll_and_reset_preserve_fifo_harvest_order {
+    val T:  u64 = 1u64 << 36;
+    val t3: u64 = 3 * (T / 8);
+    val t5: u64 = 5 * (T / 8);
+    val t2: u64 = 2 * (T / 8);
+
+    var a:     A.Allocator;
+    val ready: err[A.Error] = page.make(?a);
+    if (sel ready.err) { ret 1; }
+
+    var good_words: [4]u32  = [4]u32{0x07230203, 0x00010000, 0, 1};
+    val good_ptr:   ptr     = ?good_words[0];
+    var prog:       Program = Program{code: good_ptr, bytes: 16, entry: "empty", bindings: 0, param_len: 0};
+
+    # Arm 1: Frame 0 polls TIMEOUT while Frame 1 would poll SUCCESS
+    pm_reset();
+    var d: Device;
+    d.allocator = a;
+    wire_prof_mock(?d);
+    d.timestamp_bits         = 36;
+    d.limits.timestampPeriod = 1.0f32;
+    reset_custom_frames(?d, 0);
+
+    var bd: B.Device = B.Device{
+        context:     ?d,
+        supports:    supports,
+        dispatch:    dispatch,
+        synchronize: sync,
+        close:       close,
+        profiler:    B.Profiler{start: profile_start, label: profile_label, stop: profile_stop}
+    };
+    var k: B.Kernel;
+    cm = CustomMock{next_handle: 0x528};
+    if (!compile(?bd, ?prog, ?k)) { ret 2; }
+    fin { B.release_kernel(?k); }
+
+    var samples: [2]B.Sample;
+    if (!B.profile_start(?bd, ?samples[0], 2)) { ret 3; }
+
+    var cmd: B.Command = B.Command{kind: B.Kind.custom{B.Custom{kernel: ?k, grid: [3]u32{1, 1, 1}}}};
+    if (!dispatch(?d, ?cmd)) { ret 4; }
+    pm.pool_raw[0][0] = 0;
+    pm.pool_raw[0][1] = t3;
+    if (!flush(?d))          { ret 5; }
+    if (!dispatch(?d, ?cmd)) { ret 6; }
+    pm.pool_raw[1][0] = t3;
+    pm.pool_raw[1][1] = t5;
+    if (!flush(?d)) { ret 7; }
+
+    pm.wait_fence_target     = d.frames[0].fence;
+    pm.wait_fence_target_res = vk.TIMEOUT;
+    pm.wait_result           = vk.SUCCESS;
+    poll_frames(?d);
+    if (pm.harvest_count != 0)                        { ret 8; }
+    if (!d.frames[0].pending || !d.frames[1].pending) { ret 9; }
+
+    pm.wait_fence_target = nil;
+    var seen: usize = 0;
+    bd.pending = 1;
+    if (!B.profile_stop(?bd, ?seen) || seen != 2)                                      { ret 10; }
+    if (pm.harvest_count != 2 || pm.harvest_order[0] != 0 || pm.harvest_order[1] != 1) { ret 11; }
+    if (samples[0].start_ns != 0 || samples[0].duration_ns != t3)                      { ret 12; }
+    if (samples[1].start_ns != t3 || samples[1].duration_ns != t2)                     { ret 13; }
+
+    # Arm 2: Frame 0 polls SUCCESS, vkResetFences returns OOM while Frame 1 is pending
+    pm_reset();
+    var d2: Device;
+    d2.allocator = a;
+    wire_prof_mock(?d2);
+    d2.timestamp_bits         = 36;
+    d2.limits.timestampPeriod = 1.0f32;
+    reset_custom_frames(?d2, 0);
+
+    var bd2: B.Device = B.Device{
+        context:     ?d2,
+        supports:    supports,
+        dispatch:    dispatch,
+        synchronize: sync,
+        close:       close,
+        profiler:    B.Profiler{start: profile_start, label: profile_label, stop: profile_stop}
+    };
+    var k2: B.Kernel;
+    cm = CustomMock{next_handle: 0x538};
+    if (!compile(?bd2, ?prog, ?k2)) { ret 19; }
+    fin { B.release_kernel(?k2); }
+
+    var samples2: [2]B.Sample;
+    if (!B.profile_start(?bd2, ?samples2[0], 2)) { ret 20; }
+
+    var cmd2: B.Command = B.Command{kind: B.Kind.custom{B.Custom{kernel: ?k2, grid: [3]u32{1, 1, 1}}}};
+    if (!dispatch(?d2, ?cmd2)) { ret 21; }
+    pm.pool_raw[0][0] = 0;
+    pm.pool_raw[0][1] = t3;
+    if (!flush(?d2))           { ret 22; }
+    if (!dispatch(?d2, ?cmd2)) { ret 23; }
+    pm.pool_raw[1][0] = t3;
+    pm.pool_raw[1][1] = t5;
+    if (!flush(?d2)) { ret 24; }
+
+    pm.wait_fence_target      = nil;
+    pm.wait_result            = vk.SUCCESS;
+    pm.reset_fence_target     = d2.frames[0].fence;
+    pm.reset_fence_target_res = vk.ERROR_OUT_OF_HOST_MEMORY;
+    pm.reset_fence_result     = vk.SUCCESS;
+    poll_frames(?d2);
+    if (!sel d2.frames[0].fault.reset_failed) { ret 25; }
+    if (pm.harvest_count != 0)                { ret 26; }
+    if (!d2.frames[1].pending)                { ret 27; }
+
+    pm.reset_fence_target = nil;
+    pm.reset_fence_result = vk.SUCCESS;
+    var seen2: usize = 0;
+    bd2.pending = 1;
+    if (!B.profile_stop(?bd2, ?seen2) || seen2 != 2)                                   { ret 28; }
+    if (pm.harvest_count != 2 || pm.harvest_order[0] != 0 || pm.harvest_order[1] != 1) { ret 29; }
+    if (samples2[0].start_ns != 0 || samples2[0].duration_ns != t3)                    { ret 30; }
+    if (samples2[1].start_ns != t3 || samples2[1].duration_ns != t2)                   { ret 31; }
 }
 
 test profiler__start_stages_and_group_clamp {
@@ -11324,12 +11423,12 @@ test frame_failure__wait_and_reset_failures_distinguished {
     d1.current           = 0;
     fm.wait_fence_target = d1.frames[0].fence;
     fm.wait_res          = vk.ERROR_OUT_OF_HOST_MEMORY;
-    if (settle(d1))                                   { ret 3; }
-    if (fm_wait_count(d1.frames[0].fence) != 1)       { ret 4; }
-    if (fm_wait_count(d1.frames[1].fence) != 1)       { ret 5; }
-    if (fm_wait_count(d1.frames[2].fence) != 1)       { ret 6; }
-    if (!d1.frames[0].pending)                        { ret 7; }
-    if (d1.frames[1].pending || d1.frames[2].pending) { ret 8; }
+    if (settle(d1))                                     { ret 3; }
+    if (fm_wait_count(d1.frames[0].fence) != 1)         { ret 4; }
+    if (fm_wait_count(d1.frames[1].fence) != 0)         { ret 5; }
+    if (fm_wait_count(d1.frames[2].fence) != 0)         { ret 6; }
+    if (!d1.frames[0].pending)                          { ret 7; }
+    if (!d1.frames[1].pending || !d1.frames[2].pending) { ret 8; }
 
     bd1.release(bd1.context, ?buf1);
     if (fm.destroy_buf_calls != 0) { ret 9; }
@@ -11347,9 +11446,10 @@ test frame_failure__wait_and_reset_failures_distinguished {
     fm.wait_res          = vk.SUCCESS;
     fm.wait_fence_target = nil;
     fm.wait_idle_res     = vk.SUCCESS;
-    if (!settle(d1))               { ret 12; }
-    if (d1.frames[0].pending)      { ret 13; }
-    if (fm.destroy_buf_calls != 1) { ret 14; }
+    if (!settle(d1))                                                                      { ret 12; }
+    if (d1.frames[0].pending || d1.frames[1].pending || d1.frames[2].pending)             { ret 13; }
+    if (fm_wait_count(d1.frames[1].fence) != 1 || fm_wait_count(d1.frames[2].fence) != 1) { ret 19; }
+    if (fm.destroy_buf_calls != 1)                                                        { ret 14; }
     bd1.close(bd1.context);
     if (fm.destroy_dev_calls != 1) { ret 15; }
     if (fm.free_mem_calls != 1)    { ret 16; }
