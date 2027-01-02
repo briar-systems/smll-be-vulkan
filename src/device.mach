@@ -2184,6 +2184,33 @@ pub fun words(bytes: usize) usize {
     ret (bytes + WORD - 1) / WORD;
 }
 
+# create an unbound buffer without exposing a failed vkCreateBuffer output to free
+# ---
+# d:          open Vulkan device
+# w:          receives the buffer and rounded size only on success
+# bytes:      logical byte length
+# usage:      VkBufferUsageFlags
+# exportable: nonzero to enable OPAQUE_FD external memory
+# ret:        one on success, zero otherwise
+fun create_buffer(d: *Device, w: *Allocation, bytes: usize, usage: u32, exportable: u1) u1 {
+    val size: usize = words(bytes) * WORD;
+
+    var ext_buf: vk.ExternalMemoryBufferCreateInfo = vk.ExternalMemoryBufferCreateInfo{
+        sType:       vk.STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        handleTypes: vk.EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+    };
+    var info: vk.BufferCreateInfo = vk.BufferCreateInfo{
+        sType: vk.STRUCTURE_TYPE_BUFFER_CREATE_INFO, size: size, usage: usage, sharingMode: vk.SHARING_MODE_EXCLUSIVE
+    };
+    if (exportable) { info.pNext = ?ext_buf; }
+
+    var buffer: vk.Buffer;
+    if (d.commands.vkCreateBuffer(d.device, ?info, nil, ?buffer) != vk.SUCCESS) { ret 0; }
+    w.buffer = buffer;
+    w.size   = size;
+    ret 1;
+}
+
 # allocate a dedicated buffer and VkDeviceMemory, bypassing the shared 64 MiB block pool
 # ---
 # d:          open Vulkan device
@@ -2194,20 +2221,9 @@ pub fun words(bytes: usize) usize {
 # exportable: nonzero to chain OPAQUE_FD external memory create and export infos
 # ret:        one on success, zero otherwise (leaving w for free_allocation to clean up)
 pub fun create_dedicated(d: *Device, w: *Allocation, bytes: usize, usage: u32, host: u1, exportable: u1) u1 {
-    val size: usize = words(bytes) * WORD;
-    w.size       = size;
+    if (!create_buffer(d, w, bytes, usage, exportable)) { ret 0; }
     w.dedicated  = 1;
     w.exportable = exportable;
-
-    var ext_buf: vk.ExternalMemoryBufferCreateInfo = vk.ExternalMemoryBufferCreateInfo{
-        sType:       vk.STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
-        handleTypes: vk.EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
-    };
-    var info: vk.BufferCreateInfo = vk.BufferCreateInfo{
-        sType: vk.STRUCTURE_TYPE_BUFFER_CREATE_INFO, size: size, usage: usage, sharingMode: vk.SHARING_MODE_EXCLUSIVE
-    };
-    if (exportable)                                                               { info.pNext = ?ext_buf; }
-    if (d.commands.vkCreateBuffer(d.device, ?info, nil, ?w.buffer) != vk.SUCCESS) { ret 0; }
 
     var requirements: vk.MemoryRequirements;
     d.commands.vkGetBufferMemoryRequirements(d.device, w.buffer, ?requirements);
@@ -2255,13 +2271,7 @@ pub fun create_dedicated(d: *Device, w: *Allocation, bytes: usize, usage: u32, h
 # create a buffer in host memory when host is set, cached where the device has it because the host reads results from it,
 # otherwise in the fastest memory the device can compute on. a failure leaves w for free to clear
 fun create(d: *Device, w: *Allocation, bytes: usize, usage: u32, host: u1) u1 {
-    val size: usize = words(bytes) * WORD;
-    w.size = size;
-
-    var info: vk.BufferCreateInfo = vk.BufferCreateInfo{
-        sType: vk.STRUCTURE_TYPE_BUFFER_CREATE_INFO, size: size, usage: usage, sharingMode: vk.SHARING_MODE_EXCLUSIVE
-    };
-    if (d.commands.vkCreateBuffer(d.device, ?info, nil, ?w.buffer) != vk.SUCCESS) { ret 0; }
+    if (!create_buffer(d, w, bytes, usage, 0)) { ret 0; }
 
     var requirements: vk.MemoryRequirements;
     d.commands.vkGetBufferMemoryRequirements(d.device, w.buffer, ?requirements);
