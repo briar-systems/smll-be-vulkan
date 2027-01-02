@@ -3,6 +3,7 @@
 use smll_be_vk.device;
 use smll_be_vk.interop;
 use smll_be_vk.p2p;
+use smll_be_vk.p2p.local;
 use smll_be_vk.paged;
 
 #[testing]

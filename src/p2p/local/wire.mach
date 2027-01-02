@@ -1,0 +1,845 @@
+# wire framing and little-endian codecs for local-socket P2P coordination and FD handoff
+
+use std.system.capability;
+
+$if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_FILES && capability.HAS_PROCESS && capability.HAS_THREADS && capability.HAS_ENTROPY) {
+    use B:         smll.backend;
+    use D:         smll.dist;
+    use io_error:  std.io.error;
+    use net_local: std.net.local;
+    use std.types.result.res;
+    use std.types.size.usize;
+
+    # wire protocol version for bootstrap, FD batch, and runtime control headers
+    pub val WIRE_VERSION: u8 = 1;
+
+    # magic bytes for bootstrap framing headers ("SVKB")
+    pub val MAGIC_BOOT: [4]u8 = "SVKB";
+
+    # magic bytes for FD batch framing headers ("VKFD")
+    pub val MAGIC_FD: [4]u8 = "VKFD";
+
+    # magic bytes for runtime control framing headers ("SVKC")
+    pub val MAGIC_CTRL: [4]u8 = "SVKC";
+
+    # fixed byte size of the bootstrap header prefix
+    pub val BOOT_HDR_BYTES: usize = 8;
+
+    # maximum endpoint name length encoded in a WireEndpoint record
+    pub val BOOT_EP_MAX_BYTES: usize = 108;
+
+    # fixed wire size of one WireEndpoint record (kind + len + bytes)
+    pub val BOOT_EP_WIRE_BYTES: usize = 110;
+
+    # fixed wire size of a BOOT_HELLO message (8-byte header + 195-byte body)
+    pub val BOOT_HELLO_BYTES: usize = 203;
+
+    # fixed wire size of a BOOT_PLAN header (8-byte header + 29-byte body, before endpoints)
+    pub val BOOT_PLAN_HDR_BYTES: usize = 37;
+
+    # fixed wire size of a PEER_HELLO message (8-byte header + 24-byte body)
+    pub val PEER_HELLO_BYTES: usize = 32;
+
+    # fixed wire size of a PEER_ACK message (8-byte header + 24-byte body)
+    pub val PEER_ACK_BYTES: usize = 32;
+
+    # fixed wire size of a BOOT_FD_STATUS message (8-byte header + 1-byte body)
+    pub val BOOT_FD_STATUS_BYTES: usize = 9;
+
+    # fixed wire size of a BOOT_COMMIT message (8-byte header + 1-byte body)
+    pub val BOOT_COMMIT_BYTES: usize = 9;
+
+    # bootstrap message kinds
+    pub val BOOT_HELLO:     u8 = 1;
+    pub val BOOT_PLAN:      u8 = 2;
+    pub val PEER_HELLO:     u8 = 3;
+    pub val PEER_ACK:       u8 = 4;
+    pub val BOOT_FD_STATUS: u8 = 5;
+    pub val BOOT_COMMIT:    u8 = 6;
+
+    # transport mode codes negotiated during bootstrap
+    pub val MODE_PENDING:     u8 = 0;
+    pub val MODE_PEER_GPU:    u8 = 1;
+    pub val MODE_HOST_STAGED: u8 = 2;
+
+    # bootstrap capability flag bits
+    pub val CAP_DESCRIPTOR_PASSING: u32 = 1;
+    pub val CAP_EXPORTABLE:         u32 = 2;
+
+    # bootstrap FD import status codes
+    pub val FD_STATUS_OK:            u8 = 0;
+    pub val FD_STATUS_IMPORT_FAILED: u8 = 1;
+
+    # length of the random session token exchanged during bootstrap
+    pub val SESSION_TOKEN_BYTES: usize = 16;
+
+    # maximum number of descriptors carried in one FD batch message
+    pub val MAX_FD_BATCH: usize = 4;
+
+    # fixed wire size of an FD batch header
+    pub val FD_HDR_BYTES: usize = 24;
+
+    # single marker byte sent alongside SCM_RIGHTS descriptors
+    pub val FD_MARKER: u8 = 0xA5;
+
+    # FD batch role identifiers
+    pub val FD_ROLE_COLL_COMM:          u8 = 1;
+    pub val FD_ROLE_COLL_DONE:          u8 = 2;
+    pub val FD_ROLE_RING_FWD:           u8 = 3;
+    pub val FD_ROLE_RING_DONE:          u8 = 4;
+    pub val FD_ROLE_P2P_SEND:           u8 = 5;
+    pub val FD_ROLE_P2P_DONE:           u8 = 6;
+    pub val FD_ROLE_ABORT_LOCAL_EXPORT: u8 = 7;
+
+    # fixed wire size of a runtime control header
+    pub val CTRL_HDR_BYTES: usize = 48;
+
+    # runtime control message kinds
+    pub val CTRL_COLL_PREFLIGHT: u8 = 1;
+    pub val CTRL_COLL_PLAN:      u8 = 2;
+    pub val CTRL_COLL_BARRIER:   u8 = 3;
+    pub val CTRL_COLL_DATA:      u8 = 4;
+    pub val CTRL_COLL_DONE:      u8 = 5;
+    pub val CTRL_P2P_PREFLIGHT:  u8 = 6;
+    pub val CTRL_P2P_DATA:       u8 = 7;
+    pub val CTRL_P2P_DONE:       u8 = 8;
+    pub val CTRL_FAULT:          u8 = 9;
+    pub val CTRL_LEAVE:          u8 = 10;
+
+    # transport I/O status codes returned by low-level local-socket helpers
+    pub val IO_OK:          u8 = 0;
+    pub val IO_TIMEOUT:     u8 = 1;
+    pub val IO_PEER_LOST:   u8 = 2;
+    pub val IO_FRAMING_ERR: u8 = 3;
+    pub val IO_BACKEND_ERR: u8 = 4;
+
+    # fixed-size wire encoding of a local transport endpoint
+    # ---
+    # kind:  net_local.FILESYSTEM or net_local.ABSTRACT
+    # len:   active byte count in bytes (1..=BOOT_EP_MAX_BYTES)
+    # bytes: endpoint name bytes, zero-filled past len
+    pub rec WireEndpoint {
+        kind:  u8;
+        len:   u8;
+        bytes: [108]u8;
+    }
+
+    # bootstrap hello payload sent by each rank to the coordinator
+    # ---
+    # world:        total rank count requested by this rank
+    # rank:         zero-based rank index claimed by this rank
+    # chunk_bytes:  local chunk byte size
+    # caps_flags:   bitmask of CAP_DESCRIPTOR_PASSING and CAP_EXPORTABLE
+    # sb_align:     device storage buffer offset alignment
+    # device_uuid:  physical Vulkan device UUID
+    # driver_uuid:  Vulkan driver UUID
+    # pci_bus_info: nonzero when diagnostic PCI fields are populated
+    # pci_domain:   diagnostic PCI domain
+    # pci_bus:      diagnostic PCI bus
+    # pci_device:   diagnostic PCI device
+    # pci_function: diagnostic PCI function
+    # peer_ep:      peer listener endpoint advertised by this rank
+    pub rec BootHello {
+        world:        u64;
+        rank:         u64;
+        chunk_bytes:  u64;
+        caps_flags:   u32;
+        sb_align:     u64;
+        device_uuid:  [16]u8;
+        driver_uuid:  [16]u8;
+        pci_bus_info: u8;
+        pci_domain:   u32;
+        pci_bus:      u32;
+        pci_device:   u32;
+        pci_function: u32;
+        peer_ep:      WireEndpoint;
+    }
+
+    # bootstrap plan header broadcast from coordinator to ranks before peer_ep_count WireEndpoint records
+    # ---
+    # session_token: random session identifier authenticating peer connections
+    # planned_mode:  MODE_PENDING, MODE_PEER_GPU, or MODE_HOST_STAGED
+    # slot_stride:   aligned byte stride per communication slot
+    # peer_ep_count: number of WireEndpoint records immediately following on the wire
+    pub rec BootPlanHeader {
+        session_token: [16]u8;
+        planned_mode:  u8;
+        slot_stride:   u64;
+        peer_ep_count: u32;
+    }
+
+    # peer handshake greeting proving possession of the session token and rank
+    # ---
+    # session_token: session identifier from BootPlanHeader
+    # rank:          sender rank index
+    pub rec PeerHello {
+        session_token: [16]u8;
+        rank:          u64;
+    }
+
+    # peer handshake acknowledgement proving possession of the session token and rank
+    # ---
+    # session_token: session identifier from BootPlanHeader
+    # rank:          responder rank index
+    pub rec PeerAck {
+        session_token: [16]u8;
+        rank:          u64;
+    }
+
+    # FD import readiness report sent by a rank during bootstrap
+    # ---
+    # status: FD_STATUS_OK or FD_STATUS_IMPORT_FAILED
+    pub rec BootFdStatus {
+        status: u8;
+    }
+
+    # final committed transport mode broadcast by the coordinator
+    # ---
+    # final_mode: MODE_PEER_GPU or MODE_HOST_STAGED
+    pub rec BootCommit {
+        final_mode: u8;
+    }
+
+    # framing header preceding an FD marker byte and its descriptors
+    # ---
+    # role:      one of FD_ROLE_* (1..=7)
+    # count:     number of descriptors carried (0..=MAX_FD_BATCH; 0 for FD_ROLE_ABORT_LOCAL_EXPORT)
+    # byte_size: exported buffer size in bytes associated with this batch
+    # seq:       sequence number identifying the slot or transfer
+    pub rec FdBatchHeader {
+        role:      u8;
+        count:     u16;
+        byte_size: u64;
+        seq:       u32;
+    }
+
+    # fixed-size runtime control message header
+    # ---
+    # kind:         one of CTRL_* (1..=10)
+    # op_or_role:   collective op code or role metadata
+    # rop_or_dtype: reduction op or encoded dtype metadata
+    # err_code:     encoded D.Error code
+    # seq:          collective or P2P sequence number
+    # count:        element or byte count
+    # arg0:         first operation-specific argument
+    # arg1:         second operation-specific argument
+    # flags:        operation-specific flag bits
+    pub rec CtrlHeader {
+        kind:         u8;
+        op_or_role:   u8;
+        rop_or_dtype: u8;
+        err_code:     u8;
+        seq:          u64;
+        count:        u64;
+        arg0:         u64;
+        arg1:         u64;
+        flags:        u64;
+    }
+
+    # write a u16 in little-endian byte order
+    # ---
+    # dst: destination buffer with at least 2 writable bytes
+    # v:   value to encode
+    pub fun put_u16(dst: *u8, v: u16) {
+        dst[0] = (v & 0xFF)::u8;
+        dst[1] = ((v >> 8) & 0xFF)::u8;
+    }
+
+    # write a u32 in little-endian byte order
+    # ---
+    # dst: destination buffer with at least 4 writable bytes
+    # v:   value to encode
+    pub fun put_u32(dst: *u8, v: u32) {
+        dst[0] = (v & 0xFF)::u8;
+        dst[1] = ((v >> 8) & 0xFF)::u8;
+        dst[2] = ((v >> 16) & 0xFF)::u8;
+        dst[3] = ((v >> 24) & 0xFF)::u8;
+    }
+
+    # write a u64 in little-endian byte order
+    # ---
+    # dst: destination buffer with at least 8 writable bytes
+    # v:   value to encode
+    pub fun put_u64(dst: *u8, v: u64) {
+        dst[0] = (v & 0xFF)::u8;
+        dst[1] = ((v >> 8) & 0xFF)::u8;
+        dst[2] = ((v >> 16) & 0xFF)::u8;
+        dst[3] = ((v >> 24) & 0xFF)::u8;
+        dst[4] = ((v >> 32) & 0xFF)::u8;
+        dst[5] = ((v >> 40) & 0xFF)::u8;
+        dst[6] = ((v >> 48) & 0xFF)::u8;
+        dst[7] = ((v >> 56) & 0xFF)::u8;
+    }
+
+    # read a u16 in little-endian byte order
+    # ---
+    # src: source buffer with at least 2 readable bytes
+    # ret: decoded value
+    pub fun get_u16(src: *u8) u16 {
+        ret src[0]::u16 | (src[1]::u16 << 8);
+    }
+
+    # read a u32 in little-endian byte order
+    # ---
+    # src: source buffer with at least 4 readable bytes
+    # ret: decoded value
+    pub fun get_u32(src: *u8) u32 {
+        ret src[0]::u32
+            | (src[1]::u32 << 8)
+            | (src[2]::u32 << 16)
+            | (src[3]::u32 << 24);
+    }
+
+    # read a u64 in little-endian byte order
+    # ---
+    # src: source buffer with at least 8 readable bytes
+    # ret: decoded value
+    pub fun get_u64(src: *u8) u64 {
+        ret src[0]::u64
+            | (src[1]::u64 << 8)
+            | (src[2]::u64 << 16)
+            | (src[3]::u64 << 24)
+            | (src[4]::u64 << 32)
+            | (src[5]::u64 << 40)
+            | (src[6]::u64 << 48)
+            | (src[7]::u64 << 56);
+    }
+
+    fun copy_bytes(dst: *u8, src: *u8, len: usize) {
+        var i: usize = 0;
+        for (i < len) {
+            dst[i] = src[i];
+            i      = i + 1;
+        }
+    }
+
+    fun zero_bytes(dst: *u8, len: usize) {
+        var i: usize = 0;
+        for (i < len) {
+            dst[i] = 0;
+            i      = i + 1;
+        }
+    }
+
+    fun magic_matches(buf: *u8, magic: [4]u8) u1 {
+        if (buf[0] != magic[0]) { ret 0; }
+        if (buf[1] != magic[1]) { ret 0; }
+        if (buf[2] != magic[2]) { ret 0; }
+        if (buf[3] != magic[3]) { ret 0; }
+        ret 1;
+    }
+
+    fun write_magic(dst: *u8, magic: [4]u8) {
+        dst[0] = magic[0];
+        dst[1] = magic[1];
+        dst[2] = magic[2];
+        dst[3] = magic[3];
+    }
+
+    fun write_boot_hdr(dst: *u8, kind: u8) {
+        write_magic(dst, MAGIC_BOOT);
+        dst[4] = WIRE_VERSION;
+        dst[5] = kind;
+        put_u16(?dst[6], 0);
+    }
+
+    fun check_boot_hdr(src: *u8, expected_kind: u8) u1 {
+        if (magic_matches(src, MAGIC_BOOT) == 0) { ret 0; }
+        if (src[4] != WIRE_VERSION)              { ret 0; }
+        if (src[5] != expected_kind)             { ret 0; }
+        if (get_u16(?src[6]) != 0)               { ret 0; }
+        ret 1;
+    }
+
+    fun valid_ep_kind(kind: u8) u1 {
+        ret kind == net_local.FILESYSTEM || kind == net_local.ABSTRACT;
+    }
+
+    fun write_wire_ep_unchecked(we: *WireEndpoint, dst: *u8) {
+        dst[0] = we.kind;
+        dst[1] = we.len;
+        copy_bytes(?dst[2], ?we.bytes[0], BOOT_EP_MAX_BYTES);
+    }
+
+    fun read_wire_ep_checked(src: *u8, out: *WireEndpoint) u1 {
+        val kind: u8 = src[0];
+        val len:  u8 = src[1];
+        if (valid_ep_kind(kind) == 0)                   { ret 0; }
+        if (len == 0 || len::usize > BOOT_EP_MAX_BYTES) { ret 0; }
+        out.kind = kind;
+        out.len  = len;
+        zero_bytes(?out.bytes[0], BOOT_EP_MAX_BYTES);
+        copy_bytes(?out.bytes[0], ?src[2], len::usize);
+        var i: usize = len::usize;
+        for (i < BOOT_EP_MAX_BYTES) {
+            if (src[2 + i] != 0) { ret 0; }
+            i = i + 1;
+        }
+        ret 1;
+    }
+
+    # encode a distributed error variant as a stable wire byte
+    # ---
+    # e:   error value to encode
+    # ret: wire error code (0..=12)
+    pub fun encode_error(e: D.Error) u8 {
+        if (sel e.ok)            { ret 0; }
+        or (sel e.configuration) { ret 1; }
+        or (sel e.shape)         { ret 2; }
+        or (sel e.dtype)         { ret 3; }
+        or (sel e.alias)         { ret 4; }
+        or (sel e.device)        { ret 5; }
+        or (sel e.peer_rejected) { ret 6; }
+        or (sel e.mismatch)      { ret 7; }
+        or (sel e.timeout)       { ret 8; }
+        or (sel e.peer_lost)     { ret 9; }
+        or (sel e.faulted)       { ret 10; }
+        or (sel e.backend)       { ret 11; }
+        ret 12;
+    }
+
+    # decode a wire error code back into a distributed error variant
+    # ---
+    # code: wire error code
+    # ret:  matching D.Error, or D.Error.backend for unknown codes
+    pub fun decode_error(code: u8) D.Error {
+        if (code == 0)  { ret D.Error.ok{}; }
+        or (code == 1)  { ret D.Error.configuration{}; }
+        or (code == 2)  { ret D.Error.shape{}; }
+        or (code == 3)  { ret D.Error.dtype{}; }
+        or (code == 4)  { ret D.Error.alias{}; }
+        or (code == 5)  { ret D.Error.device{}; }
+        or (code == 6)  { ret D.Error.peer_rejected{}; }
+        or (code == 7)  { ret D.Error.mismatch{}; }
+        or (code == 8)  { ret D.Error.timeout{}; }
+        or (code == 9)  { ret D.Error.peer_lost{}; }
+        or (code == 10) { ret D.Error.faulted{}; }
+        or (code == 11) { ret D.Error.backend{}; }
+        or (code == 12) { ret D.Error.allocation{}; }
+        ret D.Error.backend{};
+    }
+
+    # encode a tensor dtype variant as a stable non-zero wire byte
+    # ---
+    # dt:  dtype value to encode
+    # ret: wire dtype code (1..=7)
+    pub fun encode_dtype(dt: B.DType) u8 {
+        if (sel dt.double) { ret 1; }
+        or (sel dt.single) { ret 2; }
+        or (sel dt.half)   { ret 3; }
+        or (sel dt.bfloat) { ret 4; }
+        or (sel dt.int32)  { ret 5; }
+        or (sel dt.int8)   { ret 6; }
+        ret 7;
+    }
+
+    # decode a wire dtype code into a B.DType variant
+    # ---
+    # code: wire dtype code (1..=7)
+    # out:  destination dtype pointer
+    # ret:  1 on success, 0 on nil output or unknown code
+    pub fun decode_dtype(code: u8, out: *B.DType) u1 {
+        if (out == nil) { ret 0; }
+        if (code == 1) {
+            @out = B.DType.double{};
+            ret 1;
+        }
+        or (code == 2) {
+            @out = B.DType.single{};
+            ret 1;
+        }
+        or (code == 3) {
+            @out = B.DType.half{};
+            ret 1;
+        }
+        or (code == 4) {
+            @out = B.DType.bfloat{};
+            ret 1;
+        }
+        or (code == 5) {
+            @out = B.DType.int32{};
+            ret 1;
+        }
+        or (code == 6) {
+            @out = B.DType.int8{};
+            ret 1;
+        }
+        or (code == 7) {
+            @out = B.DType.uint8{};
+            ret 1;
+        }
+        ret 0;
+    }
+
+    # validate and copy a local transport endpoint into a fixed WireEndpoint record
+    # ---
+    # ep:  source endpoint
+    # out: destination WireEndpoint
+    # ret: 1 on success, 0 if arguments are nil or endpoint kind/length is invalid
+    pub fun encode_endpoint(ep: *net_local.Endpoint, out: *WireEndpoint) u1 {
+        if (ep == nil || out == nil)                         { ret 0; }
+        if (valid_ep_kind(ep.kind) == 0)                     { ret 0; }
+        if (ep.length == 0 || ep.length > BOOT_EP_MAX_BYTES) { ret 0; }
+        if (ep.kind == net_local.FILESYSTEM) {
+            var i: usize = 0;
+            for (i < ep.length) {
+                if (ep.name[i] == 0) { ret 0; }
+                i = i + 1;
+            }
+        }
+        out.kind = ep.kind;
+        out.len  = ep.length::u8;
+        zero_bytes(?out.bytes[0], BOOT_EP_MAX_BYTES);
+        copy_bytes(?out.bytes[0], ?ep.name[0], ep.length);
+        ret 1;
+    }
+
+    # validate and decode a WireEndpoint record into a target-checked local Endpoint
+    # ---
+    # we:  source WireEndpoint
+    # out: destination net_local.Endpoint
+    # ret: 1 on success, 0 if invalid or unsupported on the build target
+    pub fun decode_endpoint(we: *WireEndpoint, out: *net_local.Endpoint) u1 {
+        if (we == nil || out == nil)                          { ret 0; }
+        if (valid_ep_kind(we.kind) == 0)                      { ret 0; }
+        if (we.len == 0 || we.len::usize > BOOT_EP_MAX_BYTES) { ret 0; }
+        var i: usize = we.len::usize;
+        for (i < BOOT_EP_MAX_BYTES) {
+            if (we.bytes[i] != 0) { ret 0; }
+            i = i + 1;
+        }
+        if (we.kind == net_local.FILESYSTEM) {
+            val r: res[net_local.Endpoint, io_error.Error] = net_local.filesystem_bytes(?we.bytes[0], we.len::usize);
+            if (sel r.err) { ret 0; }
+            @out = r.ok;
+            ret 1;
+        }
+        val r: res[net_local.Endpoint, io_error.Error] = net_local.abstract(?we.bytes[0], we.len::usize);
+        if (sel r.err) { ret 0; }
+        @out = r.ok;
+        ret 1;
+    }
+
+    # serialize a WireEndpoint into its fixed 110-byte wire representation
+    # ---
+    # we:  source WireEndpoint
+    # out: destination 110-byte buffer
+    # ret: 1 on success, 0 if invalid
+    pub fun encode_wire_endpoint(we: *WireEndpoint, out: *[110]u8) u1 {
+        if (we == nil || out == nil)                          { ret 0; }
+        if (valid_ep_kind(we.kind) == 0)                      { ret 0; }
+        if (we.len == 0 || we.len::usize > BOOT_EP_MAX_BYTES) { ret 0; }
+        var i: usize = we.len::usize;
+        for (i < BOOT_EP_MAX_BYTES) {
+            if (we.bytes[i] != 0) { ret 0; }
+            i = i + 1;
+        }
+        write_wire_ep_unchecked(we, ?out[0][0]);
+        ret 1;
+    }
+
+    # deserialize a fixed 110-byte buffer into a WireEndpoint
+    # ---
+    # buf: source 110-byte buffer
+    # out: destination WireEndpoint
+    # ret: 1 on success, 0 if kind, length, or trailing padding is invalid
+    pub fun decode_wire_endpoint(buf: *[110]u8, out: *WireEndpoint) u1 {
+        if (buf == nil || out == nil) { ret 0; }
+        ret read_wire_ep_checked(?buf[0][0], out);
+    }
+
+    # serialize a BootHello message into its fixed 203-byte wire representation
+    # ---
+    # h:   source BootHello
+    # out: destination 203-byte buffer
+    # ret: 1 on success, 0 if arguments or embedded peer_ep are invalid
+    pub fun encode_boot_hello(h: *BootHello, out: *[203]u8) u1 {
+        if (h == nil || out == nil)                                         { ret 0; }
+        if (valid_ep_kind(h.peer_ep.kind) == 0)                             { ret 0; }
+        if (h.peer_ep.len == 0 || h.peer_ep.len::usize > BOOT_EP_MAX_BYTES) { ret 0; }
+        val dst: *u8 = ?out[0][0];
+        write_boot_hdr(dst, BOOT_HELLO);
+        put_u64(?dst[8], h.world);
+        put_u64(?dst[16], h.rank);
+        put_u64(?dst[24], h.chunk_bytes);
+        put_u32(?dst[32], h.caps_flags);
+        put_u64(?dst[36], h.sb_align);
+        copy_bytes(?dst[44], ?h.device_uuid[0], 16);
+        copy_bytes(?dst[60], ?h.driver_uuid[0], 16);
+        dst[76] = h.pci_bus_info;
+        put_u32(?dst[77], h.pci_domain);
+        put_u32(?dst[81], h.pci_bus);
+        put_u32(?dst[85], h.pci_device);
+        put_u32(?dst[89], h.pci_function);
+        write_wire_ep_unchecked(?h.peer_ep, ?dst[93]);
+        ret 1;
+    }
+
+    # deserialize a fixed 203-byte buffer into a BootHello message
+    # ---
+    # buf: source 203-byte buffer
+    # out: destination BootHello
+    # ret: 1 on success, 0 on bad header or invalid embedded peer_ep
+    pub fun decode_boot_hello(buf: *[203]u8, out: *BootHello) u1 {
+        if (buf == nil || out == nil) { ret 0; }
+        val src: *u8 = ?buf[0][0];
+        if (check_boot_hdr(src, BOOT_HELLO) == 0) { ret 0; }
+        var ep: WireEndpoint;
+        if (read_wire_ep_checked(?src[93], ?ep) == 0) { ret 0; }
+        out.world       = get_u64(?src[8]);
+        out.rank        = get_u64(?src[16]);
+        out.chunk_bytes = get_u64(?src[24]);
+        out.caps_flags  = get_u32(?src[32]);
+        out.sb_align    = get_u64(?src[36]);
+        copy_bytes(?out.device_uuid[0], ?src[44], 16);
+        copy_bytes(?out.driver_uuid[0], ?src[60], 16);
+        out.pci_bus_info = src[76];
+        out.pci_domain   = get_u32(?src[77]);
+        out.pci_bus      = get_u32(?src[81]);
+        out.pci_device   = get_u32(?src[85]);
+        out.pci_function = get_u32(?src[89]);
+        out.peer_ep      = ep;
+        ret 1;
+    }
+
+    # serialize a BootPlanHeader into its fixed 37-byte wire representation
+    # ---
+    # h:   source BootPlanHeader
+    # out: destination 37-byte buffer
+    # ret: 1 on success, 0 if arguments or planned_mode are invalid
+    pub fun encode_boot_plan_header(h: *BootPlanHeader, out: *[37]u8) u1 {
+        if (h == nil || out == nil)            { ret 0; }
+        if (h.planned_mode > MODE_HOST_STAGED) { ret 0; }
+        val dst: *u8 = ?out[0][0];
+        write_boot_hdr(dst, BOOT_PLAN);
+        copy_bytes(?dst[8], ?h.session_token[0], SESSION_TOKEN_BYTES);
+        dst[24] = h.planned_mode;
+        put_u64(?dst[25], h.slot_stride);
+        put_u32(?dst[33], h.peer_ep_count);
+        ret 1;
+    }
+
+    # deserialize a fixed 37-byte buffer into a BootPlanHeader
+    # ---
+    # buf: source 37-byte buffer
+    # out: destination BootPlanHeader
+    # ret: 1 on success, 0 on bad header or invalid planned_mode
+    pub fun decode_boot_plan_header(buf: *[37]u8, out: *BootPlanHeader) u1 {
+        if (buf == nil || out == nil) { ret 0; }
+        val src: *u8 = ?buf[0][0];
+        if (check_boot_hdr(src, BOOT_PLAN) == 0) { ret 0; }
+        val mode: u8 = src[24];
+        if (mode > MODE_HOST_STAGED) { ret 0; }
+        copy_bytes(?out.session_token[0], ?src[8], SESSION_TOKEN_BYTES);
+        out.planned_mode  = mode;
+        out.slot_stride   = get_u64(?src[25]);
+        out.peer_ep_count = get_u32(?src[33]);
+        ret 1;
+    }
+
+    fun encode_peer_token_msg(kind: u8, token: *u8, rank: u64, out: *[32]u8) u1 {
+        if (token == nil || out == nil) { ret 0; }
+        val dst: *u8 = ?out[0][0];
+        write_boot_hdr(dst, kind);
+        copy_bytes(?dst[8], token, SESSION_TOKEN_BYTES);
+        put_u64(?dst[24], rank);
+        ret 1;
+    }
+
+    fun decode_peer_token_msg(kind: u8, buf: *[32]u8, token_out: *u8, rank_out: *u64) u1 {
+        if (buf == nil || token_out == nil || rank_out == nil) { ret 0; }
+        val src: *u8 = ?buf[0][0];
+        if (check_boot_hdr(src, kind) == 0) { ret 0; }
+        copy_bytes(token_out, ?src[8], SESSION_TOKEN_BYTES);
+        @rank_out = get_u64(?src[24]);
+        ret 1;
+    }
+
+    # serialize a PeerHello message into its fixed 32-byte wire representation
+    # ---
+    # h:   source PeerHello
+    # out: destination 32-byte buffer
+    # ret: 1 on success, 0 if arguments are nil
+    pub fun encode_peer_hello(h: *PeerHello, out: *[32]u8) u1 {
+        if (h == nil) { ret 0; }
+        ret encode_peer_token_msg(PEER_HELLO, ?h.session_token[0], h.rank, out);
+    }
+
+    # deserialize a fixed 32-byte buffer into a PeerHello message
+    # ---
+    # buf: source 32-byte buffer
+    # out: destination PeerHello
+    # ret: 1 on success, 0 on bad header
+    pub fun decode_peer_hello(buf: *[32]u8, out: *PeerHello) u1 {
+        if (out == nil) { ret 0; }
+        ret decode_peer_token_msg(PEER_HELLO, buf, ?out.session_token[0], ?out.rank);
+    }
+
+    # serialize a PeerAck message into its fixed 32-byte wire representation
+    # ---
+    # h:   source PeerAck
+    # out: destination 32-byte buffer
+    # ret: 1 on success, 0 if arguments are nil
+    pub fun encode_peer_ack(h: *PeerAck, out: *[32]u8) u1 {
+        if (h == nil) { ret 0; }
+        ret encode_peer_token_msg(PEER_ACK, ?h.session_token[0], h.rank, out);
+    }
+
+    # deserialize a fixed 32-byte buffer into a PeerAck message
+    # ---
+    # buf: source 32-byte buffer
+    # out: destination PeerAck
+    # ret: 1 on success, 0 on bad header
+    pub fun decode_peer_ack(buf: *[32]u8, out: *PeerAck) u1 {
+        if (out == nil) { ret 0; }
+        ret decode_peer_token_msg(PEER_ACK, buf, ?out.session_token[0], ?out.rank);
+    }
+
+    # serialize a BootFdStatus message into its fixed 9-byte wire representation
+    # ---
+    # h:   source BootFdStatus
+    # out: destination 9-byte buffer
+    # ret: 1 on success, 0 if arguments or status are invalid
+    pub fun encode_boot_fd_status(h: *BootFdStatus, out: *[9]u8) u1 {
+        if (h == nil || out == nil)                                          { ret 0; }
+        if (h.status != FD_STATUS_OK && h.status != FD_STATUS_IMPORT_FAILED) { ret 0; }
+        val dst: *u8 = ?out[0][0];
+        write_boot_hdr(dst, BOOT_FD_STATUS);
+        dst[8] = h.status;
+        ret 1;
+    }
+
+    # deserialize a fixed 9-byte buffer into a BootFdStatus message
+    # ---
+    # buf: source 9-byte buffer
+    # out: destination BootFdStatus
+    # ret: 1 on success, 0 on bad header or invalid status
+    pub fun decode_boot_fd_status(buf: *[9]u8, out: *BootFdStatus) u1 {
+        if (buf == nil || out == nil) { ret 0; }
+        val src: *u8 = ?buf[0][0];
+        if (check_boot_hdr(src, BOOT_FD_STATUS) == 0) { ret 0; }
+        val status: u8 = src[8];
+        if (status != FD_STATUS_OK && status != FD_STATUS_IMPORT_FAILED) { ret 0; }
+        out.status = status;
+        ret 1;
+    }
+
+    # serialize a BootCommit message into its fixed 9-byte wire representation
+    # ---
+    # h:   source BootCommit
+    # out: destination 9-byte buffer
+    # ret: 1 on success, 0 if arguments or final_mode are invalid
+    pub fun encode_boot_commit(h: *BootCommit, out: *[9]u8) u1 {
+        if (h == nil || out == nil)                                            { ret 0; }
+        if (h.final_mode != MODE_PEER_GPU && h.final_mode != MODE_HOST_STAGED) { ret 0; }
+        val dst: *u8 = ?out[0][0];
+        write_boot_hdr(dst, BOOT_COMMIT);
+        dst[8] = h.final_mode;
+        ret 1;
+    }
+
+    # deserialize a fixed 9-byte buffer into a BootCommit message
+    # ---
+    # buf: source 9-byte buffer
+    # out: destination BootCommit
+    # ret: 1 on success, 0 on bad header or invalid final_mode
+    pub fun decode_boot_commit(buf: *[9]u8, out: *BootCommit) u1 {
+        if (buf == nil || out == nil) { ret 0; }
+        val src: *u8 = ?buf[0][0];
+        if (check_boot_hdr(src, BOOT_COMMIT) == 0) { ret 0; }
+        val mode: u8 = src[8];
+        if (mode != MODE_PEER_GPU && mode != MODE_HOST_STAGED) { ret 0; }
+        out.final_mode = mode;
+        ret 1;
+    }
+
+    # serialize an FdBatchHeader into its fixed 24-byte wire representation
+    # ---
+    # h:   source FdBatchHeader
+    # out: destination 24-byte buffer
+    # ret: 1 on success, 0 if arguments, role, or count are invalid
+    pub fun encode_fd_header(h: *FdBatchHeader, out: *[24]u8) u1 {
+        if (h == nil || out == nil)                               { ret 0; }
+        if (h.role == 0 || h.role > FD_ROLE_ABORT_LOCAL_EXPORT)   { ret 0; }
+        if (h.count::usize > MAX_FD_BATCH)                        { ret 0; }
+        if (h.role == FD_ROLE_ABORT_LOCAL_EXPORT && h.count != 0) { ret 0; }
+        val dst: *u8 = ?out[0][0];
+        write_magic(dst, MAGIC_FD);
+        dst[4] = WIRE_VERSION;
+        dst[5] = h.role;
+        put_u16(?dst[6], h.count);
+        put_u64(?dst[8], h.byte_size);
+        put_u32(?dst[16], h.seq);
+        put_u32(?dst[20], 0);
+        ret 1;
+    }
+
+    # deserialize and validate a fixed 24-byte buffer into an FdBatchHeader
+    # ---
+    # buf: source 24-byte buffer
+    # out: destination FdBatchHeader
+    # ret: 1 on success, 0 on bad magic, version, role, reserved field, or count
+    pub fun decode_fd_header(buf: *[24]u8, out: *FdBatchHeader) u1 {
+        if (buf == nil || out == nil) { ret 0; }
+        val src: *u8 = ?buf[0][0];
+        if (magic_matches(src, MAGIC_FD) == 0) { ret 0; }
+        if (src[4] != WIRE_VERSION)            { ret 0; }
+        val role: u8 = src[5];
+        if (role == 0 || role > FD_ROLE_ABORT_LOCAL_EXPORT) { ret 0; }
+        val count:    u16 = get_u16(?src[6]);
+        val reserved: u32 = get_u32(?src[20]);
+        if (reserved != 0)                                    { ret 0; }
+        if (count::usize > MAX_FD_BATCH)                      { ret 0; }
+        if (role == FD_ROLE_ABORT_LOCAL_EXPORT && count != 0) { ret 0; }
+        out.role      = role;
+        out.count     = count;
+        out.byte_size = get_u64(?src[8]);
+        out.seq       = get_u32(?src[16]);
+        ret 1;
+    }
+
+    # serialize a CtrlHeader into its fixed 48-byte wire representation
+    # ---
+    # h:   source CtrlHeader
+    # out: destination 48-byte buffer
+    # ret: 1 on success, 0 if arguments or kind are invalid
+    pub fun encode_ctrl_header(h: *CtrlHeader, out: *[48]u8) u1 {
+        if (h == nil || out == nil)                              { ret 0; }
+        if (h.kind < CTRL_COLL_PREFLIGHT || h.kind > CTRL_LEAVE) { ret 0; }
+        val dst: *u8 = ?out[0][0];
+        write_magic(dst, MAGIC_CTRL);
+        dst[4] = h.kind;
+        dst[5] = h.op_or_role;
+        dst[6] = h.rop_or_dtype;
+        dst[7] = h.err_code;
+        put_u64(?dst[8], h.seq);
+        put_u64(?dst[16], h.count);
+        put_u64(?dst[24], h.arg0);
+        put_u64(?dst[32], h.arg1);
+        put_u64(?dst[40], h.flags);
+        ret 1;
+    }
+
+    # deserialize and validate a fixed 48-byte buffer into a CtrlHeader
+    # ---
+    # buf: source 48-byte buffer
+    # out: destination CtrlHeader
+    # ret: 1 on success, 0 on bad magic or unknown kind
+    pub fun decode_ctrl_header(buf: *[48]u8, out: *CtrlHeader) u1 {
+        if (buf == nil || out == nil) { ret 0; }
+        val src: *u8 = ?buf[0][0];
+        if (magic_matches(src, MAGIC_CTRL) == 0) { ret 0; }
+        val kind: u8 = src[4];
+        if (kind < CTRL_COLL_PREFLIGHT || kind > CTRL_LEAVE) { ret 0; }
+        out.kind         = kind;
+        out.op_or_role   = src[5];
+        out.rop_or_dtype = src[6];
+        out.err_code     = src[7];
+        out.seq          = get_u64(?src[8]);
+        out.count        = get_u64(?src[16]);
+        out.arg0         = get_u64(?src[24]);
+        out.arg1         = get_u64(?src[32]);
+        out.flags        = get_u64(?src[40]);
+        ret 1;
+    }
+}

@@ -15,6 +15,12 @@ The directory's root module is [`smll_be_vk.p2p`](../p2p.md).
 
 | Module | |
 | :--- | :--- |
+| [`gpu`](gpu.md) | rank-local Vulkan GPU P2P execution, identity checks, validation, and link state |
+| [`local`](local.md) | local-socket multi-process Vulkan peer-to-peer transport implementing smll.dist.Group |
 | [`math`](math.md) | software IEEE-754 and integer reduction arithmetic matching p2p_reduce.mach and smll.dist |
 | [`pipeline`](pipeline.md) | embedded p2p_reduce SPIR-V compute pipeline and per-frame descriptor ring |
+
+| Directory | |
+| :--- | :--- |
+| [`local/`](local/README.md) | local-socket multi-process Vulkan peer-to-peer transport implementing smll.dist.Group |
 

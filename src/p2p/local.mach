@@ -1,0 +1,2135 @@
+# local-socket multi-process Vulkan peer-to-peer transport implementing smll.dist.Group
+#
+# coordinates independent OS processes over std.net.local streams using same-UID
+# authentication, a deterministic full-mesh handshake for world > 2, and framed
+# opaque-FD handoff when all ranks share one exportable physical GPU and driver.
+# non-matching UUIDs, non-exportable devices, or clean import/export failures
+# select host-staged execution over the same local streams.
+
+use std.system.capability;
+
+$if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_FILES && capability.HAS_PROCESS && capability.HAS_THREADS && capability.HAS_ENTROPY) {
+    use boot: smll_be_vk.p2p.local.bootstrap;
+
+    fwd boot.Config;
+    fwd boot.Listener;
+    fwd boot.listen;
+    fwd boot.close_listener;
+    fwd boot.join_listener;
+    fwd boot.join;
+    fwd boot.mode;
+    fwd boot.peer_gpu_active;
+
+    #[testing]
+    use B: smll.backend;
+    #[testing]
+    use smll.backend.cpu;
+    #[testing]
+    use D: smll.dist;
+    #[testing]
+    use smll.nn;
+    #[testing]
+    use smll.optim;
+    #[testing]
+    use T:   smll.tensor;
+    #[testing]
+    use Dev: smll_be_vk.device;
+    #[testing]
+    use smll_be_vk.p2p;
+    #[testing]
+    use IO: smll_be_vk.p2p.local.io;
+    #[testing]
+    use W:  smll_be_vk.p2p.local.wire;
+    #[testing]
+    use A:  std.allocator;
+    #[testing]
+    use std.allocator.page;
+    #[testing]
+    use std.allocator.testing;
+    #[testing]
+    use std.chrono.duration;
+    #[testing]
+    use clock:    std.chrono.time;
+    #[testing]
+    use io_error: std.io.error;
+    #[testing]
+    use std.io.lifecycle;
+    #[testing]
+    use net_local: std.net.local;
+    #[testing]
+    use net_ep:    std.net.local.endpoint;
+    #[testing]
+    use std.process.env;
+    #[testing]
+    use std.process.exec;
+    #[testing]
+    use std.runtime.native;
+    #[testing]
+    use std.sync.thread;
+    #[testing]
+    use std.system.os;
+    #[testing]
+    use std.types.error.err;
+    #[testing]
+    use std.types.option.opt;
+    #[testing]
+    use std.types.result.res;
+    #[testing]
+    use std.types.size.usize;
+    #[testing]
+    use std.types.string.str;
+    #[testing]
+    use std.types.string.str_equals;
+    #[testing]
+    use std.types.string.str_len;
+    #[testing]
+    use vk.lib.vk;
+
+    #[testing]
+    val LPT_OWNER_RW: u32 = 0x180;
+    #[testing]
+    val LPT_NSEC_MS:  i64 = 1000000;
+    #[testing]
+    val LPT_ENV_ROLE: str = "SMLL_VK_P2P_CHILD_ROLE";
+    #[testing]
+    val LPT_ENV_SOCK: str = "SMLL_VK_P2P_CHILD_SOCK";
+    #[testing]
+    val LPT_ENV_CASE: str = "SMLL_VK_P2P_CHILD_CASE";
+
+    #[testing]
+    fun lpt_env_get(name: str, buf: *u8, cap: usize) u1 {
+        val r: res[opt[usize], env.EnvError] = env.get(name, buf, cap);
+        if (sel r.err)        { ret 0; }
+        if (sel r.ok.none)    { ret 0; }
+        if (r.ok.some >= cap) { ret 0; }
+        ret 1;
+    }
+
+    #[testing]
+    fun lpt_make_deadline(ms: u64) clock.Instant {
+        val now: clock.InstantClock = clock.instant();
+        if (sel now.err) { ret clock.Instant{}; }
+        ret clock.instant_add(now.ok, ms::i64 * duration.MILLISECOND);
+    }
+
+    #[testing]
+    fun lpt_copy_str(dst: *u8, pos: *usize, cap: usize, s: str) u1 {
+        val n: usize = str_len(s);
+        if (@pos + n >= cap) { ret 0; }
+        var i: usize = 0;
+        for (i < n) {
+            dst[@pos + i] = s[i];
+            i             = i + 1;
+        }
+        @pos      = @pos + n;
+        dst[@pos] = 0;
+        ret 1;
+    }
+
+    #[testing]
+    fun lpt_make_kv_native(a: *A.Allocator, key: str, val_s: str, out: **native.Unit, out_len: *usize) u1 {
+        val kn:    usize                      = str_len(key);
+        val vn:    usize                      = str_len(val_s);
+        val total: usize                      = kn + 1 + vn + 1;
+        val br:    res[*native.Unit, A.Error] = A.zallocate[native.Unit](a, total);
+        if (sel br.err) { ret 0; }
+        val buf: *native.Unit = br.ok;
+        var i:   usize        = 0;
+        for (i < kn) {
+            buf[i] = key[i]::native.Unit;
+            i      = i + 1;
+        }
+        buf[kn] = '='::native.Unit;
+        i       = 0;
+        for (i < vn) {
+            buf[kn + 1 + i] = val_s[i]::native.Unit;
+            i               = i + 1;
+        }
+        buf[total - 1] = 0;
+        @out           = buf;
+        @out_len       = total;
+        ret 1;
+    }
+
+    #[testing]
+    fun lpt_is_ok(e: D.Error) u1 {
+        ret sel e.ok;
+    }
+
+    #[testing]
+    fun lpt_before_deadline(dl: clock.Instant) u1 {
+        val now: clock.InstantClock = clock.instant();
+        if (sel now.err) { ret 0; }
+        ret clock.instant_before(now.ok, dl);
+    }
+
+    #[testing]
+    fun lpt_close_stream(s: *net_local.Stream) {
+        val ign: err[io_error.Error] = net_local.stream_close(s, lifecycle.ABORTIVE);
+        if (sel ign.err) { ret; }
+    }
+
+    #[testing]
+    fun lpt_spawn_child(role: str, sock: str, case_s: str, out: *exec.Child) i32 {
+        val a: native.Args = native.args();
+        if (a.count < 2 || a.argv == nil || a.argv[0] == nil || a.argv[1] == nil) { ret 77; }
+        var child_argv: [3]*native.Unit = [3]*native.Unit{a.argv[0], a.argv[1], nil};
+
+        var pa:   A.Allocator;
+        val made: err[A.Error] = page.make(?pa);
+        if (sel made.err) { ret 100; }
+        val alloc:  *A.Allocator  = ?pa;
+        val base:   **native.Unit = env.environ_native();
+        var n_base: usize         = 0;
+        if (base != nil) {
+            for (base[n_base] != nil) { n_base = n_base + 1; }
+        }
+
+        val total: usize                       = n_base + 4;
+        val er:    res[**native.Unit, A.Error] = A.zallocate[*native.Unit](alloc, total);
+        if (sel er.err) { ret 101; }
+        val envp: **native.Unit = er.ok;
+        fin { A.deallocate[*native.Unit](alloc, envp, total); }
+
+        var kv0: *native.Unit = nil;
+        var kv1: *native.Unit = nil;
+        var kv2: *native.Unit = nil;
+        var l0:  usize        = 0;
+        var l1:  usize        = 0;
+        var l2:  usize        = 0;
+        fin {
+            if (kv0 != nil) { A.deallocate[native.Unit](alloc, kv0, l0); }
+            if (kv1 != nil) { A.deallocate[native.Unit](alloc, kv1, l1); }
+            if (kv2 != nil) { A.deallocate[native.Unit](alloc, kv2, l2); }
+        }
+        if (!lpt_make_kv_native(alloc, LPT_ENV_ROLE, role, ?kv0, ?l0))   { ret 102; }
+        if (!lpt_make_kv_native(alloc, LPT_ENV_SOCK, sock, ?kv1, ?l1))   { ret 103; }
+        if (!lpt_make_kv_native(alloc, LPT_ENV_CASE, case_s, ?kv2, ?l2)) { ret 104; }
+
+        var i: usize = 0;
+        for (i < n_base) {
+            envp[i] = base[i];
+            i       = i + 1;
+        }
+        envp[n_base]     = kv0;
+        envp[n_base + 1] = kv1;
+        envp[n_base + 2] = kv2;
+        envp[n_base + 3] = nil;
+
+        val sr: res[exec.Child, exec.Error] = exec.spawn_native(a.argv[0], ?child_argv[0], os.NativeEnvironment.given{envp});
+        if (sel sr.err) { ret 105; }
+        @out = sr.ok;
+        ret 0;
+    }
+
+    #[testing]
+    fun lpt_wait_code(child: exec.Child, want_code: u32) u1 {
+        val wr: res[exec.ExitStatus, exec.Error] = exec.wait(child);
+        if (sel wr.err) { ret 0; }
+        ret wr.ok.kind == exec.PROCESS_EXITED && wr.ok.code == want_code;
+    }
+
+    #[testing]
+    fun lpt_reap_ignore(child: exec.Child) {
+        if (child.pid <= 0) { ret; }
+        val wr: res[exec.ExitStatus, exec.Error] = exec.wait(child);
+        if (sel wr.err) { ret; }
+    }
+
+    #[testing]
+    fun lpt_make_marker_path(sock: str, suffix: str, dst: *u8, cap: usize) u1 {
+        var pos: usize = 0;
+        if (!lpt_copy_str(dst, ?pos, cap, sock))   { ret 0; }
+        if (!lpt_copy_str(dst, ?pos, cap, suffix)) { ret 0; }
+        ret 1;
+    }
+
+    #[testing]
+    fun lpt_touch_file(path: str) u1 {
+        var fd: usize = 0;
+        if (os.open(os.working_dir(), path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, LPT_OWNER_RW::i32, ?fd) < 0) {
+            ret 0;
+        }
+        os.close(fd);
+        ret 1;
+    }
+
+    #[testing]
+    fun lpt_wait_file(path: str, timeout_ms: u64) u1 {
+        val dl: clock.Instant = lpt_make_deadline(timeout_ms);
+        for {
+            var fd: usize = 0;
+            if (os.open(os.working_dir(), path, os.O_RDONLY, 0, ?fd) >= 0) {
+                os.close(fd);
+                ret 1;
+            }
+            if (!lpt_before_deadline(dl)) { ret 0; }
+            os.sleep(5 * LPT_NSEC_MS);
+        }
+    }
+
+    #[testing]
+    fun lpt_upload_f32(t: *T.Tensor, vals: *f32, n: usize) u1 {
+        ret B.transfer(t.store.buffer, 0, vals, n * 4, 1);
+    }
+
+    #[testing]
+    fun lpt_check_f32(t: *T.Tensor, want: *f32, n: usize) u1 {
+        var got: [16]f32;
+        if (n > 16)                                            { ret 0; }
+        if (!B.transfer(t.store.buffer, 0, ?got[0], n * 4, 0)) { ret 0; }
+        var i: usize = 0;
+        for (i < n) {
+            if (got[i] != want[i]) { ret 0; }
+            i = i + 1;
+        }
+        ret 1;
+    }
+
+    #[testing]
+    fun lpt_seed_param_f32(p: *nn.Parameter, vals: *f64, n: usize) u1 {
+        val m_tape: *T.Tape   = p.value.tape;
+        val gdt:    B.DType   = p.value.store.buffer.dtype;
+        val g:      *T.Tensor = T.blank_as(m_tape, p.value.dims, p.value.rank, 0, gdt);
+        if (g == nil || !T.upload(g, vals, n)) { ret 0; }
+        T.persist(g);
+        p.value.store.grad      = g;
+        p.value.store.exclusive = 1;
+        p.value.store.pass      = m_tape.pass;
+        ret 1;
+    }
+
+    #[testing]
+    fun lpt_check_param_grad(p: *nn.Parameter, want: *f64, n: usize) u1 {
+        val g: *T.Tensor = T.gradient(p.value);
+        if (g == nil || g.count != n) { ret 0; }
+        var i: usize = 0;
+        for (i < n) {
+            if (T.get(g, i) != want[i]) { ret 0; }
+            i = i + 1;
+        }
+        ret 1;
+    }
+
+    $if ($mach.build.sys == $mach.sys.linux) {
+        #[testing]
+        fun lpt_fd_count() i64 {
+            var dir: usize = 0;
+            if (os.open(os.working_dir(), "/proc/self/fd", os.O_RDONLY | os.O_DIRECTORY, 0, ?dir) < 0) {
+                ret -1;
+            }
+            var cursor: os.DirectoryCursor     = os.DirectoryCursor{};
+            val init_r: os.DirectoryInitResult = os.directory_init(?cursor, dir);
+            if (init_r.code != 0) {
+                os.close(dir);
+                ret -1;
+            }
+            var count: i64 = 0;
+            var entry: os.DirectoryEntry;
+            var next:  i64 = os.directory_next(?cursor, ?entry);
+            for (next > 0) {
+                if (entry.name[0] != '.') { count = count + 1; }
+                next = os.directory_next(?cursor, ?entry);
+            }
+            os.directory_dnit(?cursor);
+            os.close(dir);
+            if (next < 0) { ret -1; }
+            ret count - 1;
+        }
+    }
+    $or {
+        #[testing]
+        fun lpt_fd_count() i64 {
+            ret -1;
+        }
+    }
+
+    #[testing]
+    fun lpt_run_two_proc_host_staged_rank(rank: usize, ep: net_local.Endpoint) i32 {
+        var t:     testing.Testing;
+        val began: err[A.Error] = testing.init(?t);
+        if (sel began.err) { ret 1; }
+        fin { testing.dnit(?t); }
+
+        var g:   D.Group;
+        val cfg: boot.Config = boot.Config{
+            endpoint:           ep,
+            world:              2,
+            rank:               rank,
+            timeout_ms:         2000,
+            startup_timeout_ms: 5000,
+            chunk_bytes:        256,
+        };
+        val je: D.Error = boot.join(?g, testing.allocator_of(?t), ?cpu.HOST, cfg);
+        if (!sel je.ok) { ret 2; }
+        var left: u1 = 0;
+        fin {
+            if (left == 0) { D.dnit(?g); }
+        }
+        val m0: p2p.Mode = boot.mode(?g);
+        if (!sel m0.host_staged || boot.peer_gpu_active(?g) != 0) { ret 3; }
+
+        var tp: T.Tape;
+        if (!T.init(?tp, 0) || !T.place(?tp, ?cpu.HOST)) { ret 4; }
+        fin { T.dnit(?tp); }
+
+        var d4: [1]usize  = [1]usize{4};
+        var d2: [1]usize  = [1]usize{2};
+        val s4: *T.Tensor = T.blank_as(?tp, ?d4[0], 1, 0, B.DType.single{});
+        val o4: *T.Tensor = T.blank_as(?tp, ?d4[0], 1, 0, B.DType.single{});
+        val s2: *T.Tensor = T.blank_as(?tp, ?d2[0], 1, 0, B.DType.single{});
+        val o2: *T.Tensor = T.blank_as(?tp, ?d2[0], 1, 0, B.DType.single{});
+        if (s4 == nil || o4 == nil || s2 == nil || o2 == nil) { ret 5; }
+
+        var v0: [4]f32 = [4]f32{1.0, 2.0, 3.0, 4.0};
+        var v1: [4]f32 = [4]f32{10.0, 20.0, 30.0, 40.0};
+        var a0: [2]f32 = [2]f32{1.0, 2.0};
+        var a1: [2]f32 = [2]f32{10.0, 20.0};
+        if (rank == 0) {
+            if (!lpt_upload_f32(s4, ?v0[0], 4) || !lpt_upload_f32(s2, ?a0[0], 2)) { ret 6; }
+        }
+        or {
+            if (!lpt_upload_f32(s4, ?v1[0], 4) || !lpt_upload_f32(s2, ?a1[0], 2)) { ret 6; }
+        }
+
+        # all_reduce: sum, mean, min, max
+        var w_sum:  [4]f32 = [4]f32{11.0, 22.0, 33.0, 44.0};
+        var w_mean: [4]f32 = [4]f32{5.5, 11.0, 16.5, 22.0};
+        var w_min:  [4]f32 = [4]f32{1.0, 2.0, 3.0, 4.0};
+        var w_max:  [4]f32 = [4]f32{10.0, 20.0, 30.0, 40.0};
+        if (!lpt_is_ok(D.all_reduce(?g, s4, o4, D.ReduceOp.sum{})) || !lpt_check_f32(o4, ?w_sum[0], 4))   { ret 7; }
+        if (!lpt_is_ok(D.all_reduce(?g, s4, o4, D.ReduceOp.mean{})) || !lpt_check_f32(o4, ?w_mean[0], 4)) { ret 8; }
+        if (!lpt_is_ok(D.all_reduce(?g, s4, o4, D.ReduceOp.min{})) || !lpt_check_f32(o4, ?w_min[0], 4))   { ret 9; }
+        if (!lpt_is_ok(D.all_reduce(?g, s4, o4, D.ReduceOp.max{})) || !lpt_check_f32(o4, ?w_max[0], 4))   { ret 10; }
+
+        # reduce_scatter: mean and sum
+        var w_rs_mean0: [2]f32 = [2]f32{5.5, 11.0};
+        var w_rs_mean1: [2]f32 = [2]f32{16.5, 22.0};
+        var w_rs_sum0:  [2]f32 = [2]f32{11.0, 22.0};
+        var w_rs_sum1:  [2]f32 = [2]f32{33.0, 44.0};
+        if (!lpt_is_ok(D.reduce_scatter(?g, s4, o2, D.ReduceOp.mean{}))) { ret 11; }
+        if (rank == 0 && !lpt_check_f32(o2, ?w_rs_mean0[0], 2))          { ret 12; }
+        if (rank == 1 && !lpt_check_f32(o2, ?w_rs_mean1[0], 2))          { ret 12; }
+        if (!lpt_is_ok(D.reduce_scatter(?g, s4, o2, D.ReduceOp.sum{})))  { ret 13; }
+        if (rank == 0 && !lpt_check_f32(o2, ?w_rs_sum0[0], 2))           { ret 14; }
+        if (rank == 1 && !lpt_check_f32(o2, ?w_rs_sum1[0], 2))           { ret 14; }
+
+        # all_gather
+        var w_ag: [4]f32 = [4]f32{1.0, 2.0, 10.0, 20.0};
+        if (!lpt_is_ok(D.all_gather(?g, s2, o4)) || !lpt_check_f32(o4, ?w_ag[0], 4)) { ret 15; }
+
+        # broadcast from rank 0 and from rank 1
+        if (!lpt_is_ok(D.broadcast(?g, s4, o4, 0)) || !lpt_check_f32(o4, ?v0[0], 4)) { ret 16; }
+        if (!lpt_is_ok(D.broadcast(?g, s4, o4, 1)) || !lpt_check_f32(o4, ?v1[0], 4)) { ret 17; }
+
+        # sync_gradients and step with a tiny Model + Optimizer
+        var mdl: nn.Model;
+        if (!nn.init(?mdl, 1)) { ret 18; }
+        fin { nn.dnit(?mdl); }
+        if (!nn.place(?mdl, ?cpu.HOST, B.DType.single{})) { ret 19; }
+        val p: *nn.Parameter = nn.parameter(?mdl, "w", ?d4[0], 1);
+        if (p == nil) { ret 20; }
+        var g0:    [4]f64 = [4]f64{2.0, 4.0, 6.0, 8.0};
+        var g1:    [4]f64 = [4]f64{6.0, 8.0, 10.0, 12.0};
+        var gwant: [4]f64 = [4]f64{4.0, 6.0, 8.0, 10.0};
+        if (rank == 0) {
+            if (!lpt_seed_param_f32(p, ?g0[0], 4)) { ret 21; }
+        }
+        or {
+            if (!lpt_seed_param_f32(p, ?g1[0], 4)) { ret 21; }
+        }
+        val sg_err: D.Error = D.sync_gradients(?g, ?mdl, ?mdl.memory);
+        if (!sel sg_err.ok || g.faulted != 0)       { ret 22; }
+        if (!lpt_check_param_grad(p, ?gwant[0], 4)) { ret 23; }
+
+        var opt: optim.Optimizer;
+        if (!optim.init(?opt, ?mdl, optim.sgd(), 0.1)) { ret 24; }
+        fin { optim.dnit(?opt); }
+        var p_before: [4]f64;
+        var pi:       usize = 0;
+        for (pi < 4) {
+            p_before[pi] = T.get(p.value, pi);
+            pi           = pi + 1;
+        }
+        val st_out: D.StepOutcome = D.step(?g, ?opt);
+        if (!sel st_out.applied || opt.steps != 1 || g.faulted != 0) { ret 25; }
+        pi = 0;
+        for (pi < 4) {
+            val p_after: f64 = T.get(p.value, pi);
+            val p_want:  f64 = (p_before[pi]::f32 - 0.1f32 * gwant[pi]::f32)::f64;
+            if (p_after != p_want) { ret 26; }
+            pi = pi + 1;
+        }
+
+        # directed send/recv in both directions
+        if (rank == 0) {
+            if (!lpt_is_ok(D.send(?g, s4, 1))) { ret 27; }
+            if (!lpt_is_ok(D.recv(?g, o4, 1))) { ret 28; }
+            if (!lpt_check_f32(o4, ?v1[0], 4)) { ret 29; }
+        }
+        or {
+            if (!lpt_is_ok(D.recv(?g, o4, 0))) { ret 27; }
+            if (!lpt_check_f32(o4, ?v0[0], 4)) { ret 29; }
+            if (!lpt_is_ok(D.send(?g, s4, 0))) { ret 28; }
+        }
+
+        # recoverable preflight rejection leaves group healthy
+        if (rank == 0) {
+            val re: D.Error = D.all_reduce(?g, nil, o4, D.ReduceOp.sum{});
+            if (!sel re.configuration || g.faulted != 0) { ret 30; }
+        }
+        or {
+            val re: D.Error = D.all_reduce(?g, s4, o4, D.ReduceOp.sum{});
+            if (!sel re.peer_rejected || g.faulted != 0) { ret 30; }
+        }
+        if (!lpt_is_ok(D.all_reduce(?g, s4, o4, D.ReduceOp.sum{})) || !lpt_check_f32(o4, ?w_sum[0], 4)) {
+            ret 31;
+        }
+
+        # mismatch fault latches permanently on both ranks
+        if (rank == 0) {
+            val me: D.Error = D.all_reduce(?g, s4, o4, D.ReduceOp.sum{});
+            if (!sel me.mismatch || g.faulted != 1) { ret 32; }
+        }
+        or {
+            val me: D.Error = D.broadcast(?g, s4, o4, 0);
+            if (!sel me.mismatch || g.faulted != 1) { ret 32; }
+        }
+        val fe: D.Error = D.all_reduce(?g, s4, o4, D.ReduceOp.sum{});
+        if (!sel fe.faulted || g.faulted != 1) { ret 34; }
+
+        left = 1;
+        D.dnit(?g);
+        if (!testing.clean(?t)) { ret 33; }
+        ret 0;
+    }
+
+    test p2p_local__two_proc_host_staged_collectives_sync_step_p2p {
+        var role_buf: [64]u8;
+        var sock_buf: [160]u8;
+        if (lpt_env_get(LPT_ENV_ROLE, ?role_buf[0], 64) != 0) {
+            if (lpt_env_get(LPT_ENV_SOCK, ?sock_buf[0], 160) == 0) { ret 90; }
+            val er: res[net_local.Endpoint, io_error.Error] = net_local.filesystem((?sock_buf[0])::str);
+            if (sel er.err) { ret 91; }
+            ret lpt_run_two_proc_host_staged_rank(1, er.ok);
+        }
+
+        var scratch: os.Scratch;
+        if (os.scratch_make(?scratch) < 0) { ret 1; }
+        fin { os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR); }
+        var spath: os.ScratchPath;
+        val er:    res[net_local.Endpoint, io_error.Error] = net_ep.scratch_endpoint(?scratch, "t1.sock", ?spath);
+        if (sel er.err) { ret 2; }
+
+        var child: exec.Child;
+        val sp:    i32 = lpt_spawn_child("r1", (?spath[0])::str, "main", ?child);
+        if (sp != 0) { ret sp; }
+        var waited: u1 = 0;
+        fin {
+            if (waited == 0) { lpt_reap_ignore(child); }
+        }
+
+        val rc: i32 = lpt_run_two_proc_host_staged_rank(0, er.ok);
+        waited = 1;
+        val cok: u1 = lpt_wait_code(child, 0);
+        if (rc != 0) { ret rc; }
+        if (!cok)    { ret 99; }
+        ret 0;
+    }
+
+    #[testing]
+    fun lpt_run_three_proc_mesh_rank(rank: usize, ep: net_local.Endpoint, sock_str: str) i32 {
+        var r1_done: [192]u8;
+        var r2_done: [192]u8;
+        if (!lpt_make_marker_path(sock_str, ".r1", ?r1_done[0], 192)) { ret 1; }
+        if (!lpt_make_marker_path(sock_str, ".r2", ?r2_done[0], 192)) { ret 2; }
+
+        var t:     testing.Testing;
+        val began: err[A.Error] = testing.init(?t);
+        if (sel began.err) { ret 3; }
+        fin { testing.dnit(?t); }
+
+        var g:   D.Group;
+        val cfg: boot.Config = boot.Config{
+            endpoint:           ep,
+            world:              3,
+            rank:               rank,
+            timeout_ms:         3000,
+            startup_timeout_ms: 5000,
+            chunk_bytes:        256,
+        };
+        val je: D.Error = boot.join(?g, testing.allocator_of(?t), ?cpu.HOST, cfg);
+        if (!sel je.ok) { ret 4; }
+        var left: u1 = 0;
+        fin {
+            if (left == 0) { D.dnit(?g); }
+        }
+
+        var tp: T.Tape;
+        if (!T.init(?tp, 0) || !T.place(?tp, ?cpu.HOST)) { ret 5; }
+        fin { T.dnit(?tp); }
+
+        var d4: [1]usize  = [1]usize{4};
+        var d2: [1]usize  = [1]usize{2};
+        var d6: [1]usize  = [1]usize{6};
+        val s4: *T.Tensor = T.blank_as(?tp, ?d4[0], 1, 0, B.DType.single{});
+        val o4: *T.Tensor = T.blank_as(?tp, ?d4[0], 1, 0, B.DType.single{});
+        val s2: *T.Tensor = T.blank_as(?tp, ?d2[0], 1, 0, B.DType.single{});
+        val o6: *T.Tensor = T.blank_as(?tp, ?d6[0], 1, 0, B.DType.single{});
+        if (s4 == nil || o4 == nil || s2 == nil || o6 == nil) { ret 6; }
+
+        var p12: [4]f32 = [4]f32{11.0, 12.0, 13.0, 14.0};
+        var p21: [4]f32 = [4]f32{21.0, 22.0, 23.0, 24.0};
+
+        # rank 0 sits idle and never enters any D.* call until ranks 1 and 2 finish P2P
+        if (rank == 0) {
+            if (!lpt_wait_file((?r1_done[0])::str, 4000)) { ret 7; }
+            if (!lpt_wait_file((?r2_done[0])::str, 4000)) { ret 8; }
+        }
+        or (rank == 1) {
+            if (!lpt_upload_f32(s4, ?p12[0], 4))     { ret 9; }
+            if (!lpt_is_ok(D.send(?g, s4, 2)))       { ret 10; }
+            if (!lpt_is_ok(D.recv(?g, o4, 2)))       { ret 11; }
+            if (!lpt_check_f32(o4, ?p21[0], 4))      { ret 12; }
+            if (!lpt_touch_file((?r1_done[0])::str)) { ret 13; }
+        }
+        or {
+            if (!lpt_is_ok(D.recv(?g, o4, 1)))       { ret 14; }
+            if (!lpt_check_f32(o4, ?p12[0], 4))      { ret 15; }
+            if (!lpt_upload_f32(s4, ?p21[0], 4))     { ret 16; }
+            if (!lpt_is_ok(D.send(?g, s4, 1)))       { ret 17; }
+            if (!lpt_touch_file((?r2_done[0])::str)) { ret 18; }
+        }
+
+        var v0: [4]f32 = [4]f32{1.0, 2.0, 3.0, 4.0};
+        var v1: [4]f32 = [4]f32{10.0, 20.0, 30.0, 40.0};
+        var v2: [4]f32 = [4]f32{100.0, 200.0, 300.0, 400.0};
+        var a0: [2]f32 = [2]f32{1.0, 2.0};
+        var a1: [2]f32 = [2]f32{10.0, 20.0};
+        var a2: [2]f32 = [2]f32{100.0, 200.0};
+        if (rank == 0) {
+            if (!lpt_upload_f32(s4, ?v0[0], 4) || !lpt_upload_f32(s2, ?a0[0], 2)) { ret 19; }
+        }
+        or (rank == 1) {
+            if (!lpt_upload_f32(s4, ?v1[0], 4) || !lpt_upload_f32(s2, ?a1[0], 2)) { ret 19; }
+        }
+        or {
+            if (!lpt_upload_f32(s4, ?v2[0], 4) || !lpt_upload_f32(s2, ?a2[0], 2)) { ret 19; }
+        }
+
+        var w_ar: [4]f32 = [4]f32{111.0, 222.0, 333.0, 444.0};
+        var w_ag: [6]f32 = [6]f32{1.0, 2.0, 10.0, 20.0, 100.0, 200.0};
+        if (!lpt_is_ok(D.all_reduce(?g, s4, o4, D.ReduceOp.sum{}))) { ret 20; }
+        if (!lpt_check_f32(o4, ?w_ar[0], 4))                        { ret 23; }
+        if (!lpt_is_ok(D.all_gather(?g, s2, o6)))                   { ret 21; }
+        if (!lpt_check_f32(o6, ?w_ag[0], 6))                        { ret 24; }
+
+        left = 1;
+        D.dnit(?g);
+        if (!testing.clean(?t)) { ret 22; }
+        ret 0;
+    }
+
+    test p2p_local__three_proc_mesh_independent_p2p_and_collectives {
+        var role_buf: [64]u8;
+        var sock_buf: [160]u8;
+        if (lpt_env_get(LPT_ENV_ROLE, ?role_buf[0], 64) != 0) {
+            if (lpt_env_get(LPT_ENV_SOCK, ?sock_buf[0], 160) == 0) { ret 90; }
+            val er: res[net_local.Endpoint, io_error.Error] = net_local.filesystem((?sock_buf[0])::str);
+            if (sel er.err) { ret 91; }
+            var rank: usize = 1;
+            if (str_equals((?role_buf[0])::str, "r2")) { rank = 2; }
+            ret lpt_run_three_proc_mesh_rank(rank, er.ok, (?sock_buf[0])::str);
+        }
+
+        var scratch: os.Scratch;
+        if (os.scratch_make(?scratch) < 0) { ret 1; }
+        fin { os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR); }
+        var spath: os.ScratchPath;
+        val er:    res[net_local.Endpoint, io_error.Error] = net_ep.scratch_endpoint(?scratch, "t2.sock", ?spath);
+        if (sel er.err) { ret 2; }
+
+        var r1_done: [192]u8;
+        var r2_done: [192]u8;
+        if (!lpt_make_marker_path((?spath[0])::str, ".r1", ?r1_done[0], 192)) { ret 3; }
+        if (!lpt_make_marker_path((?spath[0])::str, ".r2", ?r2_done[0], 192)) { ret 4; }
+        fin {
+            os.unlink(os.working_dir(), ?r1_done[0], 0);
+            os.unlink(os.working_dir(), ?r2_done[0], 0);
+        }
+
+        var c1: exec.Child;
+        var c2: exec.Child;
+        var w1: u1 = 0;
+        var w2: u1 = 0;
+        fin {
+            if (w1 == 0) { lpt_reap_ignore(c1); }
+            if (w2 == 0) { lpt_reap_ignore(c2); }
+        }
+        val s1: i32 = lpt_spawn_child("r1", (?spath[0])::str, "main", ?c1);
+        if (s1 != 0) { ret s1; }
+        val s2: i32 = lpt_spawn_child("r2", (?spath[0])::str, "main", ?c2);
+        if (s2 != 0) { ret s2; }
+
+        val rc: i32 = lpt_run_three_proc_mesh_rank(0, er.ok, (?spath[0])::str);
+        w1 = 1;
+        w2 = 1;
+        val ok1: u1 = lpt_wait_code(c1, 0);
+        val ok2: u1 = lpt_wait_code(c2, 0);
+        if (rc != 0) { ret rc; }
+        if (!ok1)    { ret 98; }
+        if (!ok2)    { ret 99; }
+        ret 0;
+    }
+
+    $if ($mach.build.sys == $mach.sys.linux || $mach.build.sys == $mach.sys.darwin) {
+        #[testing]
+        val LPM_TABLE_CAP: usize = 64;
+
+        #[testing]
+        rec LocalP2PMock {
+            device_id:       u8;
+            driver_id:       u8;
+            pci_device:      u32;
+            next_handle:     usize;
+            next_buf:        usize;
+            next_mem:        usize;
+            next_sem:        usize;
+            export_mem:      u32;
+            import_mem:      u32;
+            export_sem:      u32;
+            import_sem:      u32;
+            release_bar:     u32;
+            acquire_bar:     u32;
+            timeout_waits:   u1;
+            fail_alloc_mem:  u1;
+            fail_bind_mem:   u1;
+            alloc_fail_hits: u32;
+            bind_fail_hits:  u32;
+            close_err:       u32;
+            table_overflow:  u32;
+            wait_sems:       u32;
+            destroy_devs:    u32;
+            pipe_err:        u32;
+            mem_h:           [64]usize;
+            mem_fd:          [64]i32;
+            sem_h:           [64]usize;
+            sem_fd:          [64]i32;
+        }
+
+        #[testing]
+        var lpm: LocalP2PMock;
+
+        #[testing]
+        val LPM_MAP_BYTES: usize = 64 * 1024 * 1024;
+
+        #[testing]
+        var lpm_map_ptr: *u8;
+
+        #[testing]
+        fun lpm_reset(dev_id: u8, drv_id: u8, pci_dev: u32) {
+            lpm = LocalP2PMock{device_id: dev_id, driver_id: drv_id, pci_device: pci_dev};
+            var i: usize = 0;
+            for (i < LPM_TABLE_CAP) {
+                lpm.mem_fd[i] = -1;
+                lpm.sem_fd[i] = -1;
+                i             = i + 1;
+            }
+        }
+
+        #[testing]
+        fun lpm_make_pipe_read_fd() i32 {
+            var r: usize = 0;
+            var w: usize = 0;
+            if (os.pipe(?r, ?w) < 0) {
+                lpm.pipe_err = lpm.pipe_err + 1;
+                ret -1;
+            }
+            os.close(w);
+            ret r::i32;
+        }
+
+        #[testing]
+        fun lpm_eq(a: *u8, b: *u8) u1 {
+            var i: usize = 0;
+            for (a[i] != 0 && b[i] != 0) {
+                if (a[i] != b[i]) { ret 0; }
+                i = i + 1;
+            }
+            ret a[i] == b[i];
+        }
+
+        #[testing]
+        fun lpm_copy(dst: *u8, src: *u8) {
+            var i: usize = 0;
+            for (src[i] != 0) {
+                dst[i] = src[i];
+                i      = i + 1;
+            }
+            dst[i] = 0;
+        }
+
+        #[testing]
+        fun lpm_store_fd(hs: *usize, fds: *i32, h: usize, fd: i32) {
+            var i: usize = 0;
+            for (i < LPM_TABLE_CAP) {
+                if (hs[i] == 0) {
+                    hs[i]  = h;
+                    fds[i] = fd;
+                    ret;
+                }
+                i = i + 1;
+            }
+            lpm.table_overflow = lpm.table_overflow + 1;
+        }
+
+        #[testing]
+        fun lpm_active_imports() usize {
+            var count: usize = 0;
+            var i:     usize = 0;
+            for (i < LPM_TABLE_CAP) {
+                if (lpm.mem_h[i] != 0) { count = count + 1; }
+                if (lpm.sem_h[i] != 0) { count = count + 1; }
+                i = i + 1;
+            }
+            ret count;
+        }
+
+        #[testing]
+        fun lpm_has_handle(hs: *usize, h: usize) u1 {
+            if (h == 0) { ret 0; }
+            var i: usize = 0;
+            for (i < LPM_TABLE_CAP) {
+                if (hs[i] == h) { ret 1; }
+                i = i + 1;
+            }
+            ret 0;
+        }
+
+        #[testing]
+        fun lpm_close_handle(hs: *usize, fds: *i32, h: usize) {
+            if (h == 0) { ret; }
+            var i: usize = 0;
+            for (i < LPM_TABLE_CAP) {
+                if (hs[i] == h) {
+                    if (fds[i] >= 0) {
+                        if (os.close(fds[i]::usize) < 0) {
+                            lpm.close_err = lpm.close_err + 1;
+                        }
+                    }
+                    hs[i]  = 0;
+                    fds[i] = -1;
+                    ret;
+                }
+                i = i + 1;
+            }
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_create_inst(ci: *vk.InstanceCreateInfo, a: *vk.AllocationCallbacks, out: *vk.Instance) i32 {
+            lpm.next_handle = lpm.next_handle + 1;
+            @out            = lpm.next_handle:~vk.Instance;
+            ret vk.SUCCESS;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_destroy_inst(inst: vk.Instance, a: *vk.AllocationCallbacks) {}
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_enum_phys(inst: vk.Instance, count: *u32, out: *vk.PhysicalDevice) i32 {
+            if (out == nil) {
+                @count = 1;
+                ret vk.SUCCESS;
+            }
+            out[0] = (0x1000::usize):~vk.PhysicalDevice;
+            @count = 1;
+            ret vk.SUCCESS;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_phys_props(phys: vk.PhysicalDevice, out: *vk.PhysicalDeviceProperties) {
+            @out = vk.PhysicalDeviceProperties{
+                apiVersion: (1u32 << 22) | (3u32 << 12),
+                deviceType: vk.PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+                limits:     vk.PhysicalDeviceLimits{
+                    maxStorageBufferRange:               0x40000000,
+                    maxPerStageDescriptorStorageBuffers: 16,
+                    minUniformBufferOffsetAlignment:     256,
+                    minStorageBufferOffsetAlignment:     256,
+                    maxPushConstantsSize:                128,
+                    maxComputeWorkGroupInvocations:      1024,
+                    maxComputeWorkGroupSize:             [3]u32{1024, 1024, 64},
+                    maxComputeWorkGroupCount:            [3]u32{65535, 65535, 65535},
+                    maxComputeSharedMemorySize:          49152
+                }
+            };
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_phys_props2(phys: vk.PhysicalDevice, out: *vk.PhysicalDeviceProperties2) {
+            var cur: *vk.BaseOutStructure = out.pNext;
+            for (cur != nil) {
+                if (cur.sType == vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) {
+                    val id: *vk.PhysicalDeviceIDProperties = cur::ptr;
+                    id.deviceUUID[15] = lpm.device_id;
+                    id.driverUUID[15] = lpm.driver_id;
+                }
+                or (cur.sType == vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT) {
+                    val pci: *vk.PhysicalDevicePCIBusInfoPropertiesEXT = cur::ptr;
+                    pci.pciDomain   = 0;
+                    pci.pciBus      = 1;
+                    pci.pciDevice   = lpm.pci_device;
+                    pci.pciFunction = 0;
+                }
+                cur = cur.pNext;
+            }
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_phys_mem(phys: vk.PhysicalDevice, out: *vk.PhysicalDeviceMemoryProperties) {
+            @out               = vk.PhysicalDeviceMemoryProperties{memoryTypeCount: 2};
+            out.memoryTypes[0] = vk.MemoryType{propertyFlags: vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
+            out.memoryTypes[1] = vk.MemoryType{propertyFlags: vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT | vk.MEMORY_PROPERTY_HOST_CACHED_BIT};
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_phys_queues(phys: vk.PhysicalDevice, count: *u32, out: *vk.QueueFamilyProperties) {
+            if (out == nil) {
+                @count = 1;
+                ret;
+            }
+            out[0] = vk.QueueFamilyProperties{queueFlags: vk.QUEUE_COMPUTE_BIT, queueCount: 1};
+            @count = 1;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_enum_exts(phys: vk.PhysicalDevice, layer: *u8, count: *u32, out: *vk.ExtensionProperties) i32 {
+            if (out == nil) {
+                @count = 3;
+                ret vk.SUCCESS;
+            }
+            lpm_copy(?out[0].extensionName[0], vk.KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+            lpm_copy(?out[1].extensionName[0], vk.KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+            lpm_copy(?out[2].extensionName[0], vk.EXT_PCI_BUS_INFO_EXTENSION_NAME);
+            @count = 3;
+            ret vk.SUCCESS;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_features2(phys: vk.PhysicalDevice, out: *vk.PhysicalDeviceFeatures2) {
+            var cur: *vk.BaseOutStructure = out.pNext;
+            for (cur != nil) {
+                if (cur.sType == vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+                    val f12: *vk.PhysicalDeviceVulkan12Features = cur::ptr;
+                    f12.timelineSemaphore = 1;
+                }
+                or (cur.sType == vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+                    val f13: *vk.PhysicalDeviceVulkan13Features = cur::ptr;
+                    f13.synchronization2 = 1;
+                }
+                cur = cur.pNext;
+            }
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_ext_buf(phys: vk.PhysicalDevice, info: *vk.PhysicalDeviceExternalBufferInfo, out: *vk.ExternalBufferProperties) {
+            out.externalMemoryProperties = vk.ExternalMemoryProperties{
+                externalMemoryFeatures: vk.EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | vk.EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT
+            };
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_ext_sem(phys: vk.PhysicalDevice, info: *vk.PhysicalDeviceExternalSemaphoreInfo, out: *vk.ExternalSemaphoreProperties) {
+            out.externalSemaphoreFeatures = vk.EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT | vk.EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_create_dev(phys: vk.PhysicalDevice, ci: *vk.DeviceCreateInfo, a: *vk.AllocationCallbacks, out: *vk.Device) i32 {
+            lpm.next_handle = lpm.next_handle + 1;
+            @out            = lpm.next_handle:~vk.Device;
+            ret vk.SUCCESS;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_destroy_dev(dev: vk.Device, a: *vk.AllocationCallbacks) {
+            lpm.destroy_devs = lpm.destroy_devs + 1;
+            if (lpm_map_ptr != nil) {
+                var pa:   A.Allocator;
+                val made: err[A.Error] = page.make(?pa);
+                if (sel made.ok) {
+                    A.deallocate[u8](?pa, lpm_map_ptr, LPM_MAP_BYTES);
+                }
+                lpm_map_ptr = nil;
+            }
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_get_queue(dev: vk.Device, fam: u32, idx: u32, out: *vk.Queue) {
+            @out = (0x2000::usize):~vk.Queue;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_ok_handle(dev: vk.Device, ci: ptr, a: *vk.AllocationCallbacks, out: *ptr) i32 {
+            lpm.next_handle = lpm.next_handle + 1;
+            @out            = lpm.next_handle:~ptr;
+            ret vk.SUCCESS;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_ok_alloc(dev: vk.Device, ai: ptr, out: *ptr) i32 {
+            lpm.next_handle = lpm.next_handle + 1;
+            @out            = lpm.next_handle:~ptr;
+            ret vk.SUCCESS;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_ok_pipes(dev: vk.Device, cache: vk.PipelineCache, count: u32, info: ptr, a: *vk.AllocationCallbacks, out: *vk.Pipeline) i32 {
+            lpm.next_handle = lpm.next_handle + 1;
+            @out            = lpm.next_handle:~vk.Pipeline;
+            ret vk.SUCCESS;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_ok_void(a: ptr, b: ptr, c: ptr) i32 {
+            ret vk.SUCCESS;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_noop_destroy(dev: vk.Device, h: ptr, a: *vk.AllocationCallbacks) {}
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_noop() {}
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_create_buf(dev: vk.Device, ci: *vk.BufferCreateInfo, a: *vk.AllocationCallbacks, out: *vk.Buffer) i32 {
+            lpm.next_buf = lpm.next_buf + 1;
+            @out         = lpm.next_buf:~vk.Buffer;
+            ret vk.SUCCESS;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_buf_req(dev: vk.Device, buf: vk.Buffer, out: *vk.MemoryRequirements) {
+            @out = vk.MemoryRequirements{size: 4096, alignment: 256, memoryTypeBits: 3};
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_alloc_mem(dev: vk.Device, ai: *vk.MemoryAllocateInfo, a: *vk.AllocationCallbacks, out: *vk.DeviceMemory) i32 {
+            var cur:    *vk.BaseOutStructure = ai.pNext;
+            var imp_fd: i32                  = -1;
+            var is_imp: u1                   = 0;
+            for (cur != nil) {
+                if (cur.sType == vk.STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR) {
+                    val info: *vk.ImportMemoryFdInfoKHR = cur::ptr;
+                    imp_fd = info.fd;
+                    is_imp = 1;
+                }
+                cur = cur.pNext;
+            }
+            if (is_imp != 0) {
+                if (lpm.fail_alloc_mem != 0) {
+                    lpm.alloc_fail_hits = lpm.alloc_fail_hits + 1;
+                    ret vk.ERROR_OUT_OF_DEVICE_MEMORY;
+                }
+                lpm.import_mem = lpm.import_mem + 1;
+            }
+            lpm.next_mem = lpm.next_mem + 1;
+            val h: usize = lpm.next_mem;
+            if (is_imp != 0) {
+                lpm_store_fd(?lpm.mem_h[0], ?lpm.mem_fd[0], h, imp_fd);
+            }
+            @out = h:~vk.DeviceMemory;
+            ret vk.SUCCESS;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_free_mem(dev: vk.Device, mem: vk.DeviceMemory, a: *vk.AllocationCallbacks) {
+            lpm_close_handle(?lpm.mem_h[0], ?lpm.mem_fd[0], mem:~usize);
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_bind_buf(dev: vk.Device, buf: vk.Buffer, mem: vk.DeviceMemory, offset: u64) i32 {
+            if (lpm.fail_bind_mem != 0 && lpm_has_handle(?lpm.mem_h[0], mem:~usize) != 0) {
+                lpm.bind_fail_hits = lpm.bind_fail_hits + 1;
+                ret vk.ERROR_INITIALIZATION_FAILED;
+            }
+            ret vk.SUCCESS;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_get_mem_fd(dev: vk.Device, info: *vk.MemoryGetFdInfoKHR, out_fd: *i32) i32 {
+            val fd: i32 = lpm_make_pipe_read_fd();
+            if (fd < 0) { ret vk.ERROR_OUT_OF_HOST_MEMORY; }
+            lpm.export_mem = lpm.export_mem + 1;
+            @out_fd        = fd;
+            ret vk.SUCCESS;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_create_sem(dev: vk.Device, ci: *vk.SemaphoreCreateInfo, a: *vk.AllocationCallbacks, out: *vk.Semaphore) i32 {
+            lpm.next_sem = lpm.next_sem + 1;
+            @out         = lpm.next_sem:~vk.Semaphore;
+            ret vk.SUCCESS;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_destroy_sem(dev: vk.Device, sem: vk.Semaphore, a: *vk.AllocationCallbacks) {
+            lpm_close_handle(?lpm.sem_h[0], ?lpm.sem_fd[0], sem:~usize);
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_get_sem_fd(dev: vk.Device, info: *vk.SemaphoreGetFdInfoKHR, out_fd: *i32) i32 {
+            val fd: i32 = lpm_make_pipe_read_fd();
+            if (fd < 0) { ret vk.ERROR_OUT_OF_HOST_MEMORY; }
+            lpm.export_sem = lpm.export_sem + 1;
+            @out_fd        = fd;
+            ret vk.SUCCESS;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_import_sem_fd(dev: vk.Device, info: *vk.ImportSemaphoreFdInfoKHR) i32 {
+            lpm.import_sem = lpm.import_sem + 1;
+            lpm_store_fd(?lpm.sem_h[0], ?lpm.sem_fd[0], info.semaphore:~usize, info.fd);
+            ret vk.SUCCESS;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_wait_sems(dev: vk.Device, info: *vk.SemaphoreWaitInfo, timeout_ns: u64) i32 {
+            lpm.wait_sems = lpm.wait_sems + 1;
+            if (lpm.timeout_waits != 0) { ret vk.TIMEOUT; }
+            ret vk.SUCCESS;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_barrier2(cmd: vk.CommandBuffer, dep: *vk.DependencyInfo) {
+            if (dep != nil && dep.bufferMemoryBarrierCount > 0 && dep.pBufferMemoryBarriers != nil) {
+                val b: *vk.BufferMemoryBarrier2 = ?dep.pBufferMemoryBarriers[0];
+                if (b.dstQueueFamilyIndex == vk.QUEUE_FAMILY_EXTERNAL) { lpm.release_bar = lpm.release_bar + 1; }
+                if (b.srcQueueFamilyIndex == vk.QUEUE_FAMILY_EXTERNAL) { lpm.acquire_bar = lpm.acquire_bar + 1; }
+            }
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_map_mem(dev: vk.Device, mem: vk.DeviceMemory, off: u64, size: u64, flags: u32, out: *ptr) i32 {
+            if (lpm_map_ptr == nil) {
+                var pa:   A.Allocator;
+                val made: err[A.Error] = page.make(?pa);
+                if (sel made.err) { ret vk.ERROR_OUT_OF_HOST_MEMORY; }
+                val br: res[*u8, A.Error] = A.zallocate[u8](?pa, LPM_MAP_BYTES);
+                if (sel br.err) { ret vk.ERROR_OUT_OF_HOST_MEMORY; }
+                lpm_map_ptr = br.ok;
+            }
+            if (out != nil) { @out = lpm_map_ptr::ptr; }
+            ret vk.SUCCESS;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_gdpa(dev: vk.Device, name: *u8) vk.VoidFunction {
+            if (lpm_eq(name, "vkGetDeviceQueue"))              { ret lpm_get_queue:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCreateCommandPool"))           { ret lpm_ok_handle:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkDestroyCommandPool"))          { ret lpm_noop_destroy:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkResetCommandPool"))            { ret lpm_ok_void:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkAllocateCommandBuffers"))      { ret lpm_ok_alloc:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCreateDescriptorSetLayout"))   { ret lpm_ok_handle:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkDestroyDescriptorSetLayout"))  { ret lpm_noop_destroy:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCreatePipelineLayout"))        { ret lpm_ok_handle:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkDestroyPipelineLayout"))       { ret lpm_noop_destroy:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCreateShaderModule"))          { ret lpm_ok_handle:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkDestroyShaderModule"))         { ret lpm_noop_destroy:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCreatePipelineCache"))         { ret lpm_ok_handle:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkDestroyPipelineCache"))        { ret lpm_noop_destroy:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkGetPipelineCacheData"))        { ret lpm_ok_void:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCreateComputePipelines"))      { ret lpm_ok_pipes:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkDestroyPipeline"))             { ret lpm_noop_destroy:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCreateDescriptorPool"))        { ret lpm_ok_handle:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkDestroyDescriptorPool"))       { ret lpm_noop_destroy:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkResetDescriptorPool"))         { ret lpm_ok_void:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkAllocateDescriptorSets"))      { ret lpm_ok_alloc:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkUpdateDescriptorSets"))        { ret lpm_noop:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCreateFence"))                 { ret lpm_ok_handle:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkDestroyFence"))                { ret lpm_noop_destroy:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkWaitForFences"))               { ret lpm_ok_void:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkResetFences"))                 { ret lpm_ok_void:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkDeviceWaitIdle"))              { ret lpm_ok_void:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkDestroyDevice"))               { ret lpm_destroy_dev:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCreateBuffer"))                { ret lpm_create_buf:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkDestroyBuffer"))               { ret lpm_noop_destroy:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkGetBufferMemoryRequirements")) { ret lpm_buf_req:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkAllocateMemory"))              { ret lpm_alloc_mem:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkFreeMemory"))                  { ret lpm_free_mem:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkBindBufferMemory"))            { ret lpm_bind_buf:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkMapMemory"))                   { ret lpm_map_mem:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkUnmapMemory"))                 { ret lpm_noop:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkBeginCommandBuffer"))          { ret lpm_ok_void:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkEndCommandBuffer"))            { ret lpm_ok_void:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCmdBindPipeline"))             { ret lpm_noop:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCmdBindDescriptorSets"))       { ret lpm_noop:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCmdPushConstants"))            { ret lpm_noop:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCmdDispatch"))                 { ret lpm_noop:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCmdPipelineBarrier"))          { ret lpm_noop:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCmdPipelineBarrier2"))         { ret lpm_barrier2:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCmdFillBuffer"))               { ret lpm_noop:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCmdCopyBuffer"))               { ret lpm_noop:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCreateQueryPool"))             { ret lpm_ok_handle:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkDestroyQueryPool"))            { ret lpm_noop_destroy:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCmdResetQueryPool"))           { ret lpm_noop:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCmdWriteTimestamp"))           { ret lpm_noop:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkGetQueryPoolResults"))         { ret lpm_ok_void:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkQueueSubmit"))                 { ret lpm_ok_void:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkQueueSubmit2"))                { ret lpm_ok_void:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCreateSemaphore"))             { ret lpm_create_sem:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkDestroySemaphore"))            { ret lpm_destroy_sem:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkGetMemoryFdKHR"))              { ret lpm_get_mem_fd:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkGetSemaphoreFdKHR"))           { ret lpm_get_sem_fd:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkImportSemaphoreFdKHR"))        { ret lpm_import_sem_fd:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkWaitSemaphores"))              { ret lpm_wait_sems:~vk.VoidFunction; }
+            ret nil;
+        }
+
+        #[testing]
+        #[convention("platform")]
+        fun lpm_gipa(inst: vk.Instance, name: *u8) vk.VoidFunction {
+            if (lpm_eq(name, "vkCreateInstance"))                               { ret lpm_create_inst:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkDestroyInstance"))                              { ret lpm_destroy_inst:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkEnumeratePhysicalDevices"))                     { ret lpm_enum_phys:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkGetPhysicalDeviceProperties"))                  { ret lpm_phys_props:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkGetPhysicalDeviceProperties2"))                 { ret lpm_phys_props2:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkGetPhysicalDeviceMemoryProperties"))            { ret lpm_phys_mem:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkGetPhysicalDeviceQueueFamilyProperties"))       { ret lpm_phys_queues:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkEnumerateDeviceExtensionProperties"))           { ret lpm_enum_exts:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkGetPhysicalDeviceFeatures2"))                   { ret lpm_features2:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkGetPhysicalDeviceExternalBufferProperties"))    { ret lpm_ext_buf:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkGetPhysicalDeviceExternalSemaphoreProperties")) { ret lpm_ext_sem:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkCreateDevice"))                                 { ret lpm_create_dev:~vk.VoidFunction; }
+            if (lpm_eq(name, "vkGetDeviceProcAddr"))                            { ret lpm_gdpa:~vk.VoidFunction; }
+            ret nil;
+        }
+
+        #[testing]
+        fun lpt_uuid_rank(rank: usize, ep: net_local.Endpoint, case_s: str) i32 {
+            var dev_id:     u8  = 1;
+            var drv_id:     u8  = 2;
+            var pci_dev:    u32 = 1;
+            var expect_gpu: u1  = 0;
+
+            if (str_equals(case_s, "match")) {
+                expect_gpu = 1;
+                if (rank == 1) { pci_dev = 9; }
+            }
+            or (str_equals(case_s, "dev_mismatch")) {
+                if (rank == 1) { dev_id = 3; }
+            }
+            or (str_equals(case_s, "drv_mismatch")) {
+                if (rank == 1) { drv_id = 4; }
+            }
+            or (str_equals(case_s, "zero_dev")) {
+                dev_id = 0;
+            }
+            or (str_equals(case_s, "zero_drv")) {
+                drv_id = 0;
+            }
+            or {
+                ret 1;
+            }
+
+            val fds_before: i64 = lpt_fd_count();
+            lpm_reset(dev_id, drv_id, pci_dev);
+            var dcfg: Dev.Config = Dev.Config{loader: lpm_gipa:~vk.GetInstanceProcAddr, exportable: 1};
+            val drv:  B.Driver   = Dev.configured(?dcfg);
+            var dev:  B.Device;
+            if (!drv.open(drv.context, 0, ?dev)) { ret 2; }
+            var dev_closed: u1 = 0;
+            fin {
+                if (dev_closed == 0) { dev.close(dev.context); }
+            }
+
+            var t:     testing.Testing;
+            val began: err[A.Error] = testing.init(?t);
+            if (sel began.err) { ret 3; }
+            fin { testing.dnit(?t); }
+
+            var g:   D.Group;
+            val cfg: boot.Config = boot.Config{
+                endpoint:           ep,
+                world:              2,
+                rank:               rank,
+                timeout_ms:         2000,
+                startup_timeout_ms: 5000,
+                chunk_bytes:        256,
+            };
+            val je: D.Error = boot.join(?g, testing.allocator_of(?t), ?dev, cfg);
+            if (!sel je.ok) { ret 4; }
+            var left: u1 = 0;
+            fin {
+                if (left == 0) { D.dnit(?g); }
+            }
+
+            val m: p2p.Mode = boot.mode(?g);
+            if (expect_gpu != 0) {
+                if (boot.peer_gpu_active(?g) != 1 || !sel m.peer_gpu) { ret 5; }
+                if (lpm.export_mem == 0 || lpm.import_mem == 0 || lpm.export_sem == 0 || lpm.import_sem == 0) {
+                    ret 6;
+                }
+                var tp: T.Tape;
+                if (!T.init(?tp, 0) || !T.place(?tp, ?dev)) { ret 7; }
+                fin { T.dnit(?tp); }
+                var d4: [1]usize  = [1]usize{4};
+                var d2: [1]usize  = [1]usize{2};
+                val s4: *T.Tensor = T.blank_as(?tp, ?d4[0], 1, 0, B.DType.single{});
+                val o4: *T.Tensor = T.blank_as(?tp, ?d4[0], 1, 0, B.DType.single{});
+                val s2: *T.Tensor = T.blank_as(?tp, ?d2[0], 1, 0, B.DType.single{});
+                val o2: *T.Tensor = T.blank_as(?tp, ?d2[0], 1, 0, B.DType.single{});
+                if (s4 == nil || o4 == nil || s2 == nil || o2 == nil)           { ret 8; }
+                if (!lpt_is_ok(D.all_reduce(?g, s4, o4, D.ReduceOp.sum{})))     { ret 9; }
+                if (!lpt_is_ok(D.reduce_scatter(?g, s4, o2, D.ReduceOp.sum{}))) { ret 10; }
+                if (!lpt_is_ok(D.all_gather(?g, s2, o4)))                       { ret 11; }
+                if (!lpt_is_ok(D.broadcast(?g, s4, o4, 0)))                     { ret 12; }
+                if (rank == 0) {
+                    if (!lpt_is_ok(D.send(?g, s4, 1))) { ret 13; }
+                }
+                or {
+                    if (!lpt_is_ok(D.recv(?g, o4, 0))) { ret 13; }
+                }
+                if (lpm.release_bar == 0 || lpm.acquire_bar == 0) { ret 14; }
+            }
+            or {
+                if (boot.peer_gpu_active(?g) != 0 || !sel m.host_staged) { ret 15; }
+                if (lpm.export_mem != 0 || lpm.import_mem != 0 || lpm.export_sem != 0 || lpm.import_sem != 0) {
+                    ret 16;
+                }
+            }
+
+            left = 1;
+            D.dnit(?g);
+            dev_closed = 1;
+            dev.close(dev.context);
+            if (lpm.destroy_devs != 1)     { ret 17; }
+            if (lpm.pipe_err != 0)         { ret 18; }
+            if (lpm.close_err != 0)        { ret 21; }
+            if (lpm.table_overflow != 0)   { ret 22; }
+            if (lpm_active_imports() != 0) { ret 23; }
+            if (!testing.clean(?t))        { ret 19; }
+            $if ($mach.build.sys == $mach.sys.linux) {
+                val fds_after: i64 = lpt_fd_count();
+                if (fds_before < 0 || fds_after != fds_before) { ret 20; }
+            }
+            ret 0;
+        }
+
+        test p2p_local__posix_mock_gpu_and_uuid_negotiation {
+            var role_buf: [64]u8;
+            var sock_buf: [160]u8;
+            var case_buf: [64]u8;
+            if (lpt_env_get(LPT_ENV_ROLE, ?role_buf[0], 64) != 0) {
+                if (lpt_env_get(LPT_ENV_SOCK, ?sock_buf[0], 160) == 0) { ret 90; }
+                if (lpt_env_get(LPT_ENV_CASE, ?case_buf[0], 64) == 0)  { ret 91; }
+                val er: res[net_local.Endpoint, io_error.Error] = net_local.filesystem((?sock_buf[0])::str);
+                if (sel er.err) { ret 92; }
+                ret lpt_uuid_rank(1, er.ok, (?case_buf[0])::str);
+            }
+
+            var cases: [5]str = [5]str{"match", "dev_mismatch", "drv_mismatch", "zero_dev", "zero_drv"};
+            var ci:    usize  = 0;
+            for (ci < 5) {
+                var scratch: os.Scratch;
+                if (os.scratch_make(?scratch) < 0) { ret (30 + ci)::i32; }
+                var spath: os.ScratchPath;
+                val er:    res[net_local.Endpoint, io_error.Error] = net_ep.scratch_endpoint(?scratch, "t3.sock", ?spath);
+                if (sel er.err) {
+                    os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR);
+                    ret (40 + ci)::i32;
+                }
+                var child: exec.Child;
+                val sp:    i32 = lpt_spawn_child("r1", (?spath[0])::str, cases[ci], ?child);
+                if (sp != 0) {
+                    os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR);
+                    ret sp;
+                }
+                val rc:  i32 = lpt_uuid_rank(0, er.ok, cases[ci]);
+                val cok: u1  = lpt_wait_code(child, 0);
+                os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR);
+                if (rc != 0) { ret rc; }
+                if (!cok)    { ret (50 + ci)::i32; }
+                ci = ci + 1;
+            }
+            ret 0;
+        }
+
+        #[testing]
+        fun lpt_import_fail_rank(world: usize, rank: usize, ep: net_local.Endpoint, case_s: str) i32 {
+            val fds_before: i64 = lpt_fd_count();
+            lpm_reset(1, 2, rank::u32 + 1);
+            if (rank == 1) {
+                if (str_equals(case_s, "alloc_fail") || str_equals(case_s, "alloc_fail_w3")) {
+                    lpm.fail_alloc_mem = 1;
+                }
+                or (str_equals(case_s, "bind_fail")) {
+                    lpm.fail_bind_mem = 1;
+                }
+                or {
+                    ret 1;
+                }
+            }
+
+            var dcfg: Dev.Config = Dev.Config{loader: lpm_gipa:~vk.GetInstanceProcAddr, exportable: 1};
+            val drv:  B.Driver   = Dev.configured(?dcfg);
+            var dev:  B.Device;
+            if (!drv.open(drv.context, 0, ?dev)) { ret 2; }
+            var dev_closed: u1 = 0;
+            fin {
+                if (dev_closed == 0) { dev.close(dev.context); }
+            }
+
+            var t:     testing.Testing;
+            val began: err[A.Error] = testing.init(?t);
+            if (sel began.err) { ret 3; }
+            fin { testing.dnit(?t); }
+
+            var g:   D.Group;
+            val cfg: boot.Config = boot.Config{
+                endpoint:           ep,
+                world:              world,
+                rank:               rank,
+                timeout_ms:         2000,
+                startup_timeout_ms: 5000,
+                chunk_bytes:        256,
+            };
+            val je: D.Error = boot.join(?g, testing.allocator_of(?t), ?dev, cfg);
+            if (!sel je.ok) { ret 4; }
+            var left: u1 = 0;
+            fin {
+                if (left == 0) { D.dnit(?g); }
+            }
+
+            val m: p2p.Mode = boot.mode(?g);
+            if (!sel m.host_staged || boot.peer_gpu_active(?g) != 0) { ret 5; }
+
+            var tp: T.Tape;
+            if (!T.init(?tp, 0) || !T.place(?tp, ?dev)) { ret 6; }
+            var tp_open: u1 = 1;
+            fin {
+                if (tp_open != 0) { T.dnit(?tp); }
+            }
+            var d4: [1]usize  = [1]usize{4};
+            val s4: *T.Tensor = T.blank_as(?tp, ?d4[0], 1, 0, B.DType.single{});
+            val o4: *T.Tensor = T.blank_as(?tp, ?d4[0], 1, 0, B.DType.single{});
+            if (s4 == nil || o4 == nil)                                 { ret 7; }
+            if (!lpt_is_ok(D.all_reduce(?g, s4, o4, D.ReduceOp.sum{}))) { ret 8; }
+
+            tp_open = 0;
+            T.dnit(?tp);
+            left = 1;
+            D.dnit(?g);
+            dev_closed = 1;
+            dev.close(dev.context);
+            if (lpm.destroy_devs != 1)            { ret 9; }
+            if (lpm.pipe_err != 0)                { ret 10; }
+            if (lpm.close_err != 0)               { ret 13; }
+            if (lpm.table_overflow != 0)          { ret 14; }
+            if (lpm_active_imports() != 0)        { ret 15; }
+            if (rank == 0 && lpm.export_mem == 0) { ret 18; }
+            if (rank == 1) {
+                if (str_equals(case_s, "alloc_fail") || str_equals(case_s, "alloc_fail_w3")) {
+                    if (lpm.alloc_fail_hits == 0) { ret 16; }
+                }
+                or (lpm.import_mem == 0 || lpm.bind_fail_hits == 0) {
+                    ret 17;
+                }
+            }
+            if (!testing.clean(?t)) { ret 11; }
+            $if ($mach.build.sys == $mach.sys.linux) {
+                val fds_after: i64 = lpt_fd_count();
+                if (fds_before < 0 || fds_after != fds_before) { ret 12; }
+            }
+            ret 0;
+        }
+
+        test p2p_local__posix_clean_import_failure_and_bind_ownership {
+            var role_buf: [64]u8;
+            var sock_buf: [160]u8;
+            var case_buf: [64]u8;
+            if (lpt_env_get(LPT_ENV_ROLE, ?role_buf[0], 64) != 0) {
+                if (lpt_env_get(LPT_ENV_SOCK, ?sock_buf[0], 160) == 0) { ret 90; }
+                if (lpt_env_get(LPT_ENV_CASE, ?case_buf[0], 64) == 0)  { ret 91; }
+                val er: res[net_local.Endpoint, io_error.Error] = net_local.filesystem((?sock_buf[0])::str);
+                if (sel er.err) { ret 92; }
+                var world: usize = 2;
+                if (str_equals((?case_buf[0])::str, "alloc_fail_w3")) { world = 3; }
+                var rank: usize = 1;
+                if (str_equals((?role_buf[0])::str, "r2")) { rank = 2; }
+                ret lpt_import_fail_rank(world, rank, er.ok, (?case_buf[0])::str);
+            }
+
+            var cases: [3]str = [3]str{"alloc_fail", "bind_fail", "alloc_fail_w3"};
+            var ci:    usize  = 0;
+            for (ci < 3) {
+                var scratch: os.Scratch;
+                if (os.scratch_make(?scratch) < 0) { ret (30 + ci)::i32; }
+                var spath: os.ScratchPath;
+                val er:    res[net_local.Endpoint, io_error.Error] = net_ep.scratch_endpoint(?scratch, "t4.sock", ?spath);
+                if (sel er.err) {
+                    os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR);
+                    ret (40 + ci)::i32;
+                }
+                var world: usize = 2;
+                if (ci == 2) { world = 3; }
+                var c1: exec.Child;
+                var c2: exec.Child;
+                val s1: i32 = lpt_spawn_child("r1", (?spath[0])::str, cases[ci], ?c1);
+                if (s1 != 0) {
+                    os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR);
+                    ret s1;
+                }
+                if (world == 3) {
+                    val s2: i32 = lpt_spawn_child("r2", (?spath[0])::str, cases[ci], ?c2);
+                    if (s2 != 0) {
+                        lpt_reap_ignore(c1);
+                        os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR);
+                        ret s2;
+                    }
+                }
+                val rc:  i32 = lpt_import_fail_rank(world, 0, er.ok, cases[ci]);
+                val ok1: u1  = lpt_wait_code(c1, 0);
+                var ok2: u1  = 1;
+                if (world == 3) { ok2 = lpt_wait_code(c2, 0); }
+                os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR);
+                if (rc != 0) { ret rc; }
+                if (!ok1)    { ret (50 + ci)::i32; }
+                if (!ok2)    { ret (60 + ci)::i32; }
+                ci = ci + 1;
+            }
+            ret 0;
+        }
+
+        #[testing]
+        fun lpt_close_raw_pipes(fds: *i32, count: usize) {
+            var i: usize = 0;
+            for (i < count) {
+                if (fds[i] >= 0) {
+                    os.close(fds[i]::usize);
+                    fds[i] = -1;
+                }
+                i = i + 1;
+            }
+        }
+
+        #[testing]
+        fun lpt_write_marker_raw(stream: *net_local.Stream, marker: u8, raw_fds: *i32, count: usize, dl: clock.Instant) u1 {
+            var descs: [4]net_local.Descriptor;
+            var i:     usize = 0;
+            for (i < count) {
+                descs[i] = net_local.descriptor_from_raw(raw_fds[i]::usize);
+                i        = i + 1;
+            }
+            var m: u8 = marker;
+            for {
+                val r: res[usize, io_error.Error] = net_local.stream_write_descriptors(stream, ?m, 1, ?descs[0], count);
+                if (sel r.err) {
+                    if (r.err.kind == io_error.WOULD_BLOCK || r.err.kind == io_error.INTERRUPTED) {
+                        if (!lpt_before_deadline(dl)) { ret 0; }
+                        os.sleep(LPT_NSEC_MS);
+                        cnt;
+                    }
+                    ret 0;
+                }
+                ret r.ok == 1;
+            }
+        }
+
+        #[testing]
+        fun lpt_write_hdr_with_fd(stream: *net_local.Stream, hdr_bytes: *u8, raw_fd: i32, dl: clock.Instant) u1 {
+            var desc: net_local.Descriptor = net_local.descriptor_from_raw(raw_fd::usize);
+            for {
+                val r: res[usize, io_error.Error] = net_local.stream_write_descriptors(stream, hdr_bytes, 24, ?desc, 1);
+                if (sel r.err) {
+                    if (r.err.kind == io_error.WOULD_BLOCK || r.err.kind == io_error.INTERRUPTED) {
+                        if (!lpt_before_deadline(dl)) { ret 0; }
+                        os.sleep(LPT_NSEC_MS);
+                        cnt;
+                    }
+                    ret 0;
+                }
+                ret r.ok == 24;
+            }
+        }
+
+        #[testing]
+        fun lpt_send_valid_pipe_batch(stream: *net_local.Stream, role: u8, byte_size: u64, seq: u32, count: usize, dl: clock.Instant) u1 {
+            var raw_fds: [2]i32 = [2]i32{-1, -1};
+            var descs:   [2]net_local.Descriptor;
+            var i:       usize  = 0;
+            for (i < count) {
+                raw_fds[i] = lpm_make_pipe_read_fd();
+                if (raw_fds[i] < 0) {
+                    lpt_close_raw_pipes(?raw_fds[0], 2);
+                    ret 0;
+                }
+                descs[i] = net_local.descriptor_from_raw(raw_fds[i]::usize);
+                i        = i + 1;
+            }
+            var hdr: W.FdBatchHeader = W.FdBatchHeader{role: role, count: count::u16, byte_size: byte_size, seq: seq};
+            val st:  u8              = boot.send_fd_batch(stream, ?hdr, ?descs[0], count, dl);
+            lpt_close_raw_pipes(?raw_fds[0], 2);
+            ret st == W.IO_OK;
+        }
+
+        #[testing]
+        fun lpt_framing_child(ep: net_local.Endpoint, case_s: str) i32 {
+            val dl:     clock.Instant = lpt_make_deadline(4000);
+            var stream: net_local.Stream;
+            if (IO.connect_deadline(ep, dl, ?stream) != W.IO_OK) { ret 1; }
+            fin { lpt_close_stream(?stream); }
+
+            if (str_equals(case_s, "split_hdr") || str_equals(case_s, "coalesced")) {
+                var hdr: W.FdBatchHeader = W.FdBatchHeader{
+                    role:      W.FD_ROLE_COLL_COMM,
+                    count:     2,
+                    byte_size: 512,
+                    seq:       7,
+                };
+                var buf: [24]u8;
+                if (W.encode_fd_header(?hdr, ?buf) == 0) { ret 2; }
+                var raw_fds: [2]i32 = [2]i32{lpm_make_pipe_read_fd(), lpm_make_pipe_read_fd()};
+                fin { lpt_close_raw_pipes(?raw_fds[0], 2); }
+                if (raw_fds[0] < 0 || raw_fds[1] < 0) { ret 3; }
+
+                if (str_equals(case_s, "split_hdr")) {
+                    if (IO.write_plain_all_deadline(?stream, ?buf[0], 5, dl) != W.IO_OK) { ret 4; }
+                    os.sleep(5 * LPT_NSEC_MS);
+                    if (IO.write_plain_all_deadline(?stream, ?buf[5], 7, dl) != W.IO_OK) { ret 5; }
+                    os.sleep(5 * LPT_NSEC_MS);
+                    if (IO.write_plain_all_deadline(?stream, ?buf[12], 12, dl) != W.IO_OK) { ret 6; }
+                }
+                or {
+                    if (IO.write_plain_all_deadline(?stream, ?buf[0], 24, dl) != W.IO_OK) { ret 7; }
+                }
+                if (!lpt_write_marker_raw(?stream, W.FD_MARKER, ?raw_fds[0], 2, dl)) { ret 8; }
+                # wait for peer close so both writes remain queued until receiver reads
+                var ack:     u8 = 0;
+                val ignored: u8 = IO.read_plain_exact_deadline(?stream, ?ack, 1, dl);
+                if (ignored != W.IO_PEER_LOST) { ret 9; }
+                ret 0;
+            }
+
+            # rogue peer speaking BOOT_HELLO -> BOOT_PLAN -> drains 6 batches -> valid batch 0 -> rogue batch
+            var we: W.WireEndpoint;
+            if (W.encode_endpoint(?ep, ?we) == 0) { ret 10; }
+            var hello: W.BootHello = W.BootHello{
+                world:        2,
+                rank:         1,
+                chunk_bytes:  256,
+                caps_flags:   W.CAP_DESCRIPTOR_PASSING | W.CAP_EXPORTABLE,
+                sb_align:     256,
+                pci_bus_info: 0,
+                peer_ep:      we,
+            };
+            hello.device_uuid[15] = 1;
+            hello.driver_uuid[15] = 2;
+            var hbuf: [203]u8;
+            if (W.encode_boot_hello(?hello, ?hbuf) == 0)                            { ret 11; }
+            if (IO.write_plain_all_deadline(?stream, ?hbuf[0], 203, dl) != W.IO_OK) { ret 12; }
+
+            var pbuf: [37]u8;
+            if (IO.read_plain_exact_deadline(?stream, ?pbuf[0], 37, dl) != W.IO_OK) { ret 13; }
+            var plan: W.BootPlanHeader;
+            if (W.decode_boot_plan_header(?pbuf, ?plan) == 0) { ret 14; }
+            if (plan.planned_mode != W.MODE_PEER_GPU)         { ret 15; }
+
+            # drain rank 0's 6 fd_send_turn batches and close all received descriptors
+            var bi: usize = 0;
+            for (bi < 6) {
+                var bh:   W.FdBatchHeader;
+                var bfds: [2]net_local.Descriptor;
+                if (boot.recv_fd_batch(?stream, ?bh, ?bfds[0], 2, dl) != W.IO_OK) { ret 16; }
+                val ci: err[io_error.Error] = net_local.descriptor_close_all(?bfds[0], 2);
+                if (sel ci.err) { ret 17; }
+                bi = bi + 1;
+            }
+
+            # valid batch 0 (COLL_COMM, 2 FDs, imported by rank 0)
+            if (!lpt_send_valid_pipe_batch(?stream, W.FD_ROLE_COLL_COMM, 512, 0, 2, dl)) { ret 18; }
+
+            if (str_equals(case_s, "extra_fd")) {
+                var hdr: W.FdBatchHeader = W.FdBatchHeader{role: W.FD_ROLE_COLL_DONE, count: 1, byte_size: 0, seq: 1};
+                var buf: [24]u8;
+                if (W.encode_fd_header(?hdr, ?buf) == 0)                              { ret 19; }
+                if (IO.write_plain_all_deadline(?stream, ?buf[0], 24, dl) != W.IO_OK) { ret 20; }
+                var raw_fds: [2]i32 = [2]i32{lpm_make_pipe_read_fd(), lpm_make_pipe_read_fd()};
+                fin { lpt_close_raw_pipes(?raw_fds[0], 2); }
+                if (raw_fds[0] < 0 || raw_fds[1] < 0)                                { ret 21; }
+                if (!lpt_write_marker_raw(?stream, W.FD_MARKER, ?raw_fds[0], 2, dl)) { ret 22; }
+            }
+            or (str_equals(case_s, "hdr_fd")) {
+                var hdr: W.FdBatchHeader = W.FdBatchHeader{role: W.FD_ROLE_COLL_DONE, count: 1, byte_size: 0, seq: 1};
+                var buf: [24]u8;
+                if (W.encode_fd_header(?hdr, ?buf) == 0) { ret 23; }
+                var fd: i32 = lpm_make_pipe_read_fd();
+                fin {
+                    if (fd >= 0) { os.close(fd::usize); }
+                }
+                if (fd < 0)                                           { ret 24; }
+                if (!lpt_write_hdr_with_fd(?stream, ?buf[0], fd, dl)) { ret 25; }
+            }
+            or (str_equals(case_s, "bad_marker")) {
+                var hdr: W.FdBatchHeader = W.FdBatchHeader{role: W.FD_ROLE_COLL_DONE, count: 1, byte_size: 0, seq: 1};
+                var buf: [24]u8;
+                if (W.encode_fd_header(?hdr, ?buf) == 0)                              { ret 26; }
+                if (IO.write_plain_all_deadline(?stream, ?buf[0], 24, dl) != W.IO_OK) { ret 27; }
+                var raw_fds: [1]i32 = [1]i32{lpm_make_pipe_read_fd()};
+                fin { lpt_close_raw_pipes(?raw_fds[0], 1); }
+                if (raw_fds[0] < 0)                                           { ret 28; }
+                if (!lpt_write_marker_raw(?stream, 0x5A, ?raw_fds[0], 1, dl)) { ret 29; }
+            }
+            or (str_equals(case_s, "short_fds")) {
+                if (!lpt_send_valid_pipe_batch(?stream, W.FD_ROLE_COLL_DONE, 0, 1, 1, dl)) { ret 30; }
+                var hdr: W.FdBatchHeader = W.FdBatchHeader{role: W.FD_ROLE_RING_FWD, count: 2, byte_size: 256, seq: 2};
+                var buf: [24]u8;
+                if (W.encode_fd_header(?hdr, ?buf) == 0)                              { ret 31; }
+                if (IO.write_plain_all_deadline(?stream, ?buf[0], 24, dl) != W.IO_OK) { ret 32; }
+                var raw_fds: [1]i32 = [1]i32{lpm_make_pipe_read_fd()};
+                fin { lpt_close_raw_pipes(?raw_fds[0], 1); }
+                if (raw_fds[0] < 0)                                                  { ret 33; }
+                if (!lpt_write_marker_raw(?stream, W.FD_MARKER, ?raw_fds[0], 1, dl)) { ret 34; }
+            }
+            or (str_equals(case_s, "abort_nonzero")) {
+                var raw_hdr: [24]u8;
+                raw_hdr[0] = 'V';
+                raw_hdr[1] = 'K';
+                raw_hdr[2] = 'F';
+                raw_hdr[3] = 'D';
+                raw_hdr[4] = W.WIRE_VERSION;
+                raw_hdr[5] = W.FD_ROLE_ABORT_LOCAL_EXPORT;
+                W.put_u16(?raw_hdr[6], 1);
+                W.put_u64(?raw_hdr[8], 0);
+                W.put_u32(?raw_hdr[16], 1);
+                W.put_u32(?raw_hdr[20], 0);
+                if (IO.write_plain_all_deadline(?stream, ?raw_hdr[0], 24, dl) != W.IO_OK) { ret 35; }
+            }
+            or {
+                ret 36;
+            }
+            ret 0;
+        }
+
+        #[testing]
+        fun lpt_run_recv_case(case_s: str, sleep_before_read: u1) i32 {
+            var scratch: os.Scratch;
+            if (os.scratch_make(?scratch) < 0) { ret 1; }
+            fin { os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR); }
+            var spath: os.ScratchPath;
+            val er:    res[net_local.Endpoint, io_error.Error] = net_ep.scratch_endpoint(?scratch, "t5a.sock", ?spath);
+            if (sel er.err) { ret 2; }
+
+            val fds_before: i64 = lpt_fd_count();
+            var ln:         boot.Listener;
+            if (!lpt_is_ok(boot.listen(?ln, er.ok))) { ret 3; }
+            fin { boot.close_listener(?ln); }
+
+            var child: exec.Child;
+            val sp:    i32 = lpt_spawn_child("r1", (?spath[0])::str, case_s, ?child);
+            if (sp != 0) { ret sp; }
+            var waited: u1 = 0;
+            fin {
+                if (waited == 0) { lpt_reap_ignore(child); }
+            }
+
+            val dl:     clock.Instant = lpt_make_deadline(4000);
+            var stream: net_local.Stream;
+            if (IO.accept_deadline(?ln.socket, dl, ?stream) != W.IO_OK) { ret 4; }
+            var stream_open: u1 = 1;
+            fin {
+                if (stream_open != 0) { lpt_close_stream(?stream); }
+            }
+
+            if (sleep_before_read != 0) {
+                os.sleep(30 * LPT_NSEC_MS);
+            }
+
+            var hdr: W.FdBatchHeader;
+            var fds: [2]net_local.Descriptor;
+            val st:  u8 = boot.recv_fd_batch(?stream, ?hdr, ?fds[0], 2, dl);
+            if (st != W.IO_OK) { ret 5; }
+            if (hdr.role != W.FD_ROLE_COLL_COMM || hdr.count != 2 || hdr.byte_size != 512 || hdr.seq != 7) {
+                val ign: err[io_error.Error] = net_local.descriptor_close_all(?fds[0], 2);
+                if (sel ign.err) { ret 6; }
+                ret 6;
+            }
+            if (!net_local.descriptor_is_valid(fds[0]) || !net_local.descriptor_is_valid(fds[1]) || fds[0].value == fds[1].value) {
+                val ign: err[io_error.Error] = net_local.descriptor_close_all(?fds[0], 2);
+                if (sel ign.err) { ret 7; }
+                ret 7;
+            }
+            val cerr: err[io_error.Error] = net_local.descriptor_close_all(?fds[0], 2);
+            if (sel cerr.err) { ret 8; }
+
+            stream_open = 0;
+            val sclose: err[io_error.Error] = net_local.stream_close(?stream, lifecycle.ABORTIVE);
+            if (sel sclose.err) { ret 9; }
+            boot.close_listener(?ln);
+            waited = 1;
+            if (!lpt_wait_code(child, 0)) { ret 10; }
+            $if ($mach.build.sys == $mach.sys.linux) {
+                val fds_after: i64 = lpt_fd_count();
+                if (fds_before < 0 || fds_after != fds_before) { ret 11; }
+            }
+            ret 0;
+        }
+
+        #[testing]
+        fun lpt_run_rogue_case(case_s: str) i32 {
+            var scratch: os.Scratch;
+            if (os.scratch_make(?scratch) < 0) { ret 1; }
+            fin { os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR); }
+            var spath: os.ScratchPath;
+            val er:    res[net_local.Endpoint, io_error.Error] = net_ep.scratch_endpoint(?scratch, "t5b.sock", ?spath);
+            if (sel er.err) { ret 2; }
+
+            val fds_before: i64 = lpt_fd_count();
+            lpm_reset(1, 2, 1);
+            var dcfg: Dev.Config = Dev.Config{loader: lpm_gipa:~vk.GetInstanceProcAddr, exportable: 1};
+            val drv:  B.Driver   = Dev.configured(?dcfg);
+            var dev:  B.Device;
+            if (!drv.open(drv.context, 0, ?dev)) { ret 3; }
+            var dev_closed: u1 = 0;
+            fin {
+                if (dev_closed == 0) { dev.close(dev.context); }
+            }
+
+            var t:     testing.Testing;
+            val began: err[A.Error] = testing.init(?t);
+            if (sel began.err) { ret 4; }
+            fin { testing.dnit(?t); }
+
+            var ln: boot.Listener;
+            if (!lpt_is_ok(boot.listen(?ln, er.ok))) { ret 5; }
+            var ln_owned: u1 = 1;
+            fin {
+                if (ln_owned != 0) { boot.close_listener(?ln); }
+            }
+
+            var child: exec.Child;
+            val sp:    i32 = lpt_spawn_child("r1", (?spath[0])::str, case_s, ?child);
+            if (sp != 0) { ret sp; }
+            var waited: u1 = 0;
+            fin {
+                if (waited == 0) { lpt_reap_ignore(child); }
+            }
+
+            var g:   D.Group;
+            val cfg: boot.Config = boot.Config{
+                endpoint:           er.ok,
+                world:              2,
+                rank:               0,
+                timeout_ms:         1000,
+                startup_timeout_ms: 3000,
+                chunk_bytes:        256,
+            };
+            ln_owned = 0;
+            val je: D.Error = boot.join_listener(?ln, ?g, testing.allocator_of(?t), ?dev, cfg);
+            waited = 1;
+            val cok: u1 = lpt_wait_code(child, 0);
+            if (sel je.ok || !sel je.mismatch) {
+                if (sel je.ok) { D.dnit(?g); }
+                ret 6;
+            }
+            if (lpm.import_mem == 0 || lpm.import_sem == 0) { ret 7; }
+            dev_closed = 1;
+            dev.close(dev.context);
+            if (lpm.destroy_devs != 1)     { ret 8; }
+            if (lpm.pipe_err != 0)         { ret 9; }
+            if (lpm.close_err != 0)        { ret 13; }
+            if (lpm.table_overflow != 0)   { ret 14; }
+            if (lpm_active_imports() != 0) { ret 15; }
+            if (!cok)                      { ret 10; }
+            if (!testing.clean(?t))        { ret 11; }
+            $if ($mach.build.sys == $mach.sys.linux) {
+                val fds_after: i64 = lpt_fd_count();
+                if (fds_before < 0 || fds_after != fds_before) { ret 12; }
+            }
+            ret 0;
+        }
+
+        test p2p_local__posix_adversarial_fd_framing {
+            var role_buf: [64]u8;
+            var sock_buf: [160]u8;
+            var case_buf: [64]u8;
+            if (lpt_env_get(LPT_ENV_ROLE, ?role_buf[0], 64) != 0) {
+                if (lpt_env_get(LPT_ENV_SOCK, ?sock_buf[0], 160) == 0) { ret 90; }
+                if (lpt_env_get(LPT_ENV_CASE, ?case_buf[0], 64) == 0)  { ret 91; }
+                val er: res[net_local.Endpoint, io_error.Error] = net_local.filesystem((?sock_buf[0])::str);
+                if (sel er.err) { ret 92; }
+                ret lpt_framing_child(er.ok, (?case_buf[0])::str);
+            }
+
+            if (lpt_run_recv_case("split_hdr", 0) != 0) { ret 1; }
+            if (lpt_run_recv_case("coalesced", 1) != 0) { ret 2; }
+
+            var rogues: [5]str = [5]str{"extra_fd", "hdr_fd", "bad_marker", "short_fds", "abort_nonzero"};
+            var ri:     usize  = 0;
+            for (ri < 5) {
+                val rc: i32 = lpt_run_rogue_case(rogues[ri]);
+                if (rc != 0) { ret (20 + ri * 16)::i32 + rc; }
+                ri = ri + 1;
+            }
+            ret 0;
+        }
+    }
+
+    #[testing]
+    fun lpt_crash_after_delay(raw: *u8) {
+        os.sleep(60 * LPT_NSEC_MS);
+        os.exit(43);
+    }
+
+    #[testing]
+    fun lpt_run_crash_host(case_s: str, rank: usize, ep: net_local.Endpoint) i32 {
+        var t:     testing.Testing;
+        val began: err[A.Error] = testing.init(?t);
+        if (sel began.err) { ret 1; }
+        fin { testing.dnit(?t); }
+
+        var g:   D.Group;
+        val cfg: boot.Config = boot.Config{
+            endpoint:           ep,
+            world:              2,
+            rank:               rank,
+            timeout_ms:         500,
+            startup_timeout_ms: 5000,
+            chunk_bytes:        256,
+        };
+        val je: D.Error = boot.join(?g, testing.allocator_of(?t), ?cpu.HOST, cfg);
+        if (!sel je.ok) { ret 2; }
+        if (rank == 1) {
+            os.exit(42);
+        }
+        var left: u1 = 0;
+        fin {
+            if (left == 0) { D.dnit(?g); }
+        }
+
+        os.sleep(40 * LPT_NSEC_MS);
+        var tp: T.Tape;
+        if (!T.init(?tp, 0) || !T.place(?tp, ?cpu.HOST)) { ret 3; }
+        fin { T.dnit(?tp); }
+        var d4: [1]usize  = [1]usize{4};
+        val s4: *T.Tensor = T.blank_as(?tp, ?d4[0], 1, 0, B.DType.single{});
+        val o4: *T.Tensor = T.blank_as(?tp, ?d4[0], 1, 0, B.DType.single{});
+        if (s4 == nil || o4 == nil) { ret 4; }
+        if (str_equals(case_s, "host_ar")) {
+            val e: D.Error = D.all_reduce(?g, s4, o4, D.ReduceOp.sum{});
+            if (!sel e.peer_lost || g.faulted != 1) { ret 5; }
+        }
+        or {
+            val e: D.Error = D.send(?g, s4, 1);
+            if (!sel e.peer_lost || g.faulted != 1) { ret 6; }
+        }
+        left = 1;
+        D.dnit(?g);
+        if (!testing.clean(?t)) { ret 7; }
+        ret 0;
+    }
+
+    $if ($mach.build.sys == $mach.sys.linux || $mach.build.sys == $mach.sys.darwin) {
+        #[testing]
+        fun lpt_run_gpu_quarantine(case_s: str, rank: usize, ep: net_local.Endpoint) i32 {
+            lpm_reset(1, 2, rank::u32 + 1);
+            lpm.timeout_waits = 1;
+            var dcfg: Dev.Config = Dev.Config{loader: lpm_gipa:~vk.GetInstanceProcAddr, exportable: 1};
+            val drv:  B.Driver   = Dev.configured(?dcfg);
+            var dev:  B.Device;
+            if (!drv.open(drv.context, 0, ?dev)) { ret 1; }
+            var dev_closed: u1 = 0;
+            fin {
+                if (dev_closed == 0) { dev.close(dev.context); }
+            }
+
+            var t:     testing.Testing;
+            val began: err[A.Error] = testing.init(?t);
+            if (sel began.err) { ret 2; }
+            fin { testing.dnit(?t); }
+
+            var timeout_ms: u64 = 80;
+            if (str_equals(case_s, "gpu_crash")) { timeout_ms = 2000; }
+            var g:   D.Group;
+            val cfg: boot.Config = boot.Config{
+                endpoint:           ep,
+                world:              2,
+                rank:               rank,
+                timeout_ms:         timeout_ms,
+                startup_timeout_ms: 5000,
+                chunk_bytes:        256,
+            };
+            val je: D.Error = boot.join(?g, testing.allocator_of(?t), ?dev, cfg);
+            if (!sel je.ok) { ret 3; }
+            var left: u1 = 0;
+            fin {
+                if (left == 0) { D.dnit(?g); }
+            }
+            if (boot.peer_gpu_active(?g) != 1) { ret 4; }
+
+            var tp: T.Tape;
+            if (!T.init(?tp, 0) || !T.place(?tp, ?dev)) { ret 5; }
+            var tp_open: u1 = 1;
+            fin {
+                if (tp_open != 0) { T.dnit(?tp); }
+            }
+            var d4: [1]usize  = [1]usize{4};
+            val s4: *T.Tensor = T.blank_as(?tp, ?d4[0], 1, 0, B.DType.single{});
+            val o4: *T.Tensor = T.blank_as(?tp, ?d4[0], 1, 0, B.DType.single{});
+            if (s4 == nil || o4 == nil) { ret 6; }
+
+            if (str_equals(case_s, "gpu_crash")) {
+                if (rank == 1) {
+                    var killer: thread.Thread;
+                    val sp:     thread.Operation = thread.spawn_with(lpt_crash_after_delay, nil, ?killer);
+                    if (sel sp.err) { ret 7; }
+                    val ignored: D.Error = D.all_reduce(?g, s4, o4, D.ReduceOp.sum{});
+                    if (sel ignored.ok) { os.exit(44); }
+                    os.exit(43);
+                }
+                val e: D.Error = D.all_reduce(?g, s4, o4, D.ReduceOp.sum{});
+                if (!sel e.peer_lost)   { ret 8; }
+                if (lpm.wait_sems == 0) { ret 11; }
+            }
+            or {
+                val e: D.Error = D.all_reduce(?g, s4, o4, D.ReduceOp.sum{});
+                if (!sel e.timeout) { ret 9; }
+            }
+
+            tp_open = 0;
+            T.dnit(?tp);
+            left = 1;
+            D.dnit(?g);
+            dev_closed = 1;
+            dev.close(dev.context);
+            if (lpm.destroy_devs != 0) { ret 10; }
+            ret 0;
+        }
+    }
+
+    test p2p_local__peer_crash_and_timeout_quarantine {
+        var role_buf: [64]u8;
+        var sock_buf: [160]u8;
+        var case_buf: [64]u8;
+        if (lpt_env_get(LPT_ENV_ROLE, ?role_buf[0], 64) != 0) {
+            if (lpt_env_get(LPT_ENV_SOCK, ?sock_buf[0], 160) == 0) { ret 90; }
+            if (lpt_env_get(LPT_ENV_CASE, ?case_buf[0], 64) == 0)  { ret 91; }
+            val er: res[net_local.Endpoint, io_error.Error] = net_local.filesystem((?sock_buf[0])::str);
+            if (sel er.err) { ret 92; }
+            $if ($mach.build.sys == $mach.sys.linux || $mach.build.sys == $mach.sys.darwin) {
+                if (str_equals((?case_buf[0])::str, "gpu_crash") || str_equals((?case_buf[0])::str, "gpu_timeout")) {
+                    ret lpt_run_gpu_quarantine((?case_buf[0])::str, 1, er.ok);
+                }
+            }
+            ret lpt_run_crash_host((?case_buf[0])::str, 1, er.ok);
+        }
+
+        # subcase 1: idle peer crash in cpu.HOST mode (all_reduce and send)
+        var host_cases: [2]str = [2]str{"host_ar", "host_send"};
+        var hi:         usize  = 0;
+        for (hi < 2) {
+            var scratch: os.Scratch;
+            if (os.scratch_make(?scratch) < 0) { ret (10 + hi)::i32; }
+            var spath: os.ScratchPath;
+            val er:    res[net_local.Endpoint, io_error.Error] = net_ep.scratch_endpoint(?scratch, "t6h.sock", ?spath);
+            if (sel er.err) {
+                os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR);
+                ret (15 + hi)::i32;
+            }
+            var child: exec.Child;
+            val sp:    i32 = lpt_spawn_child("r1", (?spath[0])::str, host_cases[hi], ?child);
+            if (sp != 0) {
+                os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR);
+                ret sp;
+            }
+            val rc:  i32 = lpt_run_crash_host(host_cases[hi], 0, er.ok);
+            val cok: u1  = lpt_wait_code(child, 42);
+            os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR);
+            if (rc != 0) { ret rc; }
+            if (!cok)    { ret (20 + hi)::i32; }
+            hi = hi + 1;
+        }
+
+        $if ($mach.build.sys == $mach.sys.linux || $mach.build.sys == $mach.sys.darwin) {
+            # subcase 2: mid-GPU-wait peer crash -> peer_lost + quarantine
+            {
+                var scratch: os.Scratch;
+                if (os.scratch_make(?scratch) < 0) { ret 30; }
+                var spath: os.ScratchPath;
+                val er:    res[net_local.Endpoint, io_error.Error] = net_ep.scratch_endpoint(?scratch, "t6c.sock", ?spath);
+                if (sel er.err) {
+                    os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR);
+                    ret 31;
+                }
+                var child: exec.Child;
+                val sp:    i32 = lpt_spawn_child("r1", (?spath[0])::str, "gpu_crash", ?child);
+                if (sp != 0) {
+                    os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR);
+                    ret sp;
+                }
+                val rc:  i32 = lpt_run_gpu_quarantine("gpu_crash", 0, er.ok);
+                val cok: u1  = lpt_wait_code(child, 43);
+                os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR);
+                if (rc != 0) { ret 40 + rc; }
+                if (!cok)    { ret 32; }
+            }
+
+            # subcase 3: timeout quarantine -> timeout + quarantine
+            {
+                var scratch: os.Scratch;
+                if (os.scratch_make(?scratch) < 0) { ret 50; }
+                var spath: os.ScratchPath;
+                val er:    res[net_local.Endpoint, io_error.Error] = net_ep.scratch_endpoint(?scratch, "t6t.sock", ?spath);
+                if (sel er.err) {
+                    os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR);
+                    ret 51;
+                }
+                var child: exec.Child;
+                val sp:    i32 = lpt_spawn_child("r1", (?spath[0])::str, "gpu_timeout", ?child);
+                if (sp != 0) {
+                    os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR);
+                    ret sp;
+                }
+                val rc:  i32 = lpt_run_gpu_quarantine("gpu_timeout", 0, er.ok);
+                val cok: u1  = lpt_wait_code(child, 0);
+                os.unlink(os.working_dir(), os.scratch_dir(?scratch), os.AT_REMOVEDIR);
+                if (rc != 0) { ret 60 + rc; }
+                if (!cok)    { ret 52; }
+            }
+        }
+        ret 0;
+    }
+}
