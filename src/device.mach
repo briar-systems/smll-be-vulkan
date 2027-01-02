@@ -1835,18 +1835,32 @@ fun is_frame_active(f: *Frame) u1 {
     ret f.recording != 0 || f.pending != 0 || sel f.fault.submit_failed || sel f.fault.wait_failed;
 }
 
-fun can_drain_gen(d: *Device, retire_gen: u64) u1 {
+fun active_gen_cutoff(d: *Device, has_active: *u1, min_gen: *u64) u1 {
     if (d == nil || d.device_lost != 0) { ret 0; }
     var saw_submit_failed: u1  = 0;
+    var any_active:        u1  = 0;
+    var lowest:            u64 = ~(0::u64);
     var i:                 u32 = 0;
     for (i < FRAMES) {
         val f: *Frame = ?d.frames[i];
-        if (sel f.fault.submit_failed)                 { saw_submit_failed = 1; }
-        if (is_frame_active(f) && f.gen <= retire_gen) { ret 0; }
+        if (sel f.fault.submit_failed) { saw_submit_failed = 1; }
+        if (is_frame_active(f)) {
+            if (!any_active || f.gen < lowest) { lowest = f.gen; }
+            any_active = 1;
+        }
         i = i + 1;
     }
     if (d.submit_failed != 0 && !saw_submit_failed) { ret 0; }
+    @has_active = any_active;
+    @min_gen    = lowest;
     ret 1;
+}
+
+fun can_drain_gen(d: *Device, retire_gen: u64) u1 {
+    var has_active: u1  = 0;
+    var min_gen:    u64 = 0;
+    if (!active_gen_cutoff(d, ?has_active, ?min_gen)) { ret 0; }
+    ret !has_active || retire_gen < min_gen;
 }
 
 # return the device-owned thread-safe allocator used for tracking records
@@ -2035,11 +2049,11 @@ fun retain_alloc(d: *Device, w: *Allocation) {
     d.retained      = w;
 }
 
-fun drain_ready_allocs(d: *Device) {
+fun drain_ready_allocs(d: *Device, has_active: u1, min_gen: u64) {
     var alink: **Allocation = ?d.retained;
     for (@alink != nil) {
         val cur: *Allocation = @alink;
-        if (!can_drain_gen(d, cur.retire_gen)) {
+        if (has_active && cur.retire_gen >= min_gen) {
             alink = ?cur.qnext;
             cnt;
         }
@@ -2050,11 +2064,11 @@ fun drain_ready_allocs(d: *Device) {
     }
 }
 
-fun drain_ready_kernels(d: *Device) {
+fun drain_ready_kernels(d: *Device, has_active: u1, min_gen: u64) {
     var klink: **CustomKernel = ?d.retained_kernels;
     for (@klink != nil) {
         val kcur: *CustomKernel = @klink;
-        if (!can_drain_gen(d, kcur.retire_gen)) {
+        if (has_active && kcur.retire_gen >= min_gen) {
             klink = ?kcur.next;
             cnt;
         }
@@ -2064,11 +2078,11 @@ fun drain_ready_kernels(d: *Device) {
     }
 }
 
-fun drain_ready_pipelines(d: *Device) {
+fun drain_ready_pipelines(d: *Device, has_active: u1, min_gen: u64) {
     var plink: **PipelineRecord = ?d.retained_pipelines;
     for (@plink != nil) {
         val pcur: *PipelineRecord = @plink;
-        if (!can_drain_gen(d, pcur.retire_gen)) {
+        if (has_active && pcur.retire_gen >= min_gen) {
             plink = ?pcur.next;
             cnt;
         }
@@ -2078,12 +2092,17 @@ fun drain_ready_pipelines(d: *Device) {
 }
 
 fun drain_ready_retained(d: *Device) {
-    if (d == nil || d.device_lost != 0)                                                                          { ret; }
-    if (d.retained == nil && d.retained_kernels == nil && d.retained_pipelines == nil && d.retained_sems == nil) { ret; }
-    drain_ready_allocs(d);
-    drain_ready_kernels(d);
-    drain_ready_pipelines(d);
-    drain_retained_sems(d);
+    if (d == nil || d.device_lost != 0) { ret; }
+    if (d.retained != nil || d.retained_kernels != nil || d.retained_pipelines != nil) {
+        var has_active: u1  = 0;
+        var min_gen:    u64 = 0;
+        if (active_gen_cutoff(d, ?has_active, ?min_gen)) {
+            drain_ready_allocs(d, has_active, min_gen);
+            drain_ready_kernels(d, has_active, min_gen);
+            drain_ready_pipelines(d, has_active, min_gen);
+        }
+    }
+    if (d.retained_sems != nil) { drain_retained_sems(d); }
 }
 
 fun drain_retained_sems(d: *Device) {
@@ -2143,7 +2162,6 @@ fun poll_frames(d: *Device) {
         if ((f.pending || sel f.fault.reset_failed) && !retire_frame(d, f, 0)) { brk; }
         k = k + 1;
     }
-    drain_ready_retained(d);
 }
 
 # whether any unproven quarantined allocation still references sem
@@ -3304,8 +3322,7 @@ fun begin(d: *Device) u1 {
     val f: *Frame = ?d.frames[d.current];
     if (f.recording)                                            { ret 1; }
     if ((f.pending || sel f.fault.reset_failed) && !wait(d, f)) { ret 0; }
-    drain_ready_retained(d);
-    if (!sel f.fault.none) { ret 0; }
+    if (!sel f.fault.none)                                      { ret 0; }
 
     val r_pool: i32 = d.commands.vkResetCommandPool(d.device, f.pool, 0);
     if (r_pool != vk.SUCCESS) {
@@ -3375,7 +3392,7 @@ fun retire_frame(d: *Device, f: *Frame, blocking: u1) u1 {
             f.external_wait = 0;
             f.handoff_sem   = nil;
             f.fault         = FrameFault.reset_failed{};
-            drain_retained_sems(d);
+            drain_ready_retained(d);
         }
         or (r_wait == vk.TIMEOUT && !blocking) {
             ret 0;
