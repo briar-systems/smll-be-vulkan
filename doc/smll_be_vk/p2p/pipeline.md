@@ -10,7 +10,7 @@ so both in-process (#143) and multi-process (#144) transports share one path
 
 Source: [`src/p2p/pipeline.mach`](../../../src/p2p/pipeline.mach)
 
-Uses types from [`smll_be_vk.interop`](../interop.md).
+Uses types from [`smll_be_vk.device`](../device.md), [`smll_be_vk.interop`](../interop.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -75,6 +75,7 @@ pub rec Pipeline {
     cursor:     u32;
     last_frame: u32;
     alloc:      std.allocator.Allocator;
+    record:     *smll_be_vk.device.PipelineRecord;
     ready:      u1;
 }
 ```
@@ -93,6 +94,7 @@ per-device compute pipeline and frame-partitioned descriptor sets for p2p_reduce
 | `cursor` | `u32` | next unused descriptor set index inside the current frame slice |
 | `last_frame` | `u32` | frame index last bound by cursor tracking |
 | `alloc` | `std.allocator.Allocator` | allocator owning sets array |
+| `record` | `*smll_be_vk.device.PipelineRecord` | device-owned handle record enabling deferred destruction |
 | `ready` | `u1` | nonzero once all handles were initialized |
 
 ## Functions

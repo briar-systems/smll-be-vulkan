@@ -57,6 +57,7 @@ pub val PHASE_FINISH: u32 = 2;
 # cursor:     next unused descriptor set index inside the current frame slice
 # last_frame: frame index last bound by cursor tracking
 # alloc:      allocator owning sets array
+# record:     device-owned handle record enabling deferred destruction
 # ready:      nonzero once all handles were initialized
 pub rec Pipeline {
     set_layout: vk.DescriptorSetLayout;
@@ -69,6 +70,7 @@ pub rec Pipeline {
     cursor:     u32;
     last_frame: u32;
     alloc:      A.Allocator;
+    record:     *D.PipelineRecord;
     ready:      u1;
 }
 
@@ -84,6 +86,9 @@ pub fun init(p: *Pipeline, d: *B.Device, alloc: *A.Allocator, world: usize) u1 {
     @p = Pipeline{};
     val dev: *D.Device = D.resolve_device(d);
     if (dev == nil || dev.device == nil) { ret 0; }
+    val pr: *D.PipelineRecord = D.alloc_pipeline_record(dev);
+    if (pr == nil) { ret 0; }
+    p.record = pr;
 
     var per_frame: usize = world + 2;
     if (per_frame < 4) { per_frame = 4; }
@@ -109,6 +114,7 @@ pub fun init(p: *Pipeline, d: *B.Device, alloc: *A.Allocator, world: usize) u1 {
         destroy(p, d);
         ret 0;
     }
+    p.record.set_layout = p.set_layout;
 
     var pc: vk.PushConstantRange = vk.PushConstantRange{
         stageFlags: vk.SHADER_STAGE_COMPUTE_BIT,
@@ -126,6 +132,7 @@ pub fun init(p: *Pipeline, d: *B.Device, alloc: *A.Allocator, world: usize) u1 {
         destroy(p, d);
         ret 0;
     }
+    p.record.layout = p.layout;
 
     var mod_info: vk.ShaderModuleCreateInfo = vk.ShaderModuleCreateInfo{
         sType:    vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -154,6 +161,7 @@ pub fun init(p: *Pipeline, d: *B.Device, alloc: *A.Allocator, world: usize) u1 {
         destroy(p, d);
         ret 0;
     }
+    p.record.pipeline = p.pipeline;
 
     var pool_size: vk.DescriptorPoolSize = vk.DescriptorPoolSize{
         type:            vk.DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -169,6 +177,7 @@ pub fun init(p: *Pipeline, d: *B.Device, alloc: *A.Allocator, world: usize) u1 {
         destroy(p, d);
         ret 0;
     }
+    p.record.pool = p.pool;
 
     val sets_res: res[*vk.DescriptorSet, A.Error] = A.zallocate[vk.DescriptorSet](alloc, total_sets);
     if (sel sets_res.err) {
@@ -208,14 +217,15 @@ pub fun init(p: *Pipeline, d: *B.Device, alloc: *A.Allocator, world: usize) u1 {
 pub fun destroy(p: *Pipeline, d: *B.Device) {
     if (p == nil) { ret; }
     val dev: *D.Device = D.resolve_device(d);
-    if (dev != nil && dev.device != nil) {
-        if (p.pipeline != nil)   { dev.commands.vkDestroyPipeline(dev.device, p.pipeline, nil); }
-        if (p.pool != nil)       { dev.commands.vkDestroyDescriptorPool(dev.device, p.pool, nil); }
-        if (p.layout != nil)     { dev.commands.vkDestroyPipelineLayout(dev.device, p.layout, nil); }
-        if (p.set_layout != nil) { dev.commands.vkDestroyDescriptorSetLayout(dev.device, p.set_layout, nil); }
-    }
     if (p.sets != nil && p.total_sets != 0) {
         A.deallocate[vk.DescriptorSet](?p.alloc, p.sets, p.total_sets::usize);
+    }
+    if (dev != nil && p.record != nil) {
+        if (p.ready == 0) { D.free_pipeline_record(dev, p.record); }
+        or {
+            D.release_pipeline_record(dev, p.record);
+            if (d != nil && d.synchronize != nil && D.has_queued_or_fault(dev)) { d.pending = 1; }
+        }
     }
     @p = Pipeline{};
 }
@@ -251,14 +261,21 @@ pub fun dispatch(
     if (dev == nil || peer_buf.buffer == nil || acc_buf.buffer == nil || out_buf.buffer == nil) { ret 0; }
     if (push.count == 0)                                                                        { ret 1; }
 
-    if (!D.begin_frame(dev)) { ret 0; }
+    if (!D.begin_frame(dev)) {
+        if (d != nil && d.synchronize != nil && D.has_queued_or_fault(dev)) { d.pending = 1; }
+        ret 0;
+    }
+    if (d != nil && d.synchronize != nil) { d.pending = 1; }
     var cur: u32 = dev.current;
     if (cur != p.last_frame) {
         p.last_frame = cur;
         p.cursor     = 0;
     }
     if (p.cursor >= p.per_frame) {
-        if (!D.flush_frames(dev) || !D.begin_frame(dev)) { ret 0; }
+        if (!D.flush_frames(dev) || !D.begin_frame(dev)) {
+            if (d != nil && d.synchronize != nil && D.has_queued_or_fault(dev)) { d.pending = 1; }
+            ret 0;
+        }
         cur          = dev.current;
         p.last_frame = cur;
         p.cursor     = 0;

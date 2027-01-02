@@ -39,7 +39,7 @@ Uses types from [`smll_be_vk.device`](device.md).
 | [`import_semaphore_fd`](#import_semaphore_fd) | import a binary or timeline semaphore permanently from a POSIX opaque FD |
 | [`query_semaphore`](#query_semaphore) | read the current counter value of a timeline semaphore without blocking |
 | [`wait_semaphore`](#wait_semaphore) | wait for a timeline semaphore to reach at least value |
-| [`destroy_semaphore`](#destroy_semaphore) | destroy an ExternalSemaphore unless still referenced by an unproven quarantine entry |
+| [`destroy_semaphore`](#destroy_semaphore) | destroy an ExternalSemaphore unless still referenced by an unproven quarantine entry or frame submission |
 | [`release_to_external`](#release_to_external) | flush pending work and release buffer ownership to VK_QUEUE_FAMILY_EXTERNAL, signaling signal_sem |
 | [`acquire_from_external`](#acquire_from_external) | wait on wait_sem and acquire buffer ownership from VK_QUEUE_FAMILY_EXTERNAL |
 | [`release_external_buffer`](#release_external_buffer) | flush pending work and release an ExternalBuffer range to VK_QUEUE_FAMILY_EXTERNAL, signaling signal_sem |
@@ -175,10 +175,14 @@ pub rec ExternalSemaphore {
     timeline:   u1;
     exportable: u1;
     imported:   u1;
+    record:     *smll_be_vk.device.SemRecord;
 }
 ```
 
 exportable or imported binary or timeline semaphore handle
+
+single-owner and move-only: pass a live handle only to the device that created
+or imported it, and transfer ownership cleanly rather than aliasing copies.
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -186,25 +190,35 @@ exportable or imported binary or timeline semaphore handle
 | `timeline` | `u1` | nonzero for timeline semaphores, zero for binary semaphores |
 | `exportable` | `u1` | nonzero when created with OPAQUE_FD export info |
 | `imported` | `u1` | nonzero when imported from an external opaque FD |
+| `record` | `*smll_be_vk.device.SemRecord` | device-owned tracking record enabling zero-alloc deferred destruction |
 
 ### Pin
 
 ```mach
 pub rec Pin {
+    device: *smll.backend.Device;
+    dev:    *smll_be_vk.device.Device;
     buffer: *smll.backend.Buffer;
     alloc:  *smll_be_vk.device.Allocation;
     access: Access;
+    req:    *smll_be_vk.device.QuarantineReq;
     active: u1;
 }
 ```
 
 active pin holding a backend buffer allocation alive across external handoff
 
+single-owner and move-only: keep exactly one copy alive, pass it only to the
+device that acquired it, and end its lifetime once via unpin_buffer or quarantine_pin.
+
 | Field | Type | |
 | :--- | :--- | :--- |
+| `device` | `*smll.backend.Device` | backend device handle that acquired and retains this pin |
+| `dev` | `*smll_be_vk.device.Device` | internal Vulkan device matching device |
 | `buffer` | `*smll.backend.Buffer` | backend buffer handle observed when the pin was acquired |
 | `alloc` | `*smll_be_vk.device.Allocation` | device-owned allocation kept alive until unpinned or reclaimed |
 | `access` | `Access` | read or write access mode enforced by the pin |
+| `req` | `*smll_be_vk.device.QuarantineReq` | preallocated per-pin timeline quarantine requirement node |
 | `active` | `u1` | nonzero while this pin has not been unpinned or quarantined |
 
 ## Functions
@@ -444,7 +458,7 @@ wait for a timeline semaphore to reach at least value
 pub fun destroy_semaphore(d: *smll.backend.Device, sem: *ExternalSemaphore)
 ```
 
-destroy an ExternalSemaphore unless still referenced by an unproven quarantine entry
+destroy an ExternalSemaphore unless still referenced by an unproven quarantine entry or frame submission
 
 | Parameter | |
 | :--- | :--- |

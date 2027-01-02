@@ -3457,20 +3457,27 @@ test p2p_fabric__host_staged_collectives_and_p2p {
 # mock-Vulkan test verifying FD export/import, Mode.peer_gpu activation, handoffs, and timeout quarantine
 #[testing]
 rec P2PMock {
-    device_id:     u8;
-    driver_id:     u8;
-    next_handle:   usize;
-    next_buf:      usize;
-    next_mem:      usize;
-    next_sem:      usize;
-    export_mem:    u32;
-    import_mem:    u32;
-    export_sem:    u32;
-    import_sem:    u32;
-    release_bar:   u32;
-    acquire_bar:   u32;
-    timeout_waits: u1;
-    destroy_devs:  u32;
+    device_id:                 u8;
+    driver_id:                 u8;
+    next_handle:               usize;
+    next_buf:                  usize;
+    next_mem:                  usize;
+    next_sem:                  usize;
+    export_mem:                u32;
+    import_mem:                u32;
+    export_sem:                u32;
+    import_sem:                u32;
+    release_bar:               u32;
+    acquire_bar:               u32;
+    timeout_waits:             u1;
+    destroy_devs:              u32;
+    wait_fences_res:           i32;
+    submit_res:                i32;
+    forever_wait_calls:        u32;
+    destroy_pipe_calls:        u32;
+    destroy_dpool_calls:       u32;
+    destroy_pipe_layout_calls: u32;
+    destroy_set_layout_calls:  u32;
 }
 
 #[testing]
@@ -3752,6 +3759,45 @@ fun pm_barrier2(cmd: vk.CommandBuffer, dep: *vk.DependencyInfo) {
 
 #[testing]
 #[convention("platform")]
+fun pm_wait_fences(dev: vk.Device, count: u32, fences: *vk.Fence, wait_all: u32, timeout: u64) i32 {
+    if (timeout != 0) {
+        pm.forever_wait_calls = pm.forever_wait_calls + 1;
+    }
+    ret pm.wait_fences_res;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_queue_submit(q: vk.Queue, count: u32, info: *vk.SubmitInfo, fence: vk.Fence) i32 {
+    ret pm.submit_res;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_destroy_pipe(dev: vk.Device, pipe: vk.Pipeline, a: *vk.AllocationCallbacks) {
+    pm.destroy_pipe_calls = pm.destroy_pipe_calls + 1;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_destroy_dpool(dev: vk.Device, pool: vk.DescriptorPool, a: *vk.AllocationCallbacks) {
+    pm.destroy_dpool_calls = pm.destroy_dpool_calls + 1;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_destroy_pipe_layout(dev: vk.Device, layout: vk.PipelineLayout, a: *vk.AllocationCallbacks) {
+    pm.destroy_pipe_layout_calls = pm.destroy_pipe_layout_calls + 1;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_destroy_set_layout(dev: vk.Device, layout: vk.DescriptorSetLayout, a: *vk.AllocationCallbacks) {
+    pm.destroy_set_layout_calls = pm.destroy_set_layout_calls + 1;
+}
+
+#[testing]
+#[convention("platform")]
 fun pm_gdpa(dev: vk.Device, name: *u8) vk.VoidFunction {
     if (pm_eq(name, "vkGetDeviceQueue"))              { ret pm_get_queue:~vk.VoidFunction; }
     if (pm_eq(name, "vkCreateCommandPool"))           { ret pm_ok_handle:~vk.VoidFunction; }
@@ -3759,24 +3805,24 @@ fun pm_gdpa(dev: vk.Device, name: *u8) vk.VoidFunction {
     if (pm_eq(name, "vkResetCommandPool"))            { ret pm_ok_void:~vk.VoidFunction; }
     if (pm_eq(name, "vkAllocateCommandBuffers"))      { ret pm_ok_alloc:~vk.VoidFunction; }
     if (pm_eq(name, "vkCreateDescriptorSetLayout"))   { ret pm_ok_handle:~vk.VoidFunction; }
-    if (pm_eq(name, "vkDestroyDescriptorSetLayout"))  { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyDescriptorSetLayout"))  { ret pm_destroy_set_layout:~vk.VoidFunction; }
     if (pm_eq(name, "vkCreatePipelineLayout"))        { ret pm_ok_handle:~vk.VoidFunction; }
-    if (pm_eq(name, "vkDestroyPipelineLayout"))       { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyPipelineLayout"))       { ret pm_destroy_pipe_layout:~vk.VoidFunction; }
     if (pm_eq(name, "vkCreateShaderModule"))          { ret pm_ok_handle:~vk.VoidFunction; }
     if (pm_eq(name, "vkDestroyShaderModule"))         { ret pm_noop_destroy:~vk.VoidFunction; }
     if (pm_eq(name, "vkCreatePipelineCache"))         { ret pm_ok_handle:~vk.VoidFunction; }
     if (pm_eq(name, "vkDestroyPipelineCache"))        { ret pm_noop_destroy:~vk.VoidFunction; }
     if (pm_eq(name, "vkGetPipelineCacheData"))        { ret pm_ok_void:~vk.VoidFunction; }
     if (pm_eq(name, "vkCreateComputePipelines"))      { ret pm_ok_pipes:~vk.VoidFunction; }
-    if (pm_eq(name, "vkDestroyPipeline"))             { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyPipeline"))             { ret pm_destroy_pipe:~vk.VoidFunction; }
     if (pm_eq(name, "vkCreateDescriptorPool"))        { ret pm_ok_handle:~vk.VoidFunction; }
-    if (pm_eq(name, "vkDestroyDescriptorPool"))       { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyDescriptorPool"))       { ret pm_destroy_dpool:~vk.VoidFunction; }
     if (pm_eq(name, "vkResetDescriptorPool"))         { ret pm_ok_void:~vk.VoidFunction; }
     if (pm_eq(name, "vkAllocateDescriptorSets"))      { ret pm_ok_alloc:~vk.VoidFunction; }
     if (pm_eq(name, "vkUpdateDescriptorSets"))        { ret pm_noop:~vk.VoidFunction; }
     if (pm_eq(name, "vkCreateFence"))                 { ret pm_ok_handle:~vk.VoidFunction; }
     if (pm_eq(name, "vkDestroyFence"))                { ret pm_noop_destroy:~vk.VoidFunction; }
-    if (pm_eq(name, "vkWaitForFences"))               { ret pm_ok_void:~vk.VoidFunction; }
+    if (pm_eq(name, "vkWaitForFences"))               { ret pm_wait_fences:~vk.VoidFunction; }
     if (pm_eq(name, "vkResetFences"))                 { ret pm_ok_void:~vk.VoidFunction; }
     if (pm_eq(name, "vkDeviceWaitIdle"))              { ret pm_ok_void:~vk.VoidFunction; }
     if (pm_eq(name, "vkDestroyDevice"))               { ret pm_destroy_dev:~vk.VoidFunction; }
@@ -3803,7 +3849,7 @@ fun pm_gdpa(dev: vk.Device, name: *u8) vk.VoidFunction {
     if (pm_eq(name, "vkCmdResetQueryPool"))           { ret pm_noop:~vk.VoidFunction; }
     if (pm_eq(name, "vkCmdWriteTimestamp"))           { ret pm_noop:~vk.VoidFunction; }
     if (pm_eq(name, "vkGetQueryPoolResults"))         { ret pm_ok_void:~vk.VoidFunction; }
-    if (pm_eq(name, "vkQueueSubmit"))                 { ret pm_ok_void:~vk.VoidFunction; }
+    if (pm_eq(name, "vkQueueSubmit"))                 { ret pm_queue_submit:~vk.VoidFunction; }
     if (pm_eq(name, "vkQueueSubmit2"))                { ret pm_ok_void:~vk.VoidFunction; }
     if (pm_eq(name, "vkCreateSemaphore"))             { ret pm_create_sem:~vk.VoidFunction; }
     if (pm_eq(name, "vkDestroySemaphore"))            { ret pm_noop_destroy:~vk.VoidFunction; }
@@ -3957,4 +4003,188 @@ test p2p_fabric__mock_peer_gpu_and_timeout_quarantine {
     # unproven quarantined comm buffers keep mock devices alive
     if (pm.destroy_devs != 0) { ret 16; }
     ret 0;
+}
+
+test p2p_fabric__pipeline_retained_on_wait_failure {
+    pm = P2PMock{device_id: 1, driver_id: 2};
+    var cfg: Dev.Config = Dev.Config{loader: pm_gipa:~vk.GetInstanceProcAddr, exportable: 1};
+    val drv: B.Driver   = Dev.configured(?cfg);
+    var d0:  B.Device;
+    var d1:  B.Device;
+    if (!drv.open(drv.context, 0, ?d0) || !drv.open(drv.context, 0, ?d1)) { ret 1; }
+
+    var t:     testing.Testing;
+    val began: err[A.Error] = testing.init(?t);
+    if (sel began.err) { ret 2; }
+    fin { testing.dnit(?t); }
+
+    var f:      Fabric;
+    val e_init: D.Error = init_with_chunk(?f, testing.allocator_of(?t), 2, 256);
+    if (!sel e_init.ok) { ret 3; }
+    var g0:  D.Group;
+    var g1:  D.Group;
+    val ej0: D.Error = join(?f, ?g0, 0, ?d0, 500);
+    val ej1: D.Error = join(?f, ?g1, 1, ?d1, 500);
+    if (!sel ej0.ok || !sel ej1.ok) { ret 4; }
+
+    var t0: T.Tape;
+    var t1: T.Tape;
+    if (!T.init(?t0, 0) || !T.place(?t0, ?d0)) { ret 5; }
+    if (!T.init(?t1, 0) || !T.place(?t1, ?d1)) { ret 6; }
+    var dims4: [1]usize  = [1]usize{4};
+    val s0:    *T.Tensor = T.blank_as(?t0, ?dims4[0], 1, 0, B.DType.single{});
+    val s1:    *T.Tensor = T.blank_as(?t1, ?dims4[0], 1, 0, B.DType.single{});
+    val o0:    *T.Tensor = T.blank_as(?t0, ?dims4[0], 1, 0, B.DType.single{});
+    val o1:    *T.Tensor = T.blank_as(?t1, ?dims4[0], 1, 0, B.DType.single{});
+    if (s0 == nil || s1 == nil || o0 == nil || o1 == nil) { ret 7; }
+
+    var c0:  FallbackCtx      = FallbackCtx{f: ?f, g: ?g0, src: s0, dst: o0, op: 0};
+    var c1:  FallbackCtx      = FallbackCtx{f: ?f, g: ?g1, src: s1, dst: o1, op: 0};
+    var th1: thread.Thread;
+    val sp1: thread.Operation = thread.spawn_with(fallback_worker, (?c1)::*u8, ?th1);
+    if (sel sp1.err) { ret 8; }
+    fallback_worker((?c0)::*u8);
+    thread.join(?th1);
+    if (!sel c0.err_o.ok || !sel c1.err_o.ok) { ret 9; }
+
+    val dev0: *Dev.Device = Dev.resolve_device(?d0);
+    if (dev0 == nil || f.ranks[0].gpu.pipe.ready == 0) { ret 10; }
+    dev0.frames[0].pending = 1;
+    d0.pending             = 1;
+
+    val pipes_before:   u32 = pm.destroy_pipe_calls;
+    val dpools_before:  u32 = pm.destroy_dpool_calls;
+    val playout_before: u32 = pm.destroy_pipe_layout_calls;
+    val slayout_before: u32 = pm.destroy_set_layout_calls;
+    pm.wait_fences_res = vk.ERROR_OUT_OF_HOST_MEMORY;
+    fabric_leave(?f, ?g0);
+    if (pm.destroy_pipe_calls != pipes_before)          { ret 11; }
+    if (pm.destroy_dpool_calls != dpools_before)        { ret 12; }
+    if (pm.destroy_pipe_layout_calls != playout_before) { ret 13; }
+    if (pm.destroy_set_layout_calls != slayout_before)  { ret 14; }
+
+    # once wait succeeds, B.sync drains the retained pipeline exactly once and d0.close does not double-destroy
+    pm.wait_fences_res = vk.SUCCESS;
+    if (!B.sync(?d0))                                       { ret 15; }
+    if (pm.destroy_pipe_calls != pipes_before + 1)          { ret 16; }
+    if (pm.destroy_dpool_calls != dpools_before + 1)        { ret 17; }
+    if (pm.destroy_pipe_layout_calls != playout_before + 1) { ret 18; }
+    if (pm.destroy_set_layout_calls != slayout_before + 1)  { ret 19; }
+
+    val dev_playouts: u32 = (dev0.layout != nil)::u32 + (dev0.adam_layout != nil)::u32 +
+        (dev0.sdpa_layout != nil)::u32 + (dev0.sdpa_grad_layout != nil)::u32;
+    val dev_slayouts: u32 = (dev0.set_layout != nil)::u32 + (dev0.plan_layout != nil)::u32 +
+        (dev0.adam_set_layout != nil)::u32 + (dev0.sdpa_set_layout != nil)::u32 +
+        (dev0.sdpa_grad_set_layout != nil)::u32;
+    T.dnit(?t0);
+    d0.close(d0.context);
+    if (pm.destroy_pipe_calls != pipes_before + 1)                         { ret 20; }
+    if (pm.destroy_pipe_layout_calls != playout_before + 1 + dev_playouts) { ret 21; }
+    if (pm.destroy_set_layout_calls != slayout_before + 1 + dev_slayouts)  { ret 22; }
+    if (pm.destroy_devs != 1)                                              { ret 23; }
+
+    T.dnit(?t1);
+    D.dnit(?g0);
+    D.dnit(?g1);
+    close(?f);
+    d1.close(d1.context);
+    if (pm.destroy_devs != 2) { ret 24; }
+}
+
+test p2p_fabric__pipeline_bounded_retention_across_wraps {
+    # Arm 1: 8-iteration continuous recording across 3-frame wraps bounds retained P2P pipelines
+    pm = P2PMock{device_id: 1, driver_id: 2};
+    var cfg: Dev.Config = Dev.Config{loader: pm_gipa:~vk.GetInstanceProcAddr, exportable: 1};
+    val drv: B.Driver   = Dev.configured(?cfg);
+    var bd:  B.Device;
+    if (!drv.open(drv.context, 0, ?bd)) { ret 1; }
+    val dev: *Dev.Device = Dev.resolve_device(?bd);
+    if (dev == nil) { ret 2; }
+
+    var t:     testing.Testing;
+    val began: err[A.Error] = testing.init(?t);
+    if (sel began.err) { ret 3; }
+    fin { testing.dnit(?t); }
+    val alloc: *A.Allocator = testing.allocator_of(?t);
+
+    var peer_buf: I.ExternalBuffer;
+    var acc_buf:  I.ExternalBuffer;
+    var out_buf:  I.ExternalBuffer;
+    if (!I.alloc_exportable(?bd, 64, 0, 0, ?peer_buf)) { ret 4; }
+    if (!I.alloc_exportable(?bd, 64, 0, 0, ?acc_buf))  { ret 5; }
+    if (!I.alloc_exportable(?bd, 64, 0, 0, ?out_buf))  { ret 6; }
+
+    var push: PP.Push = PP.Push{
+        count:           16,
+        op:              0,
+        dtype:           0,
+        phase:           PP.PHASE_INIT,
+        world:           2,
+        in_elem_offset:  0,
+        out_elem_offset: 0
+    };
+    pm.forever_wait_calls = 0;
+    pm.wait_fences_res    = vk.SUCCESS;
+    pm.submit_res         = vk.SUCCESS;
+
+    var iter: u32 = 0;
+    for (iter < 8) {
+        var p: PP.Pipeline;
+        if (!PP.init(?p, ?bd, alloc, 2))                                            { ret 7; }
+        if (!PP.dispatch(?p, ?bd, ?peer_buf, 0, 64, ?acc_buf, ?out_buf, 64, ?push)) { ret 8; }
+        PP.destroy(?p, ?bd);
+        if (iter >= 1 && pm.destroy_pipe_calls != iter) { ret 9; }
+        if (!Dev.flush_frames(dev))                     { ret 10; }
+        if (pm.forever_wait_calls != 0)                 { ret 11; }
+        iter = iter + 1;
+    }
+
+    if (pm.destroy_pipe_calls != 7) { ret 12; }
+    if (!B.sync(?bd))               { ret 13; }
+    if (pm.destroy_pipe_calls != 8) { ret 14; }
+    I.free_external_buffer(?bd, ?peer_buf);
+    I.free_external_buffer(?bd, ?acc_buf);
+    I.free_external_buffer(?bd, ?out_buf);
+    bd.close(bd.context);
+    if (pm.destroy_devs != 1) { ret 15; }
+
+    # Arm 2: submit_failed keeps gen 2 pipeline protected across B.sync until close
+    pm = P2PMock{device_id: 1, driver_id: 2};
+    var bd2: B.Device;
+    if (!drv.open(drv.context, 0, ?bd2)) { ret 20; }
+    val dev2: *Dev.Device = Dev.resolve_device(?bd2);
+    if (dev2 == nil) { ret 21; }
+
+    var peer2: I.ExternalBuffer;
+    var acc2:  I.ExternalBuffer;
+    var out2:  I.ExternalBuffer;
+    if (!I.alloc_exportable(?bd2, 64, 0, 0, ?peer2)) { ret 22; }
+    if (!I.alloc_exportable(?bd2, 64, 0, 0, ?acc2))  { ret 23; }
+    if (!I.alloc_exportable(?bd2, 64, 0, 0, ?out2))  { ret 24; }
+    pm.wait_fences_res = vk.SUCCESS;
+    pm.submit_res      = vk.SUCCESS;
+
+    var p1: PP.Pipeline;
+    if (!PP.init(?p1, ?bd2, alloc, 2))                                   { ret 25; }
+    if (!PP.dispatch(?p1, ?bd2, ?peer2, 0, 64, ?acc2, ?out2, 64, ?push)) { ret 26; }
+    PP.destroy(?p1, ?bd2);
+    if (!Dev.flush_frames(dev2)) { ret 27; }
+
+    var p2: PP.Pipeline;
+    if (!PP.init(?p2, ?bd2, alloc, 2))                                   { ret 28; }
+    if (!PP.dispatch(?p2, ?bd2, ?peer2, 0, 64, ?acc2, ?out2, 64, ?push)) { ret 29; }
+    PP.destroy(?p2, ?bd2);
+    if (pm.destroy_pipe_calls != 1) { ret 30; }
+
+    pm.submit_res = vk.ERROR_OUT_OF_DEVICE_MEMORY;
+    if (Dev.flush_frames(dev2))     { ret 31; }
+    if (B.sync(?bd2))               { ret 32; }
+    if (pm.destroy_pipe_calls != 1) { ret 33; }
+    I.free_external_buffer(?bd2, ?peer2);
+    I.free_external_buffer(?bd2, ?acc2);
+    I.free_external_buffer(?bd2, ?out2);
+    bd2.close(bd2.context);
+    if (pm.destroy_pipe_calls != 2) { ret 34; }
+    if (pm.destroy_devs != 1)       { ret 35; }
+    if (!testing.clean(?t))         { ret 36; }
 }
