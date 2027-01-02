@@ -25,6 +25,7 @@ Uses types from [`smll_be_vk.cooperative`](cooperative.md).
 | Functions | |
 | :--- | :--- |
 | [`has_fault`](#has_fault) | whether the device has recorded a sticky or frame lifecycle fault |
+| [`has_queued_or_fault`](#has_queued_or_fault) | whether the device has any active fault, recording frame, or unproven submission |
 | [`mark_device_lost`](#mark_device_lost) | record sticky device loss after Vulkan returns ERROR_DEVICE_LOST |
 | [`record_allocator`](#record_allocator) | return the device-owned thread-safe allocator used for tracking records |
 | [`alloc_quarantine_req`](#alloc_quarantine_req) | allocate a zero-initialized QuarantineReq from the device record heap |
@@ -34,7 +35,7 @@ Uses types from [`smll_be_vk.cooperative`](cooperative.md).
 | [`defer_sem_record`](#defer_sem_record) | link a SemRecord onto Device.retained_sems without allocating |
 | [`alloc_pipeline_record`](#alloc_pipeline_record) | allocate a zero-initialized PipelineRecord from the device record heap |
 | [`free_pipeline_record`](#free_pipeline_record) | destroy all Vulkan handles in r and release it back to the device record heap |
-| [`release_pipeline_record`](#release_pipeline_record) | destroy a P2P pipeline record immediately, or retain it while submissions or recordings remain active |
+| [`release_pipeline_record`](#release_pipeline_record) | poll completed frames and destroy a P2P pipeline record immediately, or retain it while submissions or recordings remain active |
 | [`has_frame_sem`](#has_frame_sem) | whether any unproven frame submission still references sem |
 | [`end_frame`](#end_frame) | end recording on f, marking the device and frame discarded on failure or prior device loss |
 | [`finish_submit`](#finish_submit) | finalize a frame after queue submission without retrying or advancing on error |
@@ -52,7 +53,7 @@ Uses types from [`smll_be_vk.cooperative`](cooperative.md).
 | [`words`](#words) | shader words covering a byte count, at least one so every buffer can be bound |
 | [`create_dedicated`](#create_dedicated) | allocate a dedicated buffer and VkDeviceMemory, bypassing the shared 64 MiB block pool |
 | [`free_allocation`](#free_allocation) | destroy a buffer and its backing memory without touching any block pool if dedicated |
-| [`release_alloc`](#release_alloc) | wait for pending work and release an unpinned, unquarantined allocation back to its owner, or retain it until unproven submissions settle or close |
+| [`release_alloc`](#release_alloc) | poll completed frames and release an unpinned, unquarantined allocation back to its owner, or retain it without blocking while unproven submissions or recordings remain active |
 | [`order_frame`](#order_frame) | order the next command of a frame, reading a, b and w and writing y, after every earlier access it conflicts with |
 | [`invalidate_bindings`](#invalidate_bindings) | clear cached pipeline and descriptor bindings so the next backend dispatch rebinds cleanly |
 | [`begin_frame`](#begin_frame) | start recording into the current frame, first waiting for its previous submission |
@@ -169,6 +170,7 @@ pub rec Allocation {
     mapped:           ptr;
     size:             usize;
     owner:            *std.allocator.Allocator;
+    dev:              *Device;
     memory:           vk.lib.vk.DeviceMemory;
     dedicated:        u1;
     exportable:       u1;
@@ -196,6 +198,7 @@ one buffer bound to a region of a block or to dedicated driver memory
 | `mapped` | `ptr` | host mapping of the region, nil for memory only the device reaches |
 | `size` | `usize` | bytes of the buffer, whole words |
 | `owner` | `*std.allocator.Allocator` | allocator the record returns to, nil for a buffer the device keeps |
+| `dev` | `*Device` | owning internal Vulkan device |
 | `memory` | `vk.lib.vk.DeviceMemory` | dedicated driver memory when dedicated is nonzero |
 | `dedicated` | `u1` | nonzero when memory is dedicated rather than sub-allocated from a block |
 | `exportable` | `u1` | nonzero when created with OPAQUE_FD external memory info |
@@ -599,6 +602,19 @@ whether the device has recorded a sticky or frame lifecycle fault
 | `d` | open Vulkan device, or nil |
 | **returns** | one when any sticky, wait, or reset fault is active on d |
 
+### has_queued_or_fault
+
+```mach
+pub fun has_queued_or_fault(d: *Device) u1
+```
+
+whether the device has any active fault, recording frame, or unproven submission
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device, or nil |
+| **returns** | one when callers must still synchronize before treating work as complete |
+
 ### mark_device_lost
 
 ```mach
@@ -721,7 +737,7 @@ destroy all Vulkan handles in r and release it back to the device record heap
 pub fun release_pipeline_record(d: *Device, r: *PipelineRecord)
 ```
 
-destroy a P2P pipeline record immediately, or retain it while submissions or recordings remain active
+poll completed frames and destroy a P2P pipeline record immediately, or retain it while submissions or recordings remain active
 
 | Parameter | |
 | :--- | :--- |
@@ -989,8 +1005,8 @@ destroy a buffer and its backing memory without touching any block pool if dedic
 pub fun release_alloc(d: *Device, w: *Allocation)
 ```
 
-wait for pending work and release an unpinned, unquarantined allocation back to its owner,
-or retain it until unproven submissions settle or close
+poll completed frames and release an unpinned, unquarantined allocation back to its owner,
+or retain it without blocking while unproven submissions or recordings remain active
 
 | Parameter | |
 | :--- | :--- |

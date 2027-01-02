@@ -181,6 +181,9 @@ pub rec ExternalSemaphore {
 
 exportable or imported binary or timeline semaphore handle
 
+single-owner and move-only: pass a live handle only to the device that created
+or imported it, and transfer ownership cleanly rather than aliasing copies.
+
 | Field | Type | |
 | :--- | :--- | :--- |
 | `semaphore` | `vk.lib.vk.Semaphore` | Vulkan semaphore handle |
@@ -193,6 +196,8 @@ exportable or imported binary or timeline semaphore handle
 
 ```mach
 pub rec Pin {
+    device: *smll.backend.Device;
+    dev:    *smll_be_vk.device.Device;
     buffer: *smll.backend.Buffer;
     alloc:  *smll_be_vk.device.Allocation;
     access: Access;
@@ -203,8 +208,13 @@ pub rec Pin {
 
 active pin holding a backend buffer allocation alive across external handoff
 
+single-owner and move-only: keep exactly one copy alive, pass it only to the
+device that acquired it, and end its lifetime once via unpin_buffer or quarantine_pin.
+
 | Field | Type | |
 | :--- | :--- | :--- |
+| `device` | `*smll.backend.Device` | backend device handle that acquired and retains this pin |
+| `dev` | `*smll_be_vk.device.Device` | internal Vulkan device matching device |
 | `buffer` | `*smll.backend.Buffer` | backend buffer handle observed when the pin was acquired |
 | `alloc` | `*smll_be_vk.device.Allocation` | device-owned allocation kept alive until unpinned or reclaimed |
 | `access` | `Access` | read or write access mode enforced by the pin |

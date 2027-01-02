@@ -112,6 +112,9 @@ pub rec ExternalBuffer {
 }
 
 # exportable or imported binary or timeline semaphore handle
+#
+# single-owner and move-only: pass a live handle only to the device that created
+# or imported it, and transfer ownership cleanly rather than aliasing copies.
 # ---
 # semaphore:  Vulkan semaphore handle
 # timeline:   nonzero for timeline semaphores, zero for binary semaphores
@@ -127,13 +130,20 @@ pub rec ExternalSemaphore {
 }
 
 # active pin holding a backend buffer allocation alive across external handoff
+#
+# single-owner and move-only: keep exactly one copy alive, pass it only to the
+# device that acquired it, and end its lifetime once via unpin_buffer or quarantine_pin.
 # ---
+# device: backend device handle that acquired and retains this pin
+# dev:    internal Vulkan device matching device
 # buffer: backend buffer handle observed when the pin was acquired
 # alloc:  device-owned allocation kept alive until unpinned or reclaimed
 # access: read or write access mode enforced by the pin
 # req:    preallocated per-pin timeline quarantine requirement node
 # active: nonzero while this pin has not been unpinned or quarantined
 pub rec Pin {
+    device: *B.Device;
+    dev:    *D.Device;
     buffer: *B.Buffer;
     alloc:  *D.Allocation;
     access: Access;
@@ -210,7 +220,7 @@ pub fun alloc_exportable(d: *B.Device, bytes: usize, usage: u32, host_visible: u
     if (!D.create_dedicated(dev, w, bytes, use_flags, host_visible, 1)) {
         D.free_allocation(dev, w);
         A.deallocate[D.Allocation](rec_owner, w, 1);
-        if (D.has_fault(dev)) { mark_device_pending(d); }
+        if (D.has_queued_or_fault(dev)) { mark_device_pending(d); }
         ret 0;
     }
 
@@ -241,7 +251,8 @@ pub fun export_memory_fd(d: *B.Device, buf: *ExternalBuffer, out_fd: *i32) u1 {
     @out_fd = -1;
     val dev: *D.Device = D.resolve_device(d);
     if (dev == nil || !dev.exportable || !dev.interop.external_memory_fd || dev.commands.vkGetMemoryFdKHR == nil) { ret 0; }
-    if (buf == nil || buf.quarantined != 0 || !buf.exportable || buf.memory == nil)                               { ret 0; }
+    if (buf == nil || buf.quarantined != 0 || !buf.exportable || buf.memory == nil ||
+        buf.alloc == nil || buf.alloc.dev != dev) { ret 0; }
 
     var get_info: vk.MemoryGetFdInfoKHR = vk.MemoryGetFdInfoKHR{
         sType:      vk.STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
@@ -300,6 +311,7 @@ pub fun import_memory_fd(d: *B.Device, fd: *i32, bytes: usize, usage: u32, out: 
     if (sel state.err) { ret 0; }
     val w: *D.Allocation = state.ok;
     w.owner     = rec_owner;
+    w.dev       = dev;
     w.size      = size;
     w.dedicated = 1;
     w.imported  = 1;
@@ -393,16 +405,15 @@ pub fun free_external_buffer(d: *B.Device, buf: *ExternalBuffer) {
         ret;
     }
     val dev: *D.Device = D.resolve_device(d);
-    if (dev != nil) {
-        val w: *D.Allocation = buf.alloc;
-        if (w.quarantined != 0 || w.pins > 0) {
-            w.deferred_free = 1;
-            @buf            = ExternalBuffer{};
-            ret;
-        }
-        D.release_alloc(dev, w);
-        if (D.has_fault(dev)) { mark_device_pending(d); }
+    if (dev == nil || buf.alloc.dev != dev) { ret; }
+    val w: *D.Allocation = buf.alloc;
+    if (w.quarantined != 0 || w.pins > 0) {
+        w.deferred_free = 1;
+        @buf            = ExternalBuffer{};
+        ret;
     }
+    D.release_alloc(dev, w);
+    if (D.has_queued_or_fault(dev)) { mark_device_pending(d); }
     @buf = ExternalBuffer{};
 }
 
@@ -421,15 +432,17 @@ fun mark_device_pending(d: *B.Device) {
 # ret:        one on success, zero otherwise
 pub fun copy_to_external(d: *B.Device, dst: *ExternalBuffer, dst_offset: usize, src: *B.Buffer, src_offset: usize, size: usize) u1 {
     val dev: *D.Device = D.resolve_device(d);
-    if (dev == nil || dst == nil || dst.quarantined != 0 || dst.alloc == nil || src == nil || src.handle == nil) { ret 0; }
+    if (dev == nil || dst == nil || dst.quarantined != 0 || dst.alloc == nil ||
+        src == nil || src.device != d || src.handle == nil) { ret 0; }
     val dst_w: *D.Allocation = dst.alloc;
     val src_w: *D.Allocation = src.handle;
+    if (dst_w.dev != dev || src_w.dev != dev)                                                       { ret 0; }
     if (dst_w.quarantined != 0 || dst_w.pins > 0 || src_w.quarantined != 0 || src_w.write_pins > 0) { ret 0; }
     if (dst_offset > dst.size || size > dst.size - dst_offset)                                      { ret 0; }
     if (src_offset > src_w.size || size > src_w.size - src_offset)                                  { ret 0; }
     if (size == 0)                                                                                  { ret 1; }
     if (!D.begin_frame(dev)) {
-        if (D.has_fault(dev)) { mark_device_pending(d); }
+        if (D.has_queued_or_fault(dev)) { mark_device_pending(d); }
         ret 0;
     }
     mark_device_pending(d);
@@ -452,15 +465,17 @@ pub fun copy_to_external(d: *B.Device, dst: *ExternalBuffer, dst_offset: usize, 
 # ret:        one on success, zero otherwise
 pub fun copy_from_external(d: *B.Device, src: *ExternalBuffer, src_offset: usize, dst: *B.Buffer, dst_offset: usize, size: usize) u1 {
     val dev: *D.Device = D.resolve_device(d);
-    if (dev == nil || src == nil || src.quarantined != 0 || src.alloc == nil || dst == nil || dst.handle == nil) { ret 0; }
+    if (dev == nil || src == nil || src.quarantined != 0 || src.alloc == nil ||
+        dst == nil || dst.device != d || dst.handle == nil) { ret 0; }
     val src_w: *D.Allocation = src.alloc;
     val dst_w: *D.Allocation = dst.handle;
+    if (src_w.dev != dev || dst_w.dev != dev)                                                       { ret 0; }
     if (src_w.quarantined != 0 || src_w.write_pins > 0 || dst_w.quarantined != 0 || dst_w.pins > 0) { ret 0; }
     if (src_offset > src.size || size > src.size - src_offset)                                      { ret 0; }
     if (dst_offset > dst_w.size || size > dst_w.size - dst_offset)                                  { ret 0; }
     if (size == 0)                                                                                  { ret 1; }
     if (!D.begin_frame(dev)) {
-        if (D.has_fault(dev)) { mark_device_pending(d); }
+        if (D.has_queued_or_fault(dev)) { mark_device_pending(d); }
         ret 0;
     }
     mark_device_pending(d);
@@ -487,12 +502,13 @@ pub fun copy_external_to_external(d: *B.Device, dst: *ExternalBuffer, dst_offset
         src == nil || src.quarantined != 0 || src.alloc == nil) { ret 0; }
     val dst_w: *D.Allocation = dst.alloc;
     val src_w: *D.Allocation = src.alloc;
+    if (dst_w.dev != dev || src_w.dev != dev)                                                       { ret 0; }
     if (dst_w.quarantined != 0 || dst_w.pins > 0 || src_w.quarantined != 0 || src_w.write_pins > 0) { ret 0; }
     if (dst_offset > dst.size || size > dst.size - dst_offset)                                      { ret 0; }
     if (src_offset > src.size || size > src.size - src_offset)                                      { ret 0; }
     if (size == 0)                                                                                  { ret 1; }
     if (!D.begin_frame(dev)) {
-        if (D.has_fault(dev)) { mark_device_pending(d); }
+        if (D.has_queued_or_fault(dev)) { mark_device_pending(d); }
         ret 0;
     }
     mark_device_pending(d);
@@ -734,7 +750,7 @@ rec Handoff {
 # submit a queue-family ownership transfer barrier with an optional wait or signal semaphore
 fun submit_handoff(d: *B.Device, dev: *D.Device, h: *Handoff) u1 {
     if (!D.flush_frames(dev) || !D.begin_frame(dev)) {
-        if (D.has_fault(dev)) { mark_device_pending(d); }
+        if (D.has_queued_or_fault(dev)) { mark_device_pending(d); }
         ret 0;
     }
     mark_device_pending(d);
@@ -899,11 +915,11 @@ pub fun release_to_external(
     signal_value: u64,
     timeline: u1) u1 {
     val dev: *D.Device = D.resolve_device(d);
-    if (dev == nil || !dev.exportable || buffer == nil || buffer.handle == nil)              { ret 0; }
-    if (signal_sem == nil || signal_sem.semaphore == nil || signal_sem.timeline != timeline) { ret 0; }
-    if (timeline && !dev.interop.timeline_semaphore)                                         { ret 0; }
+    if (dev == nil || !dev.exportable || buffer == nil || buffer.device != d || buffer.handle == nil) { ret 0; }
+    if (signal_sem == nil || signal_sem.semaphore == nil || signal_sem.timeline != timeline)          { ret 0; }
+    if (timeline && !dev.interop.timeline_semaphore)                                                  { ret 0; }
     val w: *D.Allocation = buffer.handle;
-    if (w.quarantined != 0 || w.buffer == nil) { ret 0; }
+    if (w.dev != dev || w.quarantined != 0 || w.buffer == nil) { ret 0; }
     var bsize: u64 = 0;
     if (!barrier_range(w.size, offset, size, ?bsize)) { ret 0; }
     var h: Handoff = Handoff{w: w, offset: offset, bsize: bsize, is_release: 1, sem: signal_sem.semaphore, sem_value: signal_value, timeline: timeline};
@@ -932,11 +948,11 @@ pub fun acquire_from_external(
     wait_value: u64,
     timeline: u1) u1 {
     val dev: *D.Device = D.resolve_device(d);
-    if (dev == nil || !dev.exportable || buffer == nil || buffer.handle == nil)        { ret 0; }
-    if (wait_sem == nil || wait_sem.semaphore == nil || wait_sem.timeline != timeline) { ret 0; }
-    if (timeline && !dev.interop.timeline_semaphore)                                   { ret 0; }
+    if (dev == nil || !dev.exportable || buffer == nil || buffer.device != d || buffer.handle == nil) { ret 0; }
+    if (wait_sem == nil || wait_sem.semaphore == nil || wait_sem.timeline != timeline)                { ret 0; }
+    if (timeline && !dev.interop.timeline_semaphore)                                                  { ret 0; }
     val w: *D.Allocation = buffer.handle;
-    if (w.quarantined != 0 || w.buffer == nil) { ret 0; }
+    if (w.dev != dev || w.quarantined != 0 || w.buffer == nil) { ret 0; }
     var bsize: u64 = 0;
     if (!barrier_range(w.size, offset, size, ?bsize)) { ret 0; }
     var h: Handoff = Handoff{w: w, offset: offset, bsize: bsize, is_release: 0, sem: wait_sem.semaphore, sem_value: wait_value, timeline: timeline};
@@ -969,7 +985,7 @@ pub fun release_external_buffer(
     if (signal_sem == nil || signal_sem.semaphore == nil || signal_sem.timeline != timeline)     { ret 0; }
     if (timeline && !dev.interop.timeline_semaphore)                                             { ret 0; }
     val w: *D.Allocation = buf.alloc;
-    if (w.quarantined != 0 || w.buffer == nil) { ret 0; }
+    if (w.dev != dev || w.quarantined != 0 || w.buffer == nil) { ret 0; }
     var bsize: u64 = 0;
     if (!barrier_range(w.size, offset, size, ?bsize)) { ret 0; }
     var h: Handoff = Handoff{w: w, offset: offset, bsize: bsize, is_release: 1, sem: signal_sem.semaphore, sem_value: signal_value, timeline: timeline};
@@ -1002,7 +1018,7 @@ pub fun acquire_external_buffer(
     if (wait_sem == nil || wait_sem.semaphore == nil || wait_sem.timeline != timeline)           { ret 0; }
     if (timeline && !dev.interop.timeline_semaphore)                                             { ret 0; }
     val w: *D.Allocation = buf.alloc;
-    if (w.quarantined != 0 || w.buffer == nil) { ret 0; }
+    if (w.dev != dev || w.quarantined != 0 || w.buffer == nil) { ret 0; }
     var bsize: u64 = 0;
     if (!barrier_range(w.size, offset, size, ?bsize)) { ret 0; }
     var h: Handoff = Handoff{w: w, offset: offset, bsize: bsize, is_release: 0, sem: wait_sem.semaphore, sem_value: wait_value, timeline: timeline};
@@ -1020,14 +1036,18 @@ pub fun pin_buffer(d: *B.Device, buffer: *B.Buffer, access: Access, out_pin: *Pi
     if (out_pin == nil) { ret 0; }
     @out_pin = Pin{};
     val dev: *D.Device = D.resolve_device(d);
-    if (dev == nil || buffer == nil || buffer.handle == nil) { ret 0; }
+    if (dev == nil || buffer == nil || buffer.handle == nil || buffer.device != d) { ret 0; }
     val w: *D.Allocation = buffer.handle;
-    if (w.quarantined != 0) { ret 0; }
+    if (w.dev != dev || w.quarantined != 0) { ret 0; }
     val req: *D.QuarantineReq = D.alloc_quarantine_req(dev);
-    if (req == nil)       { ret 0; }
+    if (req == nil) { ret 0; }
+    if (!B.attach(d)) {
+        D.free_quarantine_req(dev, req);
+        ret 0;
+    }
     if (sel access.write) { w.write_pins = w.write_pins + 1; }
     w.pins   = w.pins + 1;
-    @out_pin = Pin{buffer: buffer, alloc: w, access: access, req: req, active: 1};
+    @out_pin = Pin{device: d, dev: dev, buffer: buffer, alloc: w, access: access, req: req, active: 1};
     ret 1;
 }
 
@@ -1037,20 +1057,21 @@ pub fun pin_buffer(d: *B.Device, buffer: *B.Buffer, access: Access, out_pin: *Pi
 # pin: active pin to release, safe to call on inactive or nil pins
 pub fun unpin_buffer(d: *B.Device, pin: *Pin) {
     if (pin == nil || !pin.active) { ret; }
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || pin.device != d || pin.dev != dev || pin.alloc == nil || pin.alloc.dev != dev) { ret; }
     val w:      *D.Allocation    = pin.alloc;
     val access: Access           = pin.access;
     val req:    *D.QuarantineReq = pin.req;
     @pin = Pin{};
-    val dev: *D.Device = D.resolve_device(d);
-    if (dev != nil)                           { D.free_quarantine_req(dev, req); }
-    if (w == nil)                             { ret; }
+    D.free_quarantine_req(dev, req);
     if (sel access.write && w.write_pins > 0) { w.write_pins = w.write_pins - 1; }
     if (w.pins > 0)                           { w.pins = w.pins - 1; }
 
-    if (w.pins == 0 && w.deferred_free != 0 && w.quarantined == 0 && dev != nil) {
+    if (w.pins == 0 && w.deferred_free != 0 && w.quarantined == 0) {
         D.release_alloc(dev, w);
-        if (D.has_fault(dev)) { mark_device_pending(d); }
+        if (D.has_queued_or_fault(dev)) { mark_device_pending(d); }
     }
+    B.detach(d);
 }
 
 # export a fresh POSIX opaque FD referencing a pinned exportable buffer's dedicated memory
@@ -1067,7 +1088,9 @@ pub fun export_pinned_fd(d: *B.Device, pin: *Pin, out_fd: *i32) u1 {
     @out_fd = -1;
     val dev: *D.Device = D.resolve_device(d);
     if (dev == nil || !dev.exportable || !dev.interop.external_memory_fd || dev.commands.vkGetMemoryFdKHR == nil) { ret 0; }
-    if (pin == nil || !pin.active || pin.alloc == nil)                                                            { ret 0; }
+    if (pin == nil || !pin.active || pin.device != d || pin.dev != dev || pin.alloc == nil || pin.alloc.dev != dev) {
+        ret 0;
+    }
     val w: *D.Allocation = pin.alloc;
     if (w.quarantined != 0 || !w.exportable || w.memory == nil) { ret 0; }
 
@@ -1097,29 +1120,25 @@ pub fun export_pinned_fd(d: *B.Device, pin: *Pin, out_fd: *i32) u1 {
 # completion_value: counter value required before reclamation
 pub fun quarantine_pin(d: *B.Device, pin: *Pin, completion_sem: *ExternalSemaphore, completion_value: u64) {
     if (pin == nil || !pin.active) { ret; }
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || pin.device != d || pin.dev != dev || pin.alloc == nil || pin.alloc.dev != dev) { ret; }
     val w:      *D.Allocation    = pin.alloc;
     val b:      *B.Buffer        = pin.buffer;
     val access: Access           = pin.access;
     val req:    *D.QuarantineReq = pin.req;
     @pin = Pin{};
 
-    if (w != nil && w.deferred_free == 0 && w.quarantined == 0 && b != nil && b.handle == w) {
+    if (w.deferred_free == 0 && w.quarantined == 0 && b != nil && b.handle == w) {
         b.handle = nil;
         b.mapped = nil;
     }
-    if (w != nil) {
-        if (sel access.write && w.write_pins > 0) { w.write_pins = w.write_pins - 1; }
-        if (w.pins > 0)                           { w.pins = w.pins - 1; }
-    }
+    if (sel access.write && w.write_pins > 0) { w.write_pins = w.write_pins - 1; }
+    if (w.pins > 0)                           { w.pins = w.pins - 1; }
 
-    val dev: *D.Device = D.resolve_device(d);
-    if (dev == nil || w == nil) {
-        D.free_quarantine_req(dev, req);
-        ret;
-    }
     var sem: vk.Semaphore = nil;
     if (completion_sem != nil && completion_sem.timeline != 0) { sem = completion_sem.semaphore; }
     D.quarantine_alloc_req(dev, w, req, sem, completion_value);
+    B.detach(d);
 }
 
 # quarantine a standalone ExternalBuffer after timeout and detach the caller handle
@@ -1130,11 +1149,11 @@ pub fun quarantine_pin(d: *B.Device, pin: *Pin, completion_sem: *ExternalSemapho
 # completion_value: counter value required before reclamation
 pub fun quarantine_external(d: *B.Device, buf: *ExternalBuffer, completion_sem: *ExternalSemaphore, completion_value: u64) {
     if (buf == nil || buf.quarantined != 0 || buf.alloc == nil) { ret; }
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev == nil || buf.alloc.dev != dev) { ret; }
     val w: *D.Allocation = buf.alloc;
     @buf = ExternalBuffer{quarantined: 1};
 
-    val dev: *D.Device = D.resolve_device(d);
-    if (dev == nil) { ret; }
     var sem: vk.Semaphore = nil;
     if (completion_sem != nil && completion_sem.timeline != 0) { sem = completion_sem.semaphore; }
     D.quarantine_alloc(dev, w, sem, completion_value);
@@ -1148,7 +1167,7 @@ pub fun reclaim_quarantine(d: *B.Device) usize {
     val dev: *D.Device = D.resolve_device(d);
     if (dev == nil) { ret 0; }
     val reclaimed: usize = D.reclaim_quarantine_dev(dev);
-    if (D.has_fault(dev)) { mark_device_pending(d); }
+    if (D.has_queued_or_fault(dev)) { mark_device_pending(d); }
     ret reclaimed;
 }
 
@@ -1197,7 +1216,10 @@ rec MockState {
     wait_fence_target:      vk.Fence;
     wait_fence_target_res:  i32;
     last_wait_timeout:      u64;
+    forever_wait_calls:     u32;
     reset_fences_calls:     u32;
+    reset_fences_res:       i32;
+    get_mem_fd_calls:       u32;
     wait_idle_res:          i32;
     wait_idle_calls:        u32;
     destroy_pool_calls:     u32;
@@ -1553,6 +1575,9 @@ fun mk_end_cmd(cmd: vk.CommandBuffer) i32 {
 fun mk_wait_fences(dev: vk.Device, count: u32, fences: *vk.Fence, wait_all: u32, timeout: u64) i32 {
     ms.wait_fences_calls = ms.wait_fences_calls + 1;
     ms.last_wait_timeout = timeout;
+    if (timeout != 0) {
+        ms.forever_wait_calls = ms.forever_wait_calls + 1;
+    }
     if (ms.wait_fence_target != nil && count > 0 && fences != nil && fences[0] == ms.wait_fence_target) {
         ret ms.wait_fence_target_res;
     }
@@ -1563,7 +1588,7 @@ fun mk_wait_fences(dev: vk.Device, count: u32, fences: *vk.Fence, wait_all: u32,
 #[convention("platform")]
 fun mk_reset_fences(dev: vk.Device, count: u32, fences: *vk.Fence) i32 {
     ms.reset_fences_calls = ms.reset_fences_calls + 1;
-    ret vk.SUCCESS;
+    ret ms.reset_fences_res;
 }
 
 #[testing]
@@ -1611,6 +1636,14 @@ fun mk_submit2(q: vk.Queue, count: u32, info: *vk.SubmitInfo2, fence: vk.Fence) 
         ms.last_wait_stage = info.pWaitSemaphoreInfos[0].stageMask;
     }
     ret ms.submit2_res;
+}
+
+#[testing]
+#[convention("platform")]
+fun mk_get_mem_fd(dev: vk.Device, info: *vk.MemoryGetFdInfoKHR, pFd: *i32) i32 {
+    ms.get_mem_fd_calls = ms.get_mem_fd_calls + 1;
+    if (pFd != nil) { @pFd = 77; }
+    ret vk.SUCCESS;
 }
 
 #[testing]
@@ -1704,6 +1737,7 @@ fun mock_gdpa(dev: vk.Device, name: *u8) vk.VoidFunction {
     if (mk_eq(name, "vkDestroySemaphore"))            { ret mk_destroy_sem:~vk.VoidFunction; }
     if (mk_eq(name, "vkGetSemaphoreCounterValue"))    { ret mk_get_sem_counter:~vk.VoidFunction; }
     if (mk_eq(name, "vkImportSemaphoreFdKHR"))        { ret mk_import_sem_fd:~vk.VoidFunction; }
+    if (mk_eq(name, "vkGetMemoryFdKHR"))              { ret mk_get_mem_fd:~vk.VoidFunction; }
     ret nil;
 }
 
@@ -1729,6 +1763,13 @@ fun mock_gipa(inst: vk.Instance, name: *u8) vk.VoidFunction {
 #[testing]
 fun open_mock(exportable: u1, out: *B.Device) u1 {
     ms = MockState{api_version: (1u32 << 22) | (3u32 << 12), dedicated_only: 1};
+    var cfg: D.Config = D.Config{loader: mock_gipa:~vk.GetInstanceProcAddr, exportable: exportable};
+    val drv: B.Driver = D.configured(?cfg);
+    ret drv.open(drv.context, 0, out);
+}
+
+#[testing]
+fun open_mock_extra(exportable: u1, out: *B.Device) u1 {
     var cfg: D.Config = D.Config{loader: mock_gipa:~vk.GetInstanceProcAddr, exportable: exportable};
     val drv: B.Driver = D.configured(?cfg);
     ret drv.open(drv.context, 0, out);
@@ -1969,7 +2010,7 @@ test interop__fallback_v12_barriers_and_external_quarantine {
     if (!ext_buf.quarantined || ext_buf.alloc != nil) { ret 10; }
     ms.sem_counter = 2;
     if (reclaim_quarantine(?bd) != 0) { ret 11; }
-    if (!B.sync(?bd))                 { ret 14; }
+    if (!B.sync(?bd))                 { ret 15; }
     ms.sem_counter = 3;
     if (reclaim_quarantine(?bd) != 1) { ret 12; }
     destroy_semaphore(?bd, ?sem);
@@ -2156,7 +2197,7 @@ test interop__handoff_failure_and_unproven_external_wait_close {
 }
 
 test interop__external_wait_retry_free_and_quarantine_close {
-    # 1. Frame 0 external wait polls SUCCESS while Frame 1 polls TIMEOUT: close blocked, Frame 0 requires vkResetFences before reuse
+    # 1a. Healthy poll resets Frame 0 during bd1.close while Frame 1 still polls TIMEOUT
     var bd1: B.Device;
     if (!open_mock(1, ?bd1)) { ret 1; }
     var dev1: *D.Device = D.resolve_device(?bd1);
@@ -2172,21 +2213,56 @@ test interop__external_wait_retry_free_and_quarantine_close {
     ms.wait_fences_res       = vk.SUCCESS;
     ms.wait_fence_target     = dev1.frames[1].fence;
     ms.wait_fence_target_res = vk.TIMEOUT;
+    ms.reset_fences_calls    = 0;
+    ms.reset_fences_res      = vk.SUCCESS;
     bd1.close(bd1.context);
     if (ms.destroy_dev_calls != 0)                              { ret 6; }
     if (dev1.frames[0].pending || dev1.frames[0].external_wait) { ret 7; }
-    if (!sel dev1.frames[0].fault.reset_failed)                 { ret 8; }
+    if (!sel dev1.frames[0].fault.none)                         { ret 8; }
+    if (ms.reset_fences_calls != 1)                             { ret 9; }
 
-    ms.wait_fence_target  = nil;
-    ms.reset_fences_calls = 0;
-    dev1.current          = 0;
-    if (!D.begin_frame(dev1))       { ret 9; }
-    if (ms.reset_fences_calls != 1) { ret 10; }
-    dev1.frames[0].recording = 0;
+    ms.wait_fence_target = nil;
     destroy_semaphore(?bd1, ?sem1);
     bd1.release(bd1.context, ?buf1);
     bd1.close(bd1.context);
-    if (ms.destroy_dev_calls != 1) { ret 11; }
+    if (ms.destroy_dev_calls != 1) { ret 10; }
+
+    # 1b. Injected vkResetFences failure during bd1b.close leaves FrameFault.reset_failed until begin_frame retries
+    var bd1b: B.Device;
+    if (!open_mock(1, ?bd1b)) { ret 50; }
+    var dev1b: *D.Device = D.resolve_device(?bd1b);
+    var buf1b: B.Buffer  = B.Buffer{device: ?bd1b, dtype: B.DType.single{}, bytes: 64};
+    if (!bd1b.allocate(bd1b.context, ?dev1b.allocator, ?buf1b)) { ret 51; }
+    var sem1b: ExternalSemaphore;
+    if (!create_exportable_semaphore(?bd1b, 1, 0, ?sem1b)) { ret 52; }
+    dev1b.frames[0].recording = 0;
+    bd1b.pending              = 0;
+    if (!acquire_from_external(?bd1b, ?buf1b, 0, 0, ?sem1b, 1, 1)) { ret 53; }
+    if (!acquire_from_external(?bd1b, ?buf1b, 0, 0, ?sem1b, 2, 1)) { ret 54; }
+
+    ms.wait_fences_res       = vk.SUCCESS;
+    ms.wait_fence_target     = dev1b.frames[1].fence;
+    ms.wait_fence_target_res = vk.TIMEOUT;
+    ms.reset_fences_calls    = 0;
+    ms.reset_fences_res      = vk.ERROR_OUT_OF_HOST_MEMORY;
+    bd1b.close(bd1b.context);
+    if (ms.destroy_dev_calls != 0)                                { ret 55; }
+    if (dev1b.frames[0].pending || dev1b.frames[0].external_wait) { ret 56; }
+    if (!sel dev1b.frames[0].fault.reset_failed)                  { ret 57; }
+    if (ms.reset_fences_calls != 1)                               { ret 62; }
+
+    ms.wait_fence_target  = nil;
+    ms.reset_fences_calls = 0;
+    ms.reset_fences_res   = vk.SUCCESS;
+    dev1b.current         = 0;
+    if (!D.begin_frame(dev1b))           { ret 58; }
+    if (ms.reset_fences_calls != 1)      { ret 59; }
+    if (!sel dev1b.frames[0].fault.none) { ret 60; }
+    dev1b.frames[0].recording = 0;
+    destroy_semaphore(?bd1b, ?sem1b);
+    bd1b.release(bd1b.context, ?buf1b);
+    bd1b.close(bd1b.context);
+    if (ms.destroy_dev_calls != 1) { ret 61; }
 
     # 2. Transient non-TIMEOUT error in poll_external_waits refuses close without wedging retry
     var bd2: B.Device;
@@ -2405,4 +2481,136 @@ test interop__single_owner_sem_kept_for_quarantine_and_frame {
     bd.close(bd.context);
     if (ms.destroy_sem_calls != 1) { ret 12; }
     if (ms.destroy_dev_calls != 1) { ret 13; }
+}
+
+test interop__failed_flush_never_waits_forever_on_missing_peer {
+    var bd: B.Device;
+    if (!open_mock(1, ?bd)) { ret 1; }
+    val dev:    *D.Device = D.resolve_device(?bd);
+    var src_eb: ExternalBuffer;
+    var dst_eb: ExternalBuffer;
+    if (!alloc_exportable(?bd, 64, 0, 0, ?src_eb)) { ret 2; }
+    if (!alloc_exportable(?bd, 64, 0, 0, ?dst_eb)) { ret 3; }
+    var sem: ExternalSemaphore;
+    if (!create_exportable_semaphore(?bd, 1, 0, ?sem)) { ret 4; }
+
+    ms.sem_counter     = 4;
+    ms.wait_fences_res = vk.TIMEOUT;
+    if (!acquire_external_buffer(?bd, ?src_eb, 0, 0, ?sem, 5, 1))    { ret 5; }
+    if (!copy_external_to_external(?bd, ?dst_eb, 0, ?src_eb, 0, 64)) { ret 6; }
+    if (!D.flush_frames(dev))                                        { ret 7; }
+    if (!copy_external_to_external(?bd, ?dst_eb, 0, ?src_eb, 0, 64)) { ret 8; }
+    if (!dev.frames[0].pending || !dev.frames[0].external_wait || !dev.frames[1].pending || !dev.frames[2].recording || dev.current != 2) {
+        ret 9;
+    }
+
+    val destroys_before: u32 = ms.destroy_buf_calls;
+    ms.forever_wait_calls = 0;
+    free_external_buffer(?bd, ?dst_eb);
+    if (ms.forever_wait_calls != 0)              { ret 10; }
+    if (ms.destroy_buf_calls != destroys_before) { ret 11; }
+    if (dev.frames[2].recording != 1)            { ret 18; }
+
+    ms.end_cmd_res = vk.ERROR_OUT_OF_HOST_MEMORY;
+    if (B.sync(?bd))                { ret 12; }
+    if (!bd.pending)                { ret 13; }
+    if (ms.forever_wait_calls != 0) { ret 14; }
+
+    ms.end_cmd_res     = vk.SUCCESS;
+    ms.sem_counter     = 5;
+    ms.wait_fences_res = vk.SUCCESS;
+    if (B.sync(?bd))                                 { ret 15; }
+    if (ms.destroy_buf_calls != destroys_before + 1) { ret 16; }
+
+    free_external_buffer(?bd, ?src_eb);
+    destroy_semaphore(?bd, ?sem);
+    bd.close(bd.context);
+    if (ms.destroy_dev_calls != 1) { ret 17; }
+}
+
+test interop__pin_device_lifetime_and_cross_device_reject {
+    # (a) Write-pinned tape tensor + B.sync + T.dnit keeps device alive until unpin_buffer
+    var bd1: B.Device;
+    if (!open_mock(1, ?bd1)) { ret 1; }
+    var tape1: T.Tape;
+    if (!T.init(?tape1, 0) || !T.place(?tape1, ?bd1)) { ret 2; }
+    var dims1: [1]usize  = [1]usize{16};
+    val x1:    *T.Tensor = T.blank_as(?tape1, ?dims1[0], 1, 0, B.DType.single{});
+    if (x1 == nil) { ret 3; }
+    val b1:   *B.Buffer = x1.store.buffer;
+    var pin1: Pin;
+    if (!pin_buffer(?bd1, b1, Access.write{}, ?pin1)) { ret 4; }
+    if (!B.sync(?bd1))                                { ret 5; }
+    T.drop(x1);
+    T.dnit(?tape1);
+    if (bd1.users != 1) { ret 6; }
+    if (B.close(?bd1))  { ret 7; }
+    unpin_buffer(?bd1, ?pin1);
+    if (bd1.users != 0) { ret 8; }
+    unpin_buffer(?bd1, ?pin1);
+    if (bd1.users != 0) { ret 9; }
+    if (!B.close(?bd1)) { ret 10; }
+
+    # (b) quarantine_pin detaches exactly once while indefinite quarantine still blocks close
+    var bd2: B.Device;
+    if (!open_mock(1, ?bd2)) { ret 20; }
+    var tape2: T.Tape;
+    if (!T.init(?tape2, 0) || !T.place(?tape2, ?bd2)) { ret 21; }
+    var dims2: [1]usize  = [1]usize{16};
+    val x2:    *T.Tensor = T.blank_as(?tape2, ?dims2[0], 1, 0, B.DType.single{});
+    if (x2 == nil) { ret 22; }
+    val b2:   *B.Buffer = x2.store.buffer;
+    var pin2: Pin;
+    if (!pin_buffer(?bd2, b2, Access.write{}, ?pin2)) { ret 23; }
+    if (!B.sync(?bd2))                                { ret 24; }
+    T.drop(x2);
+    T.dnit(?tape2);
+    if (bd2.users != 1) { ret 25; }
+    quarantine_pin(?bd2, ?pin2, nil, 0);
+    if (bd2.users != 0) { ret 26; }
+    quarantine_pin(?bd2, ?pin2, nil, 0);
+    if (bd2.users != 0) { ret 27; }
+    bd2.close(bd2.context);
+    if (ms.destroy_dev_calls != 0) { ret 28; }
+
+    # (c) Cross-device rejection across two live mock devices sharing MockState
+    var da: B.Device;
+    var db: B.Device;
+    if (!open_mock(1, ?da))       { ret 30; }
+    if (!open_mock_extra(1, ?db)) { ret 31; }
+    val deva:  *D.Device = D.resolve_device(?da);
+    var buf_a: B.Buffer  = B.Buffer{device: ?da, dtype: B.DType.single{}, bytes: 64};
+    if (!da.allocate(da.context, ?deva.allocator, ?buf_a)) { ret 32; }
+    var eb_a: ExternalBuffer;
+    if (!alloc_exportable(?da, 64, 0, 0, ?eb_a)) { ret 33; }
+
+    var bad_pin: Pin;
+    if (pin_buffer(?db, ?buf_a, Access.read{}, ?bad_pin) || bad_pin.active || db.users != 0) { ret 34; }
+
+    var pin_a: Pin;
+    if (!pin_buffer(?da, ?buf_a, Access.read{}, ?pin_a)) { ret 35; }
+    var bad_fd: i32 = 99;
+    ms.get_mem_fd_calls = 0;
+    if (export_pinned_fd(?db, ?pin_a, ?bad_fd) || bad_fd != -1 || ms.get_mem_fd_calls != 0) { ret 36; }
+    var ok_fd: i32 = -1;
+    if (!export_pinned_fd(?da, ?pin_a, ?ok_fd) || ok_fd != 77 || ms.get_mem_fd_calls != 1) { ret 45; }
+
+    unpin_buffer(?db, ?pin_a);
+    if (!pin_a.active || da.users != 1) { ret 37; }
+    quarantine_pin(?db, ?pin_a, nil, 0);
+    if (!pin_a.active || da.users != 1) { ret 38; }
+
+    val destroys_before_cross: u32 = ms.destroy_buf_calls;
+    free_external_buffer(?db, ?eb_a);
+    if (eb_a.alloc == nil || ms.destroy_buf_calls != destroys_before_cross) { ret 39; }
+    quarantine_external(?db, ?eb_a, nil, 0);
+    if (eb_a.alloc == nil || eb_a.quarantined != 0) { ret 40; }
+
+    unpin_buffer(?da, ?pin_a);
+    if (da.users != 0) { ret 41; }
+    free_external_buffer(?da, ?eb_a);
+    if (eb_a.alloc != nil) { ret 42; }
+    da.release(da.context, ?buf_a);
+    if (!B.close(?da)) { ret 43; }
+    if (!B.close(?db)) { ret 44; }
 }

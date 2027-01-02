@@ -222,7 +222,10 @@ pub fun destroy(p: *Pipeline, d: *B.Device) {
     }
     if (dev != nil && p.record != nil) {
         if (p.ready == 0) { D.free_pipeline_record(dev, p.record); }
-        or                { D.release_pipeline_record(dev, p.record); }
+        or {
+            D.release_pipeline_record(dev, p.record);
+            if (d != nil && d.synchronize != nil && D.has_queued_or_fault(dev)) { d.pending = 1; }
+        }
     }
     @p = Pipeline{};
 }
@@ -259,7 +262,7 @@ pub fun dispatch(
     if (push.count == 0)                                                                        { ret 1; }
 
     if (!D.begin_frame(dev)) {
-        if (d != nil && d.synchronize != nil && D.has_fault(dev)) { d.pending = 1; }
+        if (d != nil && d.synchronize != nil && D.has_queued_or_fault(dev)) { d.pending = 1; }
         ret 0;
     }
     if (d != nil && d.synchronize != nil) { d.pending = 1; }
@@ -270,7 +273,7 @@ pub fun dispatch(
     }
     if (p.cursor >= p.per_frame) {
         if (!D.flush_frames(dev) || !D.begin_frame(dev)) {
-            if (d != nil && d.synchronize != nil && D.has_fault(dev)) { d.pending = 1; }
+            if (d != nil && d.synchronize != nil && D.has_queued_or_fault(dev)) { d.pending = 1; }
             ret 0;
         }
         cur          = dev.current;
