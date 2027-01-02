@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.24.2] - 2027-01-02
+
+### Fixed
+
+- `p2p.Fabric` now uses host staging between distinct physical GPUs. Previously, even a successful opaque FD import could lead to incorrect data and a `sync_gradients` mismatch. Collectives and directed transfers now require matching device and driver UUIDs before exchanging opaque FDs. Compatible handles on the same GPU can still use `peer_gpu` ([#153](https://github.com/briar-systems/smll-be-vulkan/issues/153)).
+
 ## [0.24.1] - 2027-01-01
 
 ### Fixed
