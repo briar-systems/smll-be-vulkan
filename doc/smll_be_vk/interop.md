@@ -39,7 +39,7 @@ Uses types from [`smll_be_vk.device`](device.md).
 | [`import_semaphore_fd`](#import_semaphore_fd) | import a binary or timeline semaphore permanently from a POSIX opaque FD |
 | [`query_semaphore`](#query_semaphore) | read the current counter value of a timeline semaphore without blocking |
 | [`wait_semaphore`](#wait_semaphore) | wait for a timeline semaphore to reach at least value |
-| [`destroy_semaphore`](#destroy_semaphore) | destroy an ExternalSemaphore unless still referenced by an unproven quarantine entry |
+| [`destroy_semaphore`](#destroy_semaphore) | destroy an ExternalSemaphore unless still referenced by an unproven quarantine entry or frame submission |
 | [`release_to_external`](#release_to_external) | flush pending work and release buffer ownership to VK_QUEUE_FAMILY_EXTERNAL, signaling signal_sem |
 | [`acquire_from_external`](#acquire_from_external) | wait on wait_sem and acquire buffer ownership from VK_QUEUE_FAMILY_EXTERNAL |
 | [`release_external_buffer`](#release_external_buffer) | flush pending work and release an ExternalBuffer range to VK_QUEUE_FAMILY_EXTERNAL, signaling signal_sem |
@@ -444,7 +444,7 @@ wait for a timeline semaphore to reach at least value
 pub fun destroy_semaphore(d: *smll.backend.Device, sem: *ExternalSemaphore)
 ```
 
-destroy an ExternalSemaphore unless still referenced by an unproven quarantine entry
+destroy an ExternalSemaphore unless still referenced by an unproven quarantine entry or frame submission
 
 | Parameter | |
 | :--- | :--- |

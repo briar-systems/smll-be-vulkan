@@ -12,6 +12,7 @@ Uses types from [`smll_be_vk.cooperative`](cooperative.md).
 | :--- | :--- | :--- |
 | [`Interop`](#interop) | `rec` | external memory, semaphore, and device identity state captured at open |
 | [`Allocation`](#allocation) | `rec` | one buffer bound to a region of a block or to dedicated driver memory |
+| [`FrameFault`](#framefault) | `tag` | terminal or recoverable lifecycle fault recorded on a frame slot |
 | [`Frame`](#frame) | `rec` | one command buffer recorded while earlier ones execute, with its own descriptors and staging range |
 | [`Device`](#device) | `rec` | device state owned by an open Vulkan backend handle |
 | [`Config`](#config) | `rec` | options for Vulkan devices opened through a driver |
@@ -20,6 +21,14 @@ Uses types from [`smll_be_vk.cooperative`](cooperative.md).
 
 | Functions | |
 | :--- | :--- |
+| [`has_fault`](#has_fault) | whether the device has recorded a sticky or frame lifecycle fault |
+| [`mark_device_lost`](#mark_device_lost) | record sticky device loss after Vulkan returns ERROR_DEVICE_LOST |
+| [`has_frame_sem`](#has_frame_sem) | whether any unproven frame submission still references sem |
+| [`is_retained_sem`](#is_retained_sem) | whether sem is already listed on Device.retained_sems |
+| [`retain_sem`](#retain_sem) | keep a semaphore handle alive until unproven submissions settle or close |
+| [`end_frame`](#end_frame) | end recording on f, marking the device and frame discarded on failure or prior device loss |
+| [`finish_submit`](#finish_submit) | finalize a frame after queue submission without retrying or advancing on error |
+| [`ensure_device_owned`](#ensure_device_owned) | move an unpinned allocation record into device-lifetime storage before pinning or quarantining |
 | [`has_quarantined_sem`](#has_quarantined_sem) | whether any unproven quarantined allocation still references sem |
 | [`quarantine_alloc`](#quarantine_alloc) | move an allocation onto the device quarantine list |
 | [`reclaim_quarantine_dev`](#reclaim_quarantine_dev) | non-blocking poll of quarantined allocations, freeing only those proven complete by timeline counter |
@@ -33,7 +42,7 @@ Uses types from [`smll_be_vk.cooperative`](cooperative.md).
 | [`words`](#words) | shader words covering a byte count, at least one so every buffer can be bound |
 | [`create_dedicated`](#create_dedicated) | allocate a dedicated buffer and VkDeviceMemory, bypassing the shared 64 MiB block pool |
 | [`free_allocation`](#free_allocation) | destroy a buffer and its backing memory without touching any block pool if dedicated |
-| [`release_alloc`](#release_alloc) | wait for pending work and release an unpinned, unquarantined allocation back to its owner |
+| [`release_alloc`](#release_alloc) | wait for pending work and release an unpinned, unquarantined allocation back to its owner, or retain it until unproven submissions settle or close |
 | [`order_frame`](#order_frame) | order the next command of a frame, reading a, b and w and writing y, after every earlier access it conflicts with |
 | [`invalidate_bindings`](#invalidate_bindings) | clear cached pipeline and descriptor bindings so the next backend dispatch rebinds cleanly |
 | [`begin_frame`](#begin_frame) | start recording into the current frame, first waiting for its previous submission |
@@ -169,30 +178,55 @@ one buffer bound to a region of a block or to dedicated driver memory
 | `completion_value` | `u64` | timeline value that proves completion_sem finished |
 | `qnext` | `*Allocation` | next quarantined allocation in Device.quarantine |
 
+### FrameFault
+
+```mach
+pub tag FrameFault: u8 {
+    none;
+    discarded;
+    submit_failed;
+    wait_failed;
+    reset_failed;
+}
+```
+
+terminal or recoverable lifecycle fault recorded on a frame slot
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `none` |  | no fault recorded on this frame slot |
+| `discarded` |  | command recording failed before submission and was discarded |
+| `submit_failed` |  | submission returned an error; execution status is unproven |
+| `wait_failed` |  | waiting on the submitted fence failed; execution status is unproven |
+| `reset_failed` |  | fence signaled complete, but resetting the fence failed |
+
 ### Frame
 
 ```mach
 pub rec Frame {
-    pool:        vk.lib.vk.CommandPool;
-    cmd:         vk.lib.vk.CommandBuffer;
-    descriptors: vk.lib.vk.DescriptorPool;
-    fence:       vk.lib.vk.Fence;
-    sets:        u32;
-    bindings:    [SETS]Binding;
-    dispatches:  u32;
-    pipeline:    u32;
-    bound:       vk.lib.vk.DescriptorSet;
-    beside:      vk.lib.vk.DescriptorSet;
-    plan:        u32;
-    staged:      usize;
-    work:        usize;
-    hazards:     Hazards;
-    recording:   u1;
-    pending:     u1;
-    queries:     vk.lib.vk.QueryPool;
-    query_pairs: u32;
-    fresh_group: u1;
-    query_slots: [QUERY_PAIRS]QuerySlot;
+    pool:          vk.lib.vk.CommandPool;
+    cmd:           vk.lib.vk.CommandBuffer;
+    descriptors:   vk.lib.vk.DescriptorPool;
+    fence:         vk.lib.vk.Fence;
+    sets:          u32;
+    bindings:      [SETS]Binding;
+    dispatches:    u32;
+    pipeline:      u32;
+    bound:         vk.lib.vk.DescriptorSet;
+    beside:        vk.lib.vk.DescriptorSet;
+    plan:          u32;
+    staged:        usize;
+    work:          usize;
+    hazards:       Hazards;
+    recording:     u1;
+    pending:       u1;
+    fault:         FrameFault;
+    external_wait: u1;
+    handoff_sem:   vk.lib.vk.Semaphore;
+    queries:       vk.lib.vk.QueryPool;
+    query_pairs:   u32;
+    fresh_group:   u1;
+    query_slots:   [QUERY_PAIRS]QuerySlot;
 }
 ```
 
@@ -212,9 +246,13 @@ one command buffer recorded while earlier ones execute, with its own descriptors
 | `beside` | `vk.lib.vk.DescriptorSet` | descriptor set bound with it, of a plan and of scratch or a bias |
 | `plan` | `u32` | offset of that plan |
 | `staged` | `usize` | bytes of the frame's staging range in use |
+| `work` | `usize` | estimated multiplication work recorded in the frame |
 | `hazards` | `Hazards` | accesses not yet ordered by a barrier |
 | `recording` | `u1` | commands are being recorded |
 | `pending` | `u1` | submitted and not yet waited on |
+| `fault` | `FrameFault` | fault state preventing unsafe reuse or wait retry |
+| `external_wait` | `u1` | nonzero when the submission waits on an external semaphore |
+| `handoff_sem` | `vk.lib.vk.Semaphore` | external semaphore referenced by this frame's handoff submission, nil if none |
 | `queries` | `vk.lib.vk.QueryPool` | timestamp query pool created lazily on first profile_start |
 | `query_pairs` | `u32` | query pairs recorded in query_slots |
 | `fresh_group` | `u1` | whether the next timed op starts a new barrier-ordered group |
@@ -276,6 +314,13 @@ pub rec Device {
     exportable:           u1;
     interop:              Interop;
     quarantine:           *Allocation;
+    discarded:            u1;
+    submit_failed:        u1;
+    device_lost:          u1;
+    retained:             *Allocation;
+    retained_kernels:     *CustomKernel;
+    retained_sems:        *RetainedSem;
+    untracked_inflight:   u1;
 }
 ```
 
@@ -335,6 +380,13 @@ device state owned by an open Vulkan backend handle
 | `exportable` | `u1` | nonzero when opened with Config.exportable |
 | `interop` | `Interop` | external memory, semaphore, and identity metadata |
 | `quarantine` | `*Allocation` | linked list of timeout-quarantined allocations |
+| `discarded` | `u1` | sticky flag set when command buffer recording was discarded |
+| `submit_failed` | `u1` | sticky flag set when a queue submit failed with unproven status |
+| `device_lost` | `u1` | sticky flag set when Vulkan reported ERROR_DEVICE_LOST |
+| `retained` | `*Allocation` | allocations held until unproven submissions settle or close |
+| `retained_kernels` | `*CustomKernel` | custom kernels held until unproven submissions settle or close |
+| `retained_sems` | `*RetainedSem` | semaphores held until unproven submissions settle or close |
+| `untracked_inflight` | `u1` | sticky flag set when retention failed due to allocator OOM |
 
 ### Config
 
@@ -457,6 +509,117 @@ compute workgroup limits.
 | `spec_bytes` | `usize` | byte length of spec_data |
 
 ## Functions
+
+### has_fault
+
+```mach
+pub fun has_fault(d: *Device) u1
+```
+
+whether the device has recorded a sticky or frame lifecycle fault
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device, or nil |
+| **returns** | one when any sticky, wait, or reset fault is active on d |
+
+### mark_device_lost
+
+```mach
+pub fun mark_device_lost(d: *Device)
+```
+
+record sticky device loss after Vulkan returns ERROR_DEVICE_LOST
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device, or nil |
+
+### has_frame_sem
+
+```mach
+pub fun has_frame_sem(d: *Device, sem: vk.lib.vk.Semaphore) u1
+```
+
+whether any unproven frame submission still references sem
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| `sem` | semaphore handle to test |
+| **returns** | one when sem must remain alive for frame tracking |
+
+### is_retained_sem
+
+```mach
+pub fun is_retained_sem(d: *Device, sem: vk.lib.vk.Semaphore) u1
+```
+
+whether sem is already listed on Device.retained_sems
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| `sem` | semaphore handle to test |
+| **returns** | one when sem is already retained |
+
+### retain_sem
+
+```mach
+pub fun retain_sem(d: *Device, sem: vk.lib.vk.Semaphore)
+```
+
+keep a semaphore handle alive until unproven submissions settle or close
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| `sem` | semaphore handle to retain |
+
+### end_frame
+
+```mach
+pub fun end_frame(d: *Device, f: *Frame) u1
+```
+
+end recording on f, marking the device and frame discarded on failure or prior device loss
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| `f` | recording frame to end |
+| **returns** | one when vkEndCommandBuffer succeeded, zero otherwise |
+
+### finish_submit
+
+```mach
+pub fun finish_submit(d: *Device, f: *Frame, result: i32, external_wait: u1, handoff_sem: vk.lib.vk.Semaphore) u1
+```
+
+finalize a frame after queue submission without retrying or advancing on error
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| `f` | submitted frame slot |
+| `result` | Vulkan result returned by vkQueueSubmit or vkQueueSubmit2 |
+| `external_wait` | nonzero when the submission waits on an external semaphore |
+| `handoff_sem` | external semaphore referenced by the submission, or nil |
+| **returns** | one when submission succeeded, zero otherwise |
+
+### ensure_device_owned
+
+```mach
+pub fun ensure_device_owned(d: *Device, buffer: *smll.backend.Buffer) *Allocation
+```
+
+move an unpinned allocation record into device-lifetime storage before pinning or quarantining
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| `buffer` | backend buffer holding the allocation record |
+| **returns** | device-owned or already-pinned allocation record, or nil on error |
 
 ### has_quarantined_sem
 
@@ -658,7 +821,8 @@ destroy a buffer and its backing memory without touching any block pool if dedic
 pub fun release_alloc(d: *Device, w: *Allocation)
 ```
 
-wait for pending work and release an unpinned, unquarantined allocation back to its owner
+wait for pending work and release an unpinned, unquarantined allocation back to its owner,
+or retain it until unproven submissions settle or close
 
 | Parameter | |
 | :--- | :--- |

@@ -251,14 +251,20 @@ pub fun dispatch(
     if (dev == nil || peer_buf.buffer == nil || acc_buf.buffer == nil || out_buf.buffer == nil) { ret 0; }
     if (push.count == 0)                                                                        { ret 1; }
 
-    if (!D.begin_frame(dev)) { ret 0; }
+    if (!D.begin_frame(dev)) {
+        if (d != nil && d.synchronize != nil && D.has_fault(dev)) { d.pending = 1; }
+        ret 0;
+    }
     var cur: u32 = dev.current;
     if (cur != p.last_frame) {
         p.last_frame = cur;
         p.cursor     = 0;
     }
     if (p.cursor >= p.per_frame) {
-        if (!D.flush_frames(dev) || !D.begin_frame(dev)) { ret 0; }
+        if (!D.flush_frames(dev) || !D.begin_frame(dev)) {
+            if (d != nil && d.synchronize != nil && D.has_fault(dev)) { d.pending = 1; }
+            ret 0;
+        }
         cur          = dev.current;
         p.last_frame = cur;
         p.cursor     = 0;
