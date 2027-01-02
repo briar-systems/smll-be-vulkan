@@ -8,6 +8,7 @@ use L: smll_be_vk.layout;
 use R: smll_be_vk.region;
 use S: smll_be_vk.sweep;
 use A: std.allocator;
+use std.allocator.heap;
 use std.allocator.page;
 use std.collections.slice.Slice;
 use std.collections.vector;
@@ -591,6 +592,17 @@ pub rec Interop {
     semaphore_tl_importable:     u1;
 }
 
+# per-pin timeline semaphore requirement keeping a quarantined allocation alive
+# ---
+# sem:   timeline semaphore handle proving peer completion
+# value: timeline counter value required before releasing this requirement
+# next:  next requirement in Allocation.qreqs
+pub rec QuarantineReq {
+    sem:   vk.Semaphore;
+    value: u64;
+    next:  *QuarantineReq;
+}
+
 # one buffer bound to a region of a block or to dedicated driver memory
 # ---
 # buffer:           storage buffer
@@ -608,8 +620,10 @@ pub rec Interop {
 # write_pins:       active write-pin count preventing concurrent local reads
 # deferred_free:    nonzero when release detached a pinned or quarantined buffer
 # quarantined:      nonzero when isolated on Device.quarantine after timeout
+# indefinite:       nonzero when quarantined without a complete timeline proof
 # completion_sem:   optional timeline semaphore proving peer completion, nil if unproven
 # completion_value: timeline value that proves completion_sem finished
+# qreqs:            per-pin timeline semaphore requirements that must all complete
 # qnext:            next quarantined allocation in Device.quarantine
 pub rec Allocation {
     buffer:           vk.Buffer;
@@ -627,8 +641,10 @@ pub rec Allocation {
     write_pins:       u32;
     deferred_free:    u1;
     quarantined:      u1;
+    indefinite:       u1;
     completion_sem:   vk.Semaphore;
     completion_value: u64;
+    qreqs:            *QuarantineReq;
     qnext:            *Allocation;
 }
 
@@ -713,13 +729,30 @@ pub tag FrameFault: u8 {
     reset_failed;
 }
 
-# semaphore handle kept alive until unproven submissions settle or the device closes
+# device-owned semaphore tracking record allowing zero-alloc deferred destruction
 # ---
-# sem:  semaphore handle retained from destroy_semaphore
-# next: next retained semaphore in Device.retained_sems
-rec RetainedSem {
-    sem:  vk.Semaphore;
-    next: *RetainedSem;
+# semaphore: Vulkan semaphore handle owned by this record
+# deferred:  nonzero once linked onto Device.retained_sems
+# next:      next retained semaphore record in Device.retained_sems
+pub rec SemRecord {
+    semaphore: vk.Semaphore;
+    deferred:  u1;
+    next:      *SemRecord;
+}
+
+# device-owned P2P pipeline handles retained until unproven submissions and recordings finish
+# ---
+# set_layout: descriptor set 0 layout
+# layout:     pipeline layout
+# pipeline:   compute pipeline handle
+# pool:       descriptor pool handle
+# next:       next retained pipeline record in Device.retained_pipelines
+pub rec PipelineRecord {
+    set_layout: vk.DescriptorSetLayout;
+    layout:     vk.PipelineLayout;
+    pipeline:   vk.Pipeline;
+    pool:       vk.DescriptorPool;
+    next:       *PipelineRecord;
 }
 
 # one command buffer recorded while earlier ones execute, with its own descriptors and staging range
@@ -832,8 +865,10 @@ pub rec Frame {
 # device_lost:          sticky flag set when Vulkan reported ERROR_DEVICE_LOST
 # retained:             allocations held until unproven submissions settle or close
 # retained_kernels:     custom kernels held until unproven submissions settle or close
+# retained_pipelines:   P2P pipelines held until unproven submissions settle or close
 # retained_sems:        semaphores held until unproven submissions settle or close
-# untracked_inflight:   sticky flag set when retention failed due to allocator OOM
+# rec_heap:             device-owned thread-safe slab heap for tracking records
+# rec_alloc:            allocator interface backed by rec_heap
 pub rec Device {
     allocator:            A.Allocator;
     instance:             vk.Instance;
@@ -892,8 +927,10 @@ pub rec Device {
     device_lost:          u1;
     retained:             *Allocation;
     retained_kernels:     *CustomKernel;
-    retained_sems:        *RetainedSem;
-    untracked_inflight:   u1;
+    retained_pipelines:   *PipelineRecord;
+    retained_sems:        *SemRecord;
+    rec_heap:             *heap.Heap;
+    rec_alloc:            A.Allocator;
 }
 
 fun instance(d: *Device, loader: vk.GetInstanceProcAddr) u1 {
@@ -1767,6 +1804,123 @@ fun command_device(command: *B.Command) *B.Device {
     ret nil;
 }
 
+fun has_recording_frame(d: *Device) u1 {
+    var i: u32 = 0;
+    for (i < FRAMES) {
+        if (d.frames[i].recording != 0) { ret 1; }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+# return the device-owned thread-safe allocator used for tracking records
+# ---
+# d:   open Vulkan device
+# ret: pointer to Device.rec_alloc when initialized, or Device.allocator as fallback
+pub fun record_allocator(d: *Device) *A.Allocator {
+    if (d.rec_heap != nil) { ret ?d.rec_alloc; }
+    ret ?d.allocator;
+}
+
+# allocate a zero-initialized QuarantineReq from the device record heap
+# ---
+# d:   open Vulkan device
+# ret: new QuarantineReq pointer, or nil on error
+pub fun alloc_quarantine_req(d: *Device) *QuarantineReq {
+    if (d == nil) { ret nil; }
+    val state: res[*QuarantineReq, A.Error] = A.zallocate[QuarantineReq](record_allocator(d), 1);
+    if (sel state.err) { ret nil; }
+    ret state.ok;
+}
+
+# release a QuarantineReq back to the device record heap
+# ---
+# d:   open Vulkan device
+# req: requirement node to free, ignored when nil
+pub fun free_quarantine_req(d: *Device, req: *QuarantineReq) {
+    if (d == nil || req == nil) { ret; }
+    A.deallocate[QuarantineReq](record_allocator(d), req, 1);
+}
+
+# allocate a zero-initialized SemRecord from the device record heap
+# ---
+# d:   open Vulkan device
+# ret: new SemRecord pointer, or nil on error
+pub fun alloc_sem_record(d: *Device) *SemRecord {
+    if (d == nil) { ret nil; }
+    val state: res[*SemRecord, A.Error] = A.zallocate[SemRecord](record_allocator(d), 1);
+    if (sel state.err) { ret nil; }
+    ret state.ok;
+}
+
+# release a SemRecord back to the device record heap
+# ---
+# d: open Vulkan device
+# r: semaphore record to free, ignored when nil
+pub fun free_sem_record(d: *Device, r: *SemRecord) {
+    if (d == nil || r == nil) { ret; }
+    A.deallocate[SemRecord](record_allocator(d), r, 1);
+}
+
+# link a SemRecord onto Device.retained_sems without allocating
+# ---
+# d: open Vulkan device
+# r: semaphore record to defer until unproven references clear
+pub fun defer_sem_record(d: *Device, r: *SemRecord) {
+    if (d == nil || r == nil || r.deferred != 0) { ret; }
+    r.deferred      = 1;
+    r.next          = d.retained_sems;
+    d.retained_sems = r;
+}
+
+# allocate a zero-initialized PipelineRecord from the device record heap
+# ---
+# d:   open Vulkan device
+# ret: new PipelineRecord pointer, or nil on error
+pub fun alloc_pipeline_record(d: *Device) *PipelineRecord {
+    if (d == nil) { ret nil; }
+    val state: res[*PipelineRecord, A.Error] = A.zallocate[PipelineRecord](record_allocator(d), 1);
+    if (sel state.err) { ret nil; }
+    ret state.ok;
+}
+
+# destroy all Vulkan handles in r and release it back to the device record heap
+# ---
+# d: open Vulkan device
+# r: pipeline record to destroy and free, ignored when nil
+pub fun free_pipeline_record(d: *Device, r: *PipelineRecord) {
+    if (d == nil || r == nil) { ret; }
+    if (d.device != nil) {
+        if (r.pipeline != nil && d.commands.vkDestroyPipeline != nil) {
+            d.commands.vkDestroyPipeline(d.device, r.pipeline, nil);
+        }
+        if (r.pool != nil && d.commands.vkDestroyDescriptorPool != nil) {
+            d.commands.vkDestroyDescriptorPool(d.device, r.pool, nil);
+        }
+        if (r.layout != nil && d.commands.vkDestroyPipelineLayout != nil) {
+            d.commands.vkDestroyPipelineLayout(d.device, r.layout, nil);
+        }
+        if (r.set_layout != nil && d.commands.vkDestroyDescriptorSetLayout != nil) {
+            d.commands.vkDestroyDescriptorSetLayout(d.device, r.set_layout, nil);
+        }
+    }
+    A.deallocate[PipelineRecord](record_allocator(d), r, 1);
+}
+
+# destroy a P2P pipeline record immediately, or retain it while submissions or recordings remain active
+# ---
+# d: open Vulkan device
+# r: initialized pipeline record to release
+pub fun release_pipeline_record(d: *Device, r: *PipelineRecord) {
+    if (d == nil || r == nil) { ret; }
+    if (has_unproven_submission(d) || has_recording_frame(d)) {
+        r.next               = d.retained_pipelines;
+        d.retained_pipelines = r;
+        ret;
+    }
+    free_pipeline_record(d, r);
+}
+
 # whether any unproven frame submission still references sem
 # ---
 # d:   open Vulkan device
@@ -1783,38 +1937,6 @@ pub fun has_frame_sem(d: *Device, sem: vk.Semaphore) u1 {
         i = i + 1;
     }
     ret 0;
-}
-
-# whether sem is already listed on Device.retained_sems
-# ---
-# d:   open Vulkan device
-# sem: semaphore handle to test
-# ret: one when sem is already retained
-pub fun is_retained_sem(d: *Device, sem: vk.Semaphore) u1 {
-    if (d == nil || sem == nil) { ret 0; }
-    var cur: *RetainedSem = d.retained_sems;
-    for (cur != nil) {
-        if (cur.sem == sem) { ret 1; }
-        cur = cur.next;
-    }
-    ret 0;
-}
-
-# keep a semaphore handle alive until unproven submissions settle or close
-# ---
-# d:   open Vulkan device
-# sem: semaphore handle to retain
-pub fun retain_sem(d: *Device, sem: vk.Semaphore) {
-    if (d == nil || sem == nil || is_retained_sem(d, sem)) { ret; }
-    val state: res[*RetainedSem, A.Error] = A.zallocate[RetainedSem](?d.allocator, 1);
-    if (sel state.err) {
-        d.untracked_inflight = 1;
-        ret;
-    }
-    val node: *RetainedSem = state.ok;
-    node.sem        = sem;
-    node.next       = d.retained_sems;
-    d.retained_sems = node;
 }
 
 # end recording on f, marking the device and frame discarded on failure or prior device loss
@@ -1852,7 +1974,7 @@ pub fun finish_submit(d: *Device, f: *Frame, result: i32, external_wait: u1, han
     if (d == nil || f == nil) { ret 0; }
     if (result != vk.SUCCESS) {
         f.fault         = FrameFault.submit_failed{};
-        f.external_wait = external_wait;
+        f.external_wait = 0;
         f.handoff_sem   = handoff_sem;
         d.submit_failed = 1;
         if (result == vk.ERROR_DEVICE_LOST) { d.device_lost = 1; }
@@ -1865,49 +1987,28 @@ pub fun finish_submit(d: *Device, f: *Frame, result: i32, external_wait: u1, han
     ret 1;
 }
 
-fun adopt_alloc(d: *Device, w: *Allocation) *Allocation {
-    if (w.owner == ?d.allocator) { ret w; }
-    val state: res[*Allocation, A.Error] = A.zallocate[Allocation](?d.allocator, 1);
-    if (sel state.err) { ret nil; }
-    val copy:  *Allocation  = state.ok;
-    val owner: *A.Allocator = w.owner;
-    @copy      = @w;
-    copy.owner = ?d.allocator;
-    copy.qnext = nil;
-    @w         = Allocation{};
-    if (owner != nil) { A.deallocate[Allocation](owner, w, 1); }
-    ret copy;
-}
-
-# move an unpinned allocation record into device-lifetime storage before pinning or quarantining
-# ---
-# d:      open Vulkan device
-# buffer: backend buffer holding the allocation record
-# ret:    device-owned or already-pinned allocation record, or nil on error
-pub fun ensure_device_owned(d: *Device, buffer: *B.Buffer) *Allocation {
-    if (d == nil || buffer == nil || buffer.handle == nil) { ret nil; }
-    val w: *Allocation = buffer.handle;
-    if (w.quarantined != 0)                    { ret nil; }
-    if (w.pins > 0 || w.owner == ?d.allocator) { ret w; }
-    val copy: *Allocation = adopt_alloc(d, w);
-    if (copy == nil) { ret nil; }
-    buffer.handle = copy;
-    ret copy;
-}
-
 fun retain_alloc(d: *Device, w: *Allocation) {
     if (d == nil || w == nil) { ret; }
-    val held: *Allocation = adopt_alloc(d, w);
-    if (held == nil) {
-        val owner: *A.Allocator = w.owner;
-        d.untracked_inflight = 1;
-        @w                   = Allocation{};
-        if (owner != nil) { A.deallocate[Allocation](owner, w, 1); }
-        ret;
+    w.deferred_free = 1;
+    w.qnext         = d.retained;
+    d.retained      = w;
+}
+
+fun drain_retained_sems(d: *Device) {
+    var slink: **SemRecord = ?d.retained_sems;
+    for (@slink != nil) {
+        val scur: *SemRecord = @slink;
+        if (scur.semaphore != nil && (has_quarantined_sem(d, scur.semaphore) || has_frame_sem(d, scur.semaphore))) {
+            slink = ?scur.next;
+            cnt;
+        }
+        @slink = scur.next;
+        val sem: vk.Semaphore = scur.semaphore;
+        if (d.device != nil && sem != nil && d.commands.vkDestroySemaphore != nil) {
+            d.commands.vkDestroySemaphore(d.device, sem, nil);
+        }
+        free_sem_record(d, scur);
     }
-    held.deferred_free = 1;
-    held.qnext         = d.retained;
-    d.retained         = held;
 }
 
 fun drain_retained(d: *Device) {
@@ -1926,24 +2027,19 @@ fun drain_retained(d: *Device) {
     for (kcur != nil) {
         val knext: *CustomKernel = kcur.next;
         destroy_custom_handles(d, kcur);
-        A.deallocate[CustomKernel](?d.allocator, kcur, 1);
+        A.deallocate[CustomKernel](record_allocator(d), kcur, 1);
         kcur = knext;
     }
 
-    var slink: **RetainedSem = ?d.retained_sems;
-    for (@slink != nil) {
-        val scur: *RetainedSem = @slink;
-        if (has_quarantined_sem(d, scur.sem)) {
-            slink = ?scur.next;
-            cnt;
-        }
-        @slink = scur.next;
-        val sem: vk.Semaphore = scur.sem;
-        A.deallocate[RetainedSem](?d.allocator, scur, 1);
-        if (d.device != nil && sem != nil && d.commands.vkDestroySemaphore != nil) {
-            d.commands.vkDestroySemaphore(d.device, sem, nil);
-        }
+    var pcur: *PipelineRecord = d.retained_pipelines;
+    d.retained_pipelines = nil;
+    for (pcur != nil) {
+        val pnext: *PipelineRecord = pcur.next;
+        free_pipeline_record(d, pcur);
+        pcur = pnext;
     }
+
+    drain_retained_sems(d);
 }
 
 fun poll_external_waits(d: *Device) {
@@ -1958,6 +2054,7 @@ fun poll_external_waits(d: *Device) {
                 f.external_wait = 0;
                 f.handoff_sem   = nil;
                 f.fault         = FrameFault.reset_failed{};
+                drain_retained_sems(d);
             }
             or (r == vk.ERROR_DEVICE_LOST) {
                 d.device_lost = 1;
@@ -1982,9 +2079,47 @@ pub fun has_quarantined_sem(d: *Device, sem: vk.Semaphore) u1 {
     var cur: *Allocation = d.quarantine;
     for (cur != nil) {
         if (cur.completion_sem == sem) { ret 1; }
+        var req: *QuarantineReq = cur.qreqs;
+        for (req != nil) {
+            if (req.sem == sem) { ret 1; }
+            req = req.next;
+        }
         cur = cur.qnext;
     }
     ret 0;
+}
+
+# attach a preallocated per-pin timeline requirement and quarantine an allocation
+# ---
+# d:     open Vulkan device
+# w:     allocation to quarantine
+# req:   preallocated QuarantineReq node from alloc_quarantine_req, or nil
+# sem:   timeline semaphore proving completion, or nil for indefinite quarantine
+# value: timeline counter value proving completion
+pub fun quarantine_alloc_req(d: *Device, w: *Allocation, req: *QuarantineReq, sem: vk.Semaphore, value: u64) {
+    if (d == nil || w == nil) {
+        free_quarantine_req(d, req);
+        ret;
+    }
+    if (sem == nil) {
+        w.indefinite = 1;
+        free_quarantine_req(d, req);
+    }
+    or (req != nil) {
+        req.sem   = sem;
+        req.value = value;
+        req.next  = w.qreqs;
+        w.qreqs   = req;
+    }
+    or {
+        w.indefinite = 1;
+    }
+    if (!w.quarantined) {
+        w.quarantined   = 1;
+        w.deferred_free = 1;
+        w.qnext         = d.quarantine;
+        d.quarantine    = w;
+    }
 }
 
 # move an allocation onto the device quarantine list
@@ -1994,66 +2129,87 @@ pub fun has_quarantined_sem(d: *Device, sem: vk.Semaphore) u1 {
 # sem:   optional timeline semaphore proving completion, nil if unproven forever
 # value: timeline counter value proving completion
 pub fun quarantine_alloc(d: *Device, w: *Allocation, sem: vk.Semaphore, value: u64) {
-    if (d == nil || w == nil || w.quarantined != 0) { ret; }
-    var target: *Allocation = w;
-    if (w.pins == 0 && w.owner != ?d.allocator) {
-        target = adopt_alloc(d, w);
-        if (target == nil) {
-            val owner: *A.Allocator = w.owner;
-            d.untracked_inflight = 1;
-            @w                   = Allocation{};
-            if (owner != nil) { A.deallocate[Allocation](owner, w, 1); }
-            ret;
-        }
+    if (d == nil || w == nil) { ret; }
+    if (sem == nil) {
+        w.indefinite = 1;
     }
-    target.quarantined      = 1;
-    target.deferred_free    = 1;
-    target.completion_sem   = sem;
-    target.completion_value = value;
-    target.qnext            = d.quarantine;
-    d.quarantine            = target;
+    or (!w.quarantined || w.completion_sem == nil) {
+        w.completion_sem   = sem;
+        w.completion_value = value;
+    }
+    or (w.completion_sem == sem) {
+        if (value > w.completion_value) { w.completion_value = value; }
+    }
+    or {
+        w.indefinite = 1;
+    }
+    if (!w.quarantined) {
+        w.quarantined   = 1;
+        w.deferred_free = 1;
+        w.qnext         = d.quarantine;
+        d.quarantine    = w;
+    }
 }
 
-# non-blocking poll of quarantined allocations, freeing only those proven complete by timeline counter
+# non-blocking poll of quarantined allocations, freeing only those proven complete by timeline counters
 # ---
 # d:   open Vulkan device
 # ret: number of allocations reclaimed
 pub fun reclaim_quarantine_dev(d: *Device) usize {
-    if (d == nil || d.device == nil || d.commands.vkGetSemaphoreCounterValue == nil) { ret 0; }
+    if (d == nil || d.device == nil) { ret 0; }
     var reclaimed: usize        = 0;
     var link:      **Allocation = ?d.quarantine;
     for (@link != nil) {
         val w: *Allocation = @link;
-        if (w.completion_sem == nil || w.pins > 0) {
-            link = ?w.qnext;
+        if (!d.device_lost && d.commands.vkGetSemaphoreCounterValue != nil) {
+            if (w.completion_sem != nil) {
+                var counter: u64 = 0;
+                val r:       i32 = d.commands.vkGetSemaphoreCounterValue(d.device, w.completion_sem, ?counter);
+                if (r == vk.ERROR_DEVICE_LOST) {
+                    d.device_lost = 1;
+                }
+                or (r == vk.SUCCESS && counter >= w.completion_value) {
+                    w.completion_sem   = nil;
+                    w.completion_value = 0;
+                }
+            }
+            if (!d.device_lost) {
+                var rlink: **QuarantineReq = ?w.qreqs;
+                for (@rlink != nil) {
+                    val req:     *QuarantineReq = @rlink;
+                    var counter: u64            = 0;
+                    val r:       i32            = d.commands.vkGetSemaphoreCounterValue(d.device, req.sem, ?counter);
+                    if (r == vk.ERROR_DEVICE_LOST) {
+                        d.device_lost = 1;
+                        brk;
+                    }
+                    if (r == vk.SUCCESS && counter >= req.value) {
+                        @rlink = req.next;
+                        free_quarantine_req(d, req);
+                        cnt;
+                    }
+                    rlink = ?req.next;
+                }
+            }
+        }
+        if (w.pins == 0 && w.indefinite == 0 && w.completion_sem == nil && w.qreqs == nil) {
+            @link = w.qnext;
+            if (has_unproven_submission(d) || has_recording_frame(d)) {
+                w.quarantined   = 0;
+                w.deferred_free = 1;
+                w.qnext         = d.retained;
+                d.retained      = w;
+                cnt;
+            }
+            val owner: *A.Allocator = w.owner;
+            free(d, w);
+            if (owner != nil) { A.deallocate[Allocation](owner, w, 1); }
+            reclaimed = reclaimed + 1;
             cnt;
         }
-        var counter: u64 = 0;
-        val r:       i32 = d.commands.vkGetSemaphoreCounterValue(d.device, w.completion_sem, ?counter);
-        if (r == vk.ERROR_DEVICE_LOST) {
-            d.device_lost = 1;
-            link          = ?w.qnext;
-            cnt;
-        }
-        if (r != vk.SUCCESS || counter < w.completion_value) {
-            link = ?w.qnext;
-            cnt;
-        }
-        @link = w.qnext;
-        if (d.device_lost != 0 || d.submit_failed != 0 || has_wait_failed_frame(d)) {
-            w.quarantined      = 0;
-            w.completion_sem   = nil;
-            w.completion_value = 0;
-            w.deferred_free    = 1;
-            w.qnext            = d.retained;
-            d.retained         = w;
-            cnt;
-        }
-        val owner: *A.Allocator = w.owner;
-        free(d, w);
-        if (owner != nil) { A.deallocate[Allocation](owner, w, 1); }
-        reclaimed = reclaimed + 1;
+        link = ?w.qnext;
     }
+    drain_retained_sems(d);
     ret reclaimed;
 }
 
@@ -2064,7 +2220,7 @@ fun destroy(d: *Device) u1 {
         val has_ext_quarantine: u1 = d.quarantine != nil;
         val has_ext_wait:       u1 = !d.device_lost && has_unproven_external_wait(d);
         val has_inflight:       u1 = has_unproven_frame(d);
-        val has_retained:       u1 = d.retained != nil || d.retained_kernels != nil || d.retained_sems != nil || d.untracked_inflight != 0;
+        val has_retained:       u1 = d.retained != nil || d.retained_kernels != nil || d.retained_pipelines != nil || d.retained_sems != nil;
         if (has_ext_wait || has_ext_quarantine) { ret 0; }
         if (d.commands.vkDeviceWaitIdle != nil) {
             val idle: i32 = d.commands.vkDeviceWaitIdle(d.device);
@@ -2074,9 +2230,16 @@ fun destroy(d: *Device) u1 {
             }
         }
         or (has_inflight || has_retained) { ret 0; }
+        var ci: u32 = 0;
+        for (ci < FRAMES) {
+            val cf: *Frame = ?d.frames[ci];
+            cf.pending       = 0;
+            cf.external_wait = 0;
+            cf.handoff_sem   = nil;
+            cf.fault         = FrameFault.none{};
+            ci               = ci + 1;
+        }
         drain_retained(d);
-        # keep device, instance, and child handles intact when untracked inflight work remains
-        if (d.untracked_inflight != 0) { ret 0; }
         free(d, ?d.staging);
         free(d, ?d.scratch);
         free(d, ?d.plans);
@@ -2147,6 +2310,12 @@ fun close(context: ptr) {
     val d:         *Device     = context;
     var allocator: A.Allocator = d.allocator;
     if (!destroy(d)) { ret; }
+    if (d.rec_heap != nil) {
+        val h: *heap.Heap = d.rec_heap;
+        d.rec_heap = nil;
+        heap.dnit(h);
+        A.deallocate[heap.Heap](?allocator, h, 1);
+    }
     A.deallocate[Device](?allocator, d, 1);
 }
 
@@ -2171,6 +2340,29 @@ fun open_with(loader: vk.GetInstanceProcAddr, cache_data: *u8, cache_bytes: usiz
     if (sel state.err) { ret 0; }
     val d: *Device = state.ok;
     d.allocator = a;
+
+    val h_state: res[*heap.Heap, A.Error] = A.zallocate[heap.Heap](?d.allocator, 1);
+    if (sel h_state.err) {
+        A.deallocate[Device](?a, d, 1);
+        ret 0;
+    }
+    val h:   *heap.Heap = h_state.ok;
+    var src: heap.Source;
+    heap.allocator_source(?src, ?d.allocator);
+    val init_res: err[A.Error] = heap.init(h, ?src, 0);
+    if (sel init_res.err) {
+        A.deallocate[heap.Heap](?d.allocator, h, 1);
+        A.deallocate[Device](?a, d, 1);
+        ret 0;
+    }
+    val alloc_res: err[A.Error] = heap.allocator(?d.rec_alloc, h);
+    if (sel alloc_res.err) {
+        heap.dnit(h);
+        A.deallocate[heap.Heap](?d.allocator, h, 1);
+        A.deallocate[Device](?a, d, 1);
+        ret 0;
+    }
+    d.rec_heap = h;
 
     if (!open_device(d, loader, index, exportable) || !setup(d, cache_data, cache_bytes)) {
         close(d);
@@ -2421,14 +2613,13 @@ fun release_custom(context: ptr, handle: ptr) {
     val d:  *Device       = context;
     val ck: *CustomKernel = handle;
     if (ck.owner != d) { ret; }
-    settle(d);
-    if (has_unproven_submission(d)) {
+    if (has_unproven_submission(d) || has_recording_frame(d)) {
         ck.next            = d.retained_kernels;
         d.retained_kernels = ck;
         ret;
     }
     destroy_custom_handles(d, ck);
-    A.deallocate[CustomKernel](?d.allocator, ck, 1);
+    A.deallocate[CustomKernel](record_allocator(d), ck, 1);
 }
 
 fun make_custom_set_layout(d: *Device, count: u32, out: *vk.DescriptorSetLayout) u1 {
@@ -2516,13 +2707,13 @@ pub fun compile(d: *B.Device, program: *Program, out: *B.Kernel) u1 {
         ret 0;
     }
 
-    val state: res[*CustomKernel, A.Error] = A.zallocate[CustomKernel](?dev.allocator, 1);
+    val state: res[*CustomKernel, A.Error] = A.zallocate[CustomKernel](record_allocator(dev), 1);
     if (sel state.err) {
         destroy_custom_handles(dev, ?ck);
         ret 0;
     }
     if (!B.attach(d)) {
-        A.deallocate[CustomKernel](?dev.allocator, state.ok, 1);
+        A.deallocate[CustomKernel](record_allocator(dev), state.ok, 1);
         destroy_custom_handles(dev, ?ck);
         ret 0;
     }
@@ -2868,9 +3059,8 @@ fun allocate(context: ptr, owner: *A.Allocator, buffer: *B.Buffer) u1 {
     if (!word_storage(buffer.dtype) && !(d.matrices.byte_access && byte_storage(buffer.dtype))) { ret 0; }
     if (words(buffer.bytes) * WORD > d.limits.maxStorageBufferRange::usize)                     { ret 0; }
 
-    # exportable allocations live in d.allocator so quarantined entries survive T.dnit
-    var rec_owner: *A.Allocator = owner;
-    if (d.exportable) { rec_owner = ?d.allocator; }
+    # all allocation records live in the device-owned thread-safe record heap so they outlive callers and tapes
+    val rec_owner: *A.Allocator = record_allocator(d);
 
     val state: res[*Allocation, A.Error] = A.zallocate[Allocation](rec_owner, 1);
     if (sel state.err) { ret 0; }
@@ -2906,6 +3096,7 @@ fun allocate(context: ptr, owner: *A.Allocator, buffer: *B.Buffer) u1 {
     val f: *Frame = ?d.frames[d.current];
     order(d, f, nil, nil, nil, w.buffer);
     d.commands.vkCmdFillBuffer(f.cmd, w.buffer, 0, vk.WHOLE_SIZE, 0);
+    if (buffer.device != nil && buffer.device.synchronize != nil) { buffer.device.pending = 1; }
     ret 1;
 }
 
@@ -3103,6 +3294,7 @@ fun wait(d: *Device, f: *Frame) u1 {
         f.external_wait = 0;
         f.handoff_sem   = nil;
         f.fault         = FrameFault.reset_failed{};
+        drain_retained_sems(d);
     }
     val needs_reset: u1 = sel f.fault.reset_failed;
     if (needs_reset) {
@@ -10964,7 +11156,7 @@ test frame_failure__submit_failure_retains_buffer_and_no_retry {
 
     val w:   *Allocation = x.store.buffer.handle;
     val blk: *Block      = w.block;
-    if (blk == nil || w.owner == ?d.allocator) { ret 6; }
+    if (blk == nil || w.owner != record_allocator(d)) { ret 6; }
     val orig_offset: usize = w.offset;
     val orig_extent: usize = w.extent;
     val orig_held:   usize = blk.space.held;
@@ -11171,4 +11363,89 @@ test frame_failure__device_loss_blocks_waits_and_tears_down {
     bd2.release(bd2.context, ?buf2);
     bd2.close(bd2.context);
     if (fm.destroy_dev_calls != 1) { ret 25; }
+}
+
+#[testing]
+var fm_refuse_alloc_calls: u32;
+
+#[testing]
+fun fm_refuse_alloc(ctx: ptr, size: usize, align: usize) opt[ptr] {
+    fm_refuse_alloc_calls = fm_refuse_alloc_calls + 1;
+    ret opt[ptr].none{};
+}
+
+test frame_failure__release_kernel_on_unseeded_fill_propagates_sync {
+    fm = FailureMock{next_handle: 0xf00};
+    cm = CustomMock{next_handle: 0x1000};
+    var d: *Device = nil;
+    if (!make_failure_device(?d)) { ret 1; }
+    var bd: B.Device = make_backend_device(d);
+
+    var tape: T.Tape;
+    if (!T.init(?tape, 0))    { ret 2; }
+    if (!T.place(?tape, ?bd)) { ret 3; }
+    var dims: [1]usize  = [1]usize{16};
+    val x:    *T.Tensor = T.blank_as(?tape, ?dims[0], 1, 0, B.DType.single{});
+    if (x == nil)                                  { ret 4; }
+    if (!bd.pending || d.frames[0].recording == 0) { ret 5; }
+
+    var good_words: [4]u32  = [4]u32{0x07230203, 0x00010000, 0, 1};
+    val good_ptr:   ptr     = ?good_words[0];
+    val good_bytes: *u8     = good_ptr;
+    var prog:       Program = Program{code: good_bytes, bytes: 16, entry: "main", bindings: 1, param_len: 4};
+    var k:          B.Kernel;
+    if (!compile(?bd, ?prog, ?k)) { ret 6; }
+
+    fm.submit_res = vk.ERROR_OUT_OF_DEVICE_MEMORY;
+    B.release_kernel(?k);
+    if (B.sync(?bd) || !bd.pending)                                                                  { ret 7; }
+    if (cm.pipeline_destroyed != 0 || cm.pipe_layout_destroyed != 0 || cm.set_layout_destroyed != 0) { ret 8; }
+
+    T.drop(x);
+    T.dnit(?tape);
+    bd.close(bd.context);
+    if (!cm_no_leaks())            { ret 9; }
+    if (fm.destroy_dev_calls != 1) { ret 10; }
+}
+
+test frame_failure__allocator_refusal_during_forced_tape_release {
+    fm = FailureMock{next_handle: 0x1100};
+    var d: *Device = nil;
+    if (!make_failure_device(?d)) { ret 1; }
+    var bd: B.Device = make_backend_device(d);
+
+    var tape: T.Tape;
+    if (!T.init(?tape, 0))    { ret 2; }
+    if (!T.place(?tape, ?bd)) { ret 3; }
+    var dims: [1]usize  = [1]usize{16};
+    val x:    *T.Tensor = T.blank_as(?tape, ?dims[0], 1, 0, B.DType.single{});
+    if (x == nil || x.store == nil || x.store.buffer == nil || x.store.buffer.handle == nil) { ret 4; }
+    val w: *Allocation = x.store.buffer.handle;
+    if (w.owner != record_allocator(d)) { ret 5; }
+
+    d.frames[0].recording = 0;
+    d.frames[0].pending   = 1;
+    d.current             = 0;
+    bd.pending            = 1;
+    fm.wait_res           = vk.ERROR_OUT_OF_HOST_MEMORY;
+
+    val saved_alloc: A.Allocator = d.allocator;
+    val saved_rec:   A.Allocator = d.rec_alloc;
+    d.allocator.fn_allocate  = fm_refuse_alloc;
+    d.allocator.fn_zallocate = fm_refuse_alloc;
+    d.rec_alloc.fn_allocate  = fm_refuse_alloc;
+    d.rec_alloc.fn_zallocate = fm_refuse_alloc;
+    fm_refuse_alloc_calls    = 0;
+
+    T.drop(x);
+    T.dnit(?tape);
+    if (fm_refuse_alloc_calls != 0) { ret 6; }
+    if (fm.destroy_buf_calls != 0)  { ret 7; }
+
+    d.allocator = saved_alloc;
+    d.rec_alloc = saved_rec;
+    fm.wait_res = vk.SUCCESS;
+    bd.close(bd.context);
+    if (fm.destroy_buf_calls != 1) { ret 8; }
+    if (fm.destroy_dev_calls != 1) { ret 9; }
 }

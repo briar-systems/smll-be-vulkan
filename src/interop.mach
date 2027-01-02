@@ -117,11 +117,13 @@ pub rec ExternalBuffer {
 # timeline:   nonzero for timeline semaphores, zero for binary semaphores
 # exportable: nonzero when created with OPAQUE_FD export info
 # imported:   nonzero when imported from an external opaque FD
+# record:     device-owned tracking record enabling zero-alloc deferred destruction
 pub rec ExternalSemaphore {
     semaphore:  vk.Semaphore;
     timeline:   u1;
     exportable: u1;
     imported:   u1;
+    record:     *D.SemRecord;
 }
 
 # active pin holding a backend buffer allocation alive across external handoff
@@ -129,11 +131,13 @@ pub rec ExternalSemaphore {
 # buffer: backend buffer handle observed when the pin was acquired
 # alloc:  device-owned allocation kept alive until unpinned or reclaimed
 # access: read or write access mode enforced by the pin
+# req:    preallocated per-pin timeline quarantine requirement node
 # active: nonzero while this pin has not been unpinned or quarantined
 pub rec Pin {
     buffer: *B.Buffer;
     alloc:  *D.Allocation;
     access: Access;
+    req:    *D.QuarantineReq;
     active: u1;
 }
 
@@ -197,14 +201,15 @@ pub fun alloc_exportable(d: *B.Device, bytes: usize, usage: u32, host_visible: u
     var use_flags: u32 = usage;
     if (use_flags == 0) { use_flags = D.USAGE; }
 
-    val state: res[*D.Allocation, A.Error] = A.zallocate[D.Allocation](?dev.allocator, 1);
+    val rec_owner: *A.Allocator                = D.record_allocator(dev);
+    val state:     res[*D.Allocation, A.Error] = A.zallocate[D.Allocation](rec_owner, 1);
     if (sel state.err) { ret 0; }
     val w: *D.Allocation = state.ok;
-    w.owner = ?dev.allocator;
+    w.owner = rec_owner;
 
     if (!D.create_dedicated(dev, w, bytes, use_flags, host_visible, 1)) {
         D.free_allocation(dev, w);
-        A.deallocate[D.Allocation](?dev.allocator, w, 1);
+        A.deallocate[D.Allocation](rec_owner, w, 1);
         if (D.has_fault(dev)) { mark_device_pending(d); }
         ret 0;
     }
@@ -290,10 +295,11 @@ pub fun import_memory_fd(d: *B.Device, fd: *i32, bytes: usize, usage: u32, out: 
     if (use_flags == 0) { use_flags = D.USAGE; }
     val size: usize = D.words(bytes) * D.WORD;
 
-    val state: res[*D.Allocation, A.Error] = A.zallocate[D.Allocation](?dev.allocator, 1);
+    val rec_owner: *A.Allocator                = D.record_allocator(dev);
+    val state:     res[*D.Allocation, A.Error] = A.zallocate[D.Allocation](rec_owner, 1);
     if (sel state.err) { ret 0; }
     val w: *D.Allocation = state.ok;
-    w.owner     = ?dev.allocator;
+    w.owner     = rec_owner;
     w.size      = size;
     w.dedicated = 1;
     w.imported  = 1;
@@ -310,7 +316,7 @@ pub fun import_memory_fd(d: *B.Device, fd: *i32, bytes: usize, usage: u32, out: 
         sharingMode: vk.SHARING_MODE_EXCLUSIVE
     };
     if (dev.commands.vkCreateBuffer(dev.device, ?buf_info, nil, ?w.buffer) != vk.SUCCESS) {
-        A.deallocate[D.Allocation](?dev.allocator, w, 1);
+        A.deallocate[D.Allocation](rec_owner, w, 1);
         ret 0;
     }
 
@@ -319,7 +325,7 @@ pub fun import_memory_fd(d: *B.Device, fd: *i32, bytes: usize, usage: u32, out: 
     val type: u32 = import_memory_type(dev, req.memoryTypeBits);
     if (type == D.INVALID) {
         D.free_allocation(dev, w);
-        A.deallocate[D.Allocation](?dev.allocator, w, 1);
+        A.deallocate[D.Allocation](rec_owner, w, 1);
         ret 0;
     }
 
@@ -343,7 +349,7 @@ pub fun import_memory_fd(d: *B.Device, fd: *i32, bytes: usize, usage: u32, out: 
     var mem: vk.DeviceMemory = nil;
     if (dev.commands.vkAllocateMemory(dev.device, ?alloc_info, nil, ?mem) != vk.SUCCESS) {
         D.free_allocation(dev, w);
-        A.deallocate[D.Allocation](?dev.allocator, w, 1);
+        A.deallocate[D.Allocation](rec_owner, w, 1);
         ret 0;
     }
     @fd      = -1;
@@ -359,7 +365,7 @@ pub fun import_memory_fd(d: *B.Device, fd: *i32, bytes: usize, usage: u32, out: 
 
     if (dev.commands.vkBindBufferMemory(dev.device, w.buffer, w.memory, 0) != vk.SUCCESS) {
         D.free_allocation(dev, w);
-        A.deallocate[D.Allocation](?dev.allocator, w, 1);
+        A.deallocate[D.Allocation](rec_owner, w, 1);
         ret 0;
     }
 
@@ -528,9 +534,16 @@ pub fun create_exportable_semaphore(d: *B.Device, timeline: u1, initial_value: u
     };
     if (timeline) { info.pNext = ?type_info; }
 
+    val rec_s: *D.SemRecord = D.alloc_sem_record(dev);
+    if (rec_s == nil) { ret 0; }
+
     var sem: vk.Semaphore = nil;
-    if (dev.commands.vkCreateSemaphore(dev.device, ?info, nil, ?sem) != vk.SUCCESS || sem == nil) { ret 0; }
-    @out = ExternalSemaphore{semaphore: sem, timeline: timeline, exportable: 1, imported: 0};
+    if (dev.commands.vkCreateSemaphore(dev.device, ?info, nil, ?sem) != vk.SUCCESS || sem == nil) {
+        D.free_sem_record(dev, rec_s);
+        ret 0;
+    }
+    rec_s.semaphore = sem;
+    @out            = ExternalSemaphore{semaphore: sem, timeline: timeline, exportable: 1, imported: 0, record: rec_s};
     ret 1;
 }
 
@@ -596,8 +609,14 @@ pub fun import_semaphore_fd(d: *B.Device, fd: *i32, timeline: u1, out: *External
     };
     if (timeline) { create_info.pNext = ?type_info; }
 
+    val rec_s: *D.SemRecord = D.alloc_sem_record(dev);
+    if (rec_s == nil) { ret 0; }
+
     var sem: vk.Semaphore = nil;
-    if (dev.commands.vkCreateSemaphore(dev.device, ?create_info, nil, ?sem) != vk.SUCCESS || sem == nil) { ret 0; }
+    if (dev.commands.vkCreateSemaphore(dev.device, ?create_info, nil, ?sem) != vk.SUCCESS || sem == nil) {
+        D.free_sem_record(dev, rec_s);
+        ret 0;
+    }
 
     var import_info: vk.ImportSemaphoreFdInfoKHR = vk.ImportSemaphoreFdInfoKHR{
         sType:      vk.STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
@@ -610,11 +629,13 @@ pub fun import_semaphore_fd(d: *B.Device, fd: *i32, timeline: u1, out: *External
         if (dev.commands.vkDestroySemaphore != nil) {
             dev.commands.vkDestroySemaphore(dev.device, sem, nil);
         }
+        D.free_sem_record(dev, rec_s);
         ret 0;
     }
     @fd = -1;
 
-    @out = ExternalSemaphore{semaphore: sem, timeline: timeline, exportable: 0, imported: 1};
+    rec_s.semaphore = sem;
+    @out            = ExternalSemaphore{semaphore: sem, timeline: timeline, exportable: 0, imported: 1, record: rec_s};
     ret 1;
 }
 
@@ -672,15 +693,18 @@ pub fun wait_semaphore(d: *B.Device, sem: *ExternalSemaphore, value: u64, timeou
 # sem: semaphore handle to destroy and clear
 pub fun destroy_semaphore(d: *B.Device, sem: *ExternalSemaphore) {
     if (sem == nil) { ret; }
-    val dev: *D.Device = D.resolve_device(d);
-    if (dev != nil && sem.semaphore != nil && dev.commands.vkDestroySemaphore != nil) {
-        if (D.has_quarantined_sem(dev, sem.semaphore)) {}
-        or (D.has_frame_sem(dev, sem.semaphore)) {
-            D.retain_sem(dev, sem.semaphore);
+    val s:   vk.Semaphore = sem.semaphore;
+    val r:   *D.SemRecord = sem.record;
+    val dev: *D.Device    = D.resolve_device(d);
+    if (dev != nil) {
+        if (s != nil && (D.has_quarantined_sem(dev, s) || D.has_frame_sem(dev, s))) {
+            if (r != nil) { D.defer_sem_record(dev, r); }
         }
-        or (D.is_retained_sem(dev, sem.semaphore)) {}
         or {
-            dev.commands.vkDestroySemaphore(dev.device, sem.semaphore, nil);
+            if (s != nil && dev.commands.vkDestroySemaphore != nil) {
+                dev.commands.vkDestroySemaphore(dev.device, s, nil);
+            }
+            D.free_sem_record(dev, r);
         }
     }
     @sem = ExternalSemaphore{};
@@ -999,11 +1023,11 @@ pub fun pin_buffer(d: *B.Device, buffer: *B.Buffer, access: Access, out_pin: *Pi
     if (dev == nil || buffer == nil || buffer.handle == nil) { ret 0; }
     val w: *D.Allocation = buffer.handle;
     if (w.quarantined != 0) { ret 0; }
-    val owned: *D.Allocation = D.ensure_device_owned(dev, buffer);
-    if (owned == nil || owned.quarantined != 0) { ret 0; }
-    if (sel access.write)                       { owned.write_pins = owned.write_pins + 1; }
-    owned.pins = owned.pins + 1;
-    @out_pin   = Pin{buffer: buffer, alloc: owned, access: access, active: 1};
+    val req: *D.QuarantineReq = D.alloc_quarantine_req(dev);
+    if (req == nil)       { ret 0; }
+    if (sel access.write) { w.write_pins = w.write_pins + 1; }
+    w.pins   = w.pins + 1;
+    @out_pin = Pin{buffer: buffer, alloc: w, access: access, req: req, active: 1};
     ret 1;
 }
 
@@ -1013,19 +1037,19 @@ pub fun pin_buffer(d: *B.Device, buffer: *B.Buffer, access: Access, out_pin: *Pi
 # pin: active pin to release, safe to call on inactive or nil pins
 pub fun unpin_buffer(d: *B.Device, pin: *Pin) {
     if (pin == nil || !pin.active) { ret; }
-    val w:      *D.Allocation = pin.alloc;
-    val access: Access        = pin.access;
+    val w:      *D.Allocation    = pin.alloc;
+    val access: Access           = pin.access;
+    val req:    *D.QuarantineReq = pin.req;
     @pin = Pin{};
+    val dev: *D.Device = D.resolve_device(d);
+    if (dev != nil)                           { D.free_quarantine_req(dev, req); }
     if (w == nil)                             { ret; }
     if (sel access.write && w.write_pins > 0) { w.write_pins = w.write_pins - 1; }
     if (w.pins > 0)                           { w.pins = w.pins - 1; }
 
-    if (w.pins == 0 && w.deferred_free != 0 && w.quarantined == 0) {
-        val dev: *D.Device = D.resolve_device(d);
-        if (dev != nil) {
-            D.release_alloc(dev, w);
-            if (D.has_fault(dev)) { mark_device_pending(d); }
-        }
+    if (w.pins == 0 && w.deferred_free != 0 && w.quarantined == 0 && dev != nil) {
+        D.release_alloc(dev, w);
+        if (D.has_fault(dev)) { mark_device_pending(d); }
     }
 }
 
@@ -1073,24 +1097,29 @@ pub fun export_pinned_fd(d: *B.Device, pin: *Pin, out_fd: *i32) u1 {
 # completion_value: counter value required before reclamation
 pub fun quarantine_pin(d: *B.Device, pin: *Pin, completion_sem: *ExternalSemaphore, completion_value: u64) {
     if (pin == nil || !pin.active) { ret; }
-    val w:      *D.Allocation = pin.alloc;
-    val b:      *B.Buffer     = pin.buffer;
-    val access: Access        = pin.access;
+    val w:      *D.Allocation    = pin.alloc;
+    val b:      *B.Buffer        = pin.buffer;
+    val access: Access           = pin.access;
+    val req:    *D.QuarantineReq = pin.req;
     @pin = Pin{};
 
-    if (b != nil && b.handle == w) {
+    if (w != nil && w.deferred_free == 0 && w.quarantined == 0 && b != nil && b.handle == w) {
         b.handle = nil;
         b.mapped = nil;
     }
-    if (w == nil)                             { ret; }
-    if (sel access.write && w.write_pins > 0) { w.write_pins = w.write_pins - 1; }
-    if (w.pins > 0)                           { w.pins = w.pins - 1; }
+    if (w != nil) {
+        if (sel access.write && w.write_pins > 0) { w.write_pins = w.write_pins - 1; }
+        if (w.pins > 0)                           { w.pins = w.pins - 1; }
+    }
 
     val dev: *D.Device = D.resolve_device(d);
-    if (dev == nil) { ret; }
+    if (dev == nil || w == nil) {
+        D.free_quarantine_req(dev, req);
+        ret;
+    }
     var sem: vk.Semaphore = nil;
-    if (completion_sem != nil) { sem = completion_sem.semaphore; }
-    D.quarantine_alloc(dev, w, sem, completion_value);
+    if (completion_sem != nil && completion_sem.timeline != 0) { sem = completion_sem.semaphore; }
+    D.quarantine_alloc_req(dev, w, req, sem, completion_value);
 }
 
 # quarantine a standalone ExternalBuffer after timeout and detach the caller handle
@@ -1107,7 +1136,7 @@ pub fun quarantine_external(d: *B.Device, buf: *ExternalBuffer, completion_sem: 
     val dev: *D.Device = D.resolve_device(d);
     if (dev == nil) { ret; }
     var sem: vk.Semaphore = nil;
-    if (completion_sem != nil) { sem = completion_sem.semaphore; }
+    if (completion_sem != nil && completion_sem.timeline != 0) { sem = completion_sem.semaphore; }
     D.quarantine_alloc(dev, w, sem, completion_value);
 }
 
@@ -1900,19 +1929,19 @@ test interop__reclaim_quarantine_by_timeline_semaphore {
     ms.sem_counter = 4;
     if (reclaim_quarantine(?bd) != 0) { ret 5; }
 
-    # destroy_semaphore skips destroying a semaphore referenced by an active quarantine entry
-    var sem_copy: ExternalSemaphore = sem;
-    destroy_semaphore(?bd, ?sem_copy);
+    # single-owner destroy_semaphore keeps sem alive while referenced by active quarantine
+    destroy_semaphore(?bd, ?sem);
     if (ms.destroy_sem_calls != 0) { ret 6; }
 
+    # prove local unmapped fill completed before expecting immediate reclaim
+    if (!B.sync(?bd))              { ret 7; }
+    if (ms.destroy_sem_calls != 0) { ret 8; }
     ms.sem_counter = 5;
-    if (reclaim_quarantine(?bd) != 1) { ret 7; }
-
-    destroy_semaphore(?bd, ?sem);
-    if (ms.destroy_sem_calls != 1) { ret 8; }
+    if (reclaim_quarantine(?bd) != 1) { ret 9; }
+    if (ms.destroy_sem_calls != 1)    { ret 10; }
 
     bd.close(bd.context);
-    if (ms.destroy_dev_calls != 1 || ms.destroy_inst_calls != 1) { ret 9; }
+    if (ms.destroy_dev_calls != 1 || ms.destroy_inst_calls != 1) { ret 11; }
 }
 
 test interop__fallback_v12_barriers_and_external_quarantine {
@@ -1940,6 +1969,7 @@ test interop__fallback_v12_barriers_and_external_quarantine {
     if (!ext_buf.quarantined || ext_buf.alloc != nil) { ret 10; }
     ms.sem_counter = 2;
     if (reclaim_quarantine(?bd) != 0) { ret 11; }
+    if (!B.sync(?bd))                 { ret 14; }
     ms.sem_counter = 3;
     if (reclaim_quarantine(?bd) != 1) { ret 12; }
     destroy_semaphore(?bd, ?sem);
@@ -2227,4 +2257,152 @@ test interop__external_wait_retry_free_and_quarantine_close {
     if (ms.destroy_dev_calls != 1 || ms.destroy_inst_calls != 1) { ret 47; }
     # D.FRAMES frame pools/fences plus d.plan_pool descriptor pool created in planned()
     if (ms.destroy_pool_calls != D.FRAMES || ms.destroy_dpool_calls != D.FRAMES + 1 || ms.destroy_fence_calls != D.FRAMES) { ret 48; }
+}
+
+test interop__peer_complete_while_local_acquire_pending {
+    var bd: B.Device;
+    if (!open_mock(1, ?bd)) { ret 1; }
+    var ebuf: ExternalBuffer;
+    if (!alloc_exportable(?bd, 64, 0, 0, ?ebuf)) { ret 2; }
+    var sem: ExternalSemaphore;
+    if (!create_exportable_semaphore(?bd, 1, 0, ?sem))          { ret 3; }
+    if (!acquire_external_buffer(?bd, ?ebuf, 0, 0, ?sem, 5, 1)) { ret 4; }
+
+    val destroys_before: u32 = ms.destroy_buf_calls;
+    quarantine_external(?bd, ?ebuf, ?sem, 5);
+    ms.sem_counter     = 5;
+    ms.wait_fences_res = vk.TIMEOUT;
+    if (reclaim_quarantine(?bd) != 0)            { ret 5; }
+    if (ms.destroy_buf_calls != destroys_before) { ret 6; }
+
+    ms.wait_fences_res = vk.SUCCESS;
+    if (!B.sync(?bd))                                { ret 7; }
+    if (ms.destroy_buf_calls != destroys_before + 1) { ret 8; }
+    destroy_semaphore(?bd, ?sem);
+    bd.close(bd.context);
+    if (ms.destroy_dev_calls != 1) { ret 9; }
+}
+
+test interop__failed_acquire_does_not_wedge_close {
+    var bd: B.Device;
+    if (!open_mock(1, ?bd)) { ret 1; }
+    val dev:  *D.Device = D.resolve_device(?bd);
+    var ebuf: ExternalBuffer;
+    if (!alloc_exportable(?bd, 64, 0, 0, ?ebuf)) { ret 2; }
+    var sem: ExternalSemaphore;
+    if (!create_exportable_semaphore(?bd, 1, 0, ?sem)) { ret 3; }
+
+    ms.submit2_res = vk.ERROR_OUT_OF_DEVICE_MEMORY;
+    if (acquire_external_buffer(?bd, ?ebuf, 0, 0, ?sem, 1, 1)) { ret 4; }
+    if (B.sync(?bd) || !bd.pending)                            { ret 5; }
+    if (dev.frames[0].external_wait != 0)                      { ret 6; }
+
+    val idle_before: u32 = ms.wait_idle_calls;
+    destroy_semaphore(?bd, ?sem);
+    free_external_buffer(?bd, ?ebuf);
+    bd.close(bd.context);
+    if (ms.wait_idle_calls != idle_before + 1)                   { ret 7; }
+    if (ms.destroy_dev_calls != 1 || ms.destroy_inst_calls != 1) { ret 8; }
+}
+
+test interop__multipin_reverse_lifetime_and_binary_sem_quarantine {
+    # Case A: two read pins, one timeline-bounded and one indefinite
+    var bd1: B.Device;
+    if (!open_mock(1, ?bd1)) { ret 1; }
+    val dev1: *D.Device = D.resolve_device(?bd1);
+    var buf1: B.Buffer  = B.Buffer{device: ?bd1, dtype: B.DType.single{}, bytes: 64};
+    if (!bd1.allocate(bd1.context, ?dev1.allocator, ?buf1)) { ret 2; }
+    if (!B.sync(?bd1))                                      { ret 3; }
+    var sem1: ExternalSemaphore;
+    if (!create_exportable_semaphore(?bd1, 1, 0, ?sem1)) { ret 4; }
+
+    var p1: Pin;
+    var p2: Pin;
+    if (!pin_buffer(?bd1, ?buf1, Access.read{}, ?p1)) { ret 5; }
+    if (!pin_buffer(?bd1, ?buf1, Access.read{}, ?p2)) { ret 6; }
+    quarantine_pin(?bd1, ?p1, ?sem1, 5);
+    quarantine_pin(?bd1, ?p2, nil, 0);
+    ms.sem_counter = 5;
+    if (!B.sync(?bd1)) { ret 7; }
+    val d1_before: u32 = ms.destroy_buf_calls;
+    if (reclaim_quarantine(?bd1) != 0)     { ret 8; }
+    if (ms.destroy_buf_calls != d1_before) { ret 9; }
+    bd1.close(bd1.context);
+    if (ms.destroy_dev_calls != 0 || ms.destroy_inst_calls != 0) { ret 10; }
+
+    # Case B: reverse Pin.buffer lifetime does not clear pin.buffer when w.deferred_free != 0
+    var bd2: B.Device;
+    if (!open_mock(1, ?bd2)) { ret 20; }
+    var tape: T.Tape;
+    if (!T.init(?tape, 0) || !T.place(?tape, ?bd2)) { ret 21; }
+    var dims: [1]usize  = [1]usize{16};
+    val x:    *T.Tensor = T.blank_as(?tape, ?dims[0], 1, 0, B.DType.single{});
+    if (x == nil) { ret 22; }
+    val b2:   *B.Buffer     = x.store.buffer;
+    val w2:   *D.Allocation = b2.handle;
+    var pin2: Pin;
+    if (!pin_buffer(?bd2, b2, Access.read{}, ?pin2)) { ret 23; }
+    T.drop(x);
+    T.dnit(?tape);
+    if (w2.deferred_free == 0) { ret 24; }
+    var guard: B.Buffer = B.Buffer{handle: w2};
+    pin2.buffer = ?guard;
+    quarantine_pin(?bd2, ?pin2, nil, 0);
+    if (guard.handle != w2 || w2.quarantined == 0) { ret 25; }
+    bd2.close(bd2.context);
+    if (ms.destroy_dev_calls != 0) { ret 26; }
+
+    # Case C: binary semaphore passed to quarantine_pin fails closed to indefinite quarantine
+    var bd3: B.Device;
+    if (!open_mock(1, ?bd3)) { ret 30; }
+    val dev3: *D.Device = D.resolve_device(?bd3);
+    var buf3: B.Buffer  = B.Buffer{device: ?bd3, dtype: B.DType.single{}, bytes: 64};
+    if (!bd3.allocate(bd3.context, ?dev3.allocator, ?buf3)) { ret 31; }
+    if (!B.sync(?bd3))                                      { ret 32; }
+    var bsem: ExternalSemaphore;
+    if (!create_exportable_semaphore(?bd3, 0, 0, ?bsem)) { ret 33; }
+    var pin3: Pin;
+    if (!pin_buffer(?bd3, ?buf3, Access.read{}, ?pin3)) { ret 34; }
+    quarantine_pin(?bd3, ?pin3, ?bsem, 1);
+    ms.sem_counter = 10;
+    val d3_before: u32 = ms.destroy_buf_calls;
+    if (reclaim_quarantine(?bd3) != 0)     { ret 35; }
+    if (ms.destroy_buf_calls != d3_before) { ret 36; }
+    bd3.close(bd3.context);
+    if (ms.destroy_dev_calls != 0 || ms.destroy_inst_calls != 0) { ret 37; }
+}
+
+test interop__single_owner_sem_kept_for_quarantine_and_frame {
+    var bd: B.Device;
+    if (!open_mock(1, ?bd)) { ret 1; }
+    val dev:  *D.Device = D.resolve_device(?bd);
+    var buf:  B.Buffer  = B.Buffer{device: ?bd, dtype: B.DType.single{}, bytes: 64};
+    var qbuf: B.Buffer  = B.Buffer{device: ?bd, dtype: B.DType.single{}, bytes: 64};
+    if (!bd.allocate(bd.context, ?dev.allocator, ?buf))  { ret 2; }
+    if (!bd.allocate(bd.context, ?dev.allocator, ?qbuf)) { ret 3; }
+    if (!B.sync(?bd))                                    { ret 4; }
+
+    var sem: ExternalSemaphore;
+    if (!create_exportable_semaphore(?bd, 1, 0, ?sem))     { ret 5; }
+    if (!release_to_external(?bd, ?buf, 0, 0, ?sem, 5, 1)) { ret 6; }
+
+    var pin: Pin;
+    if (!pin_buffer(?bd, ?qbuf, Access.read{}, ?pin)) { ret 7; }
+    quarantine_pin(?bd, ?pin, ?sem, 5);
+
+    # single-owner destroy_semaphore keeps sem alive across both quarantine and pending frame
+    destroy_semaphore(?bd, ?sem);
+    if (ms.destroy_sem_calls != 0) { ret 8; }
+
+    ms.sem_counter = 5;
+    reclaim_quarantine(?bd);
+    if (ms.destroy_sem_calls != 0) { ret 9; }
+
+    if (!B.sync(?bd))              { ret 10; }
+    if (ms.destroy_sem_calls != 1) { ret 11; }
+
+    bd.release(bd.context, ?buf);
+    bd.close(bd.context);
+    if (ms.destroy_sem_calls != 1) { ret 12; }
+    if (ms.destroy_dev_calls != 1) { ret 13; }
 }

@@ -11,8 +11,11 @@ Uses types from [`smll_be_vk.cooperative`](cooperative.md).
 | Type | | |
 | :--- | :--- | :--- |
 | [`Interop`](#interop) | `rec` | external memory, semaphore, and device identity state captured at open |
+| [`QuarantineReq`](#quarantinereq) | `rec` | per-pin timeline semaphore requirement keeping a quarantined allocation alive |
 | [`Allocation`](#allocation) | `rec` | one buffer bound to a region of a block or to dedicated driver memory |
 | [`FrameFault`](#framefault) | `tag` | terminal or recoverable lifecycle fault recorded on a frame slot |
+| [`SemRecord`](#semrecord) | `rec` | device-owned semaphore tracking record allowing zero-alloc deferred destruction |
+| [`PipelineRecord`](#pipelinerecord) | `rec` | device-owned P2P pipeline handles retained until unproven submissions and recordings finish |
 | [`Frame`](#frame) | `rec` | one command buffer recorded while earlier ones execute, with its own descriptors and staging range |
 | [`Device`](#device) | `rec` | device state owned by an open Vulkan backend handle |
 | [`Config`](#config) | `rec` | options for Vulkan devices opened through a driver |
@@ -23,15 +26,22 @@ Uses types from [`smll_be_vk.cooperative`](cooperative.md).
 | :--- | :--- |
 | [`has_fault`](#has_fault) | whether the device has recorded a sticky or frame lifecycle fault |
 | [`mark_device_lost`](#mark_device_lost) | record sticky device loss after Vulkan returns ERROR_DEVICE_LOST |
+| [`record_allocator`](#record_allocator) | return the device-owned thread-safe allocator used for tracking records |
+| [`alloc_quarantine_req`](#alloc_quarantine_req) | allocate a zero-initialized QuarantineReq from the device record heap |
+| [`free_quarantine_req`](#free_quarantine_req) | release a QuarantineReq back to the device record heap |
+| [`alloc_sem_record`](#alloc_sem_record) | allocate a zero-initialized SemRecord from the device record heap |
+| [`free_sem_record`](#free_sem_record) | release a SemRecord back to the device record heap |
+| [`defer_sem_record`](#defer_sem_record) | link a SemRecord onto Device.retained_sems without allocating |
+| [`alloc_pipeline_record`](#alloc_pipeline_record) | allocate a zero-initialized PipelineRecord from the device record heap |
+| [`free_pipeline_record`](#free_pipeline_record) | destroy all Vulkan handles in r and release it back to the device record heap |
+| [`release_pipeline_record`](#release_pipeline_record) | destroy a P2P pipeline record immediately, or retain it while submissions or recordings remain active |
 | [`has_frame_sem`](#has_frame_sem) | whether any unproven frame submission still references sem |
-| [`is_retained_sem`](#is_retained_sem) | whether sem is already listed on Device.retained_sems |
-| [`retain_sem`](#retain_sem) | keep a semaphore handle alive until unproven submissions settle or close |
 | [`end_frame`](#end_frame) | end recording on f, marking the device and frame discarded on failure or prior device loss |
 | [`finish_submit`](#finish_submit) | finalize a frame after queue submission without retrying or advancing on error |
-| [`ensure_device_owned`](#ensure_device_owned) | move an unpinned allocation record into device-lifetime storage before pinning or quarantining |
 | [`has_quarantined_sem`](#has_quarantined_sem) | whether any unproven quarantined allocation still references sem |
+| [`quarantine_alloc_req`](#quarantine_alloc_req) | attach a preallocated per-pin timeline requirement and quarantine an allocation |
 | [`quarantine_alloc`](#quarantine_alloc) | move an allocation onto the device quarantine list |
-| [`reclaim_quarantine_dev`](#reclaim_quarantine_dev) | non-blocking poll of quarantined allocations, freeing only those proven complete by timeline counter |
+| [`reclaim_quarantine_dev`](#reclaim_quarantine_dev) | non-blocking poll of quarantined allocations, freeing only those proven complete by timeline counters |
 | [`resolve_device`](#resolve_device) | validate that d is an open Vulkan backend device and return its state |
 | [`driver`](#driver) | expose the Vulkan adapters accessible through the supplied loader |
 | [`configured`](#configured) | expose the Vulkan adapters accessible through the supplied options |
@@ -130,6 +140,24 @@ external memory, semaphore, and device identity state captured at open
 | `semaphore_tl_exportable` | `u1` | OPAQUE_FD export supported for timeline semaphores |
 | `semaphore_tl_importable` | `u1` | OPAQUE_FD import supported for timeline semaphores |
 
+### QuarantineReq
+
+```mach
+pub rec QuarantineReq {
+    sem:   vk.lib.vk.Semaphore;
+    value: u64;
+    next:  *QuarantineReq;
+}
+```
+
+per-pin timeline semaphore requirement keeping a quarantined allocation alive
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `sem` | `vk.lib.vk.Semaphore` | timeline semaphore handle proving peer completion |
+| `value` | `u64` | timeline counter value required before releasing this requirement |
+| `next` | `*QuarantineReq` | next requirement in Allocation.qreqs |
+
 ### Allocation
 
 ```mach
@@ -149,8 +177,10 @@ pub rec Allocation {
     write_pins:       u32;
     deferred_free:    u1;
     quarantined:      u1;
+    indefinite:       u1;
     completion_sem:   vk.lib.vk.Semaphore;
     completion_value: u64;
+    qreqs:            *QuarantineReq;
     qnext:            *Allocation;
 }
 ```
@@ -174,8 +204,10 @@ one buffer bound to a region of a block or to dedicated driver memory
 | `write_pins` | `u32` | active write-pin count preventing concurrent local reads |
 | `deferred_free` | `u1` | nonzero when release detached a pinned or quarantined buffer |
 | `quarantined` | `u1` | nonzero when isolated on Device.quarantine after timeout |
+| `indefinite` | `u1` | nonzero when quarantined without a complete timeline proof |
 | `completion_sem` | `vk.lib.vk.Semaphore` | optional timeline semaphore proving peer completion, nil if unproven |
 | `completion_value` | `u64` | timeline value that proves completion_sem finished |
+| `qreqs` | `*QuarantineReq` | per-pin timeline semaphore requirements that must all complete |
 | `qnext` | `*Allocation` | next quarantined allocation in Device.quarantine |
 
 ### FrameFault
@@ -199,6 +231,46 @@ terminal or recoverable lifecycle fault recorded on a frame slot
 | `submit_failed` |  | submission returned an error; execution status is unproven |
 | `wait_failed` |  | waiting on the submitted fence failed; execution status is unproven |
 | `reset_failed` |  | fence signaled complete, but resetting the fence failed |
+
+### SemRecord
+
+```mach
+pub rec SemRecord {
+    semaphore: vk.lib.vk.Semaphore;
+    deferred:  u1;
+    next:      *SemRecord;
+}
+```
+
+device-owned semaphore tracking record allowing zero-alloc deferred destruction
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `semaphore` | `vk.lib.vk.Semaphore` | Vulkan semaphore handle owned by this record |
+| `deferred` | `u1` | nonzero once linked onto Device.retained_sems |
+| `next` | `*SemRecord` | next retained semaphore record in Device.retained_sems |
+
+### PipelineRecord
+
+```mach
+pub rec PipelineRecord {
+    set_layout: vk.lib.vk.DescriptorSetLayout;
+    layout:     vk.lib.vk.PipelineLayout;
+    pipeline:   vk.lib.vk.Pipeline;
+    pool:       vk.lib.vk.DescriptorPool;
+    next:       *PipelineRecord;
+}
+```
+
+device-owned P2P pipeline handles retained until unproven submissions and recordings finish
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `set_layout` | `vk.lib.vk.DescriptorSetLayout` | descriptor set 0 layout |
+| `layout` | `vk.lib.vk.PipelineLayout` | pipeline layout |
+| `pipeline` | `vk.lib.vk.Pipeline` | compute pipeline handle |
+| `pool` | `vk.lib.vk.DescriptorPool` | descriptor pool handle |
+| `next` | `*PipelineRecord` | next retained pipeline record in Device.retained_pipelines |
 
 ### Frame
 
@@ -319,8 +391,10 @@ pub rec Device {
     device_lost:          u1;
     retained:             *Allocation;
     retained_kernels:     *CustomKernel;
-    retained_sems:        *RetainedSem;
-    untracked_inflight:   u1;
+    retained_pipelines:   *PipelineRecord;
+    retained_sems:        *SemRecord;
+    rec_heap:             *std.allocator.heap.Heap;
+    rec_alloc:            std.allocator.Allocator;
 }
 ```
 
@@ -385,8 +459,10 @@ device state owned by an open Vulkan backend handle
 | `device_lost` | `u1` | sticky flag set when Vulkan reported ERROR_DEVICE_LOST |
 | `retained` | `*Allocation` | allocations held until unproven submissions settle or close |
 | `retained_kernels` | `*CustomKernel` | custom kernels held until unproven submissions settle or close |
-| `retained_sems` | `*RetainedSem` | semaphores held until unproven submissions settle or close |
-| `untracked_inflight` | `u1` | sticky flag set when retention failed due to allocator OOM |
+| `retained_pipelines` | `*PipelineRecord` | P2P pipelines held until unproven submissions settle or close |
+| `retained_sems` | `*SemRecord` | semaphores held until unproven submissions settle or close |
+| `rec_heap` | `*std.allocator.heap.Heap` | device-owned thread-safe slab heap for tracking records |
+| `rec_alloc` | `std.allocator.Allocator` | allocator interface backed by rec_heap |
 
 ### Config
 
@@ -535,6 +611,123 @@ record sticky device loss after Vulkan returns ERROR_DEVICE_LOST
 | :--- | :--- |
 | `d` | open Vulkan device, or nil |
 
+### record_allocator
+
+```mach
+pub fun record_allocator(d: *Device) *std.allocator.Allocator
+```
+
+return the device-owned thread-safe allocator used for tracking records
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| **returns** | pointer to Device.rec_alloc when initialized, or Device.allocator as fallback |
+
+### alloc_quarantine_req
+
+```mach
+pub fun alloc_quarantine_req(d: *Device) *QuarantineReq
+```
+
+allocate a zero-initialized QuarantineReq from the device record heap
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| **returns** | new QuarantineReq pointer, or nil on error |
+
+### free_quarantine_req
+
+```mach
+pub fun free_quarantine_req(d: *Device, req: *QuarantineReq)
+```
+
+release a QuarantineReq back to the device record heap
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| `req` | requirement node to free, ignored when nil |
+
+### alloc_sem_record
+
+```mach
+pub fun alloc_sem_record(d: *Device) *SemRecord
+```
+
+allocate a zero-initialized SemRecord from the device record heap
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| **returns** | new SemRecord pointer, or nil on error |
+
+### free_sem_record
+
+```mach
+pub fun free_sem_record(d: *Device, r: *SemRecord)
+```
+
+release a SemRecord back to the device record heap
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| `r` | semaphore record to free, ignored when nil |
+
+### defer_sem_record
+
+```mach
+pub fun defer_sem_record(d: *Device, r: *SemRecord)
+```
+
+link a SemRecord onto Device.retained_sems without allocating
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| `r` | semaphore record to defer until unproven references clear |
+
+### alloc_pipeline_record
+
+```mach
+pub fun alloc_pipeline_record(d: *Device) *PipelineRecord
+```
+
+allocate a zero-initialized PipelineRecord from the device record heap
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| **returns** | new PipelineRecord pointer, or nil on error |
+
+### free_pipeline_record
+
+```mach
+pub fun free_pipeline_record(d: *Device, r: *PipelineRecord)
+```
+
+destroy all Vulkan handles in r and release it back to the device record heap
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| `r` | pipeline record to destroy and free, ignored when nil |
+
+### release_pipeline_record
+
+```mach
+pub fun release_pipeline_record(d: *Device, r: *PipelineRecord)
+```
+
+destroy a P2P pipeline record immediately, or retain it while submissions or recordings remain active
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| `r` | initialized pipeline record to release |
+
 ### has_frame_sem
 
 ```mach
@@ -548,33 +741,6 @@ whether any unproven frame submission still references sem
 | `d` | open Vulkan device |
 | `sem` | semaphore handle to test |
 | **returns** | one when sem must remain alive for frame tracking |
-
-### is_retained_sem
-
-```mach
-pub fun is_retained_sem(d: *Device, sem: vk.lib.vk.Semaphore) u1
-```
-
-whether sem is already listed on Device.retained_sems
-
-| Parameter | |
-| :--- | :--- |
-| `d` | open Vulkan device |
-| `sem` | semaphore handle to test |
-| **returns** | one when sem is already retained |
-
-### retain_sem
-
-```mach
-pub fun retain_sem(d: *Device, sem: vk.lib.vk.Semaphore)
-```
-
-keep a semaphore handle alive until unproven submissions settle or close
-
-| Parameter | |
-| :--- | :--- |
-| `d` | open Vulkan device |
-| `sem` | semaphore handle to retain |
 
 ### end_frame
 
@@ -607,20 +773,6 @@ finalize a frame after queue submission without retrying or advancing on error
 | `handoff_sem` | external semaphore referenced by the submission, or nil |
 | **returns** | one when submission succeeded, zero otherwise |
 
-### ensure_device_owned
-
-```mach
-pub fun ensure_device_owned(d: *Device, buffer: *smll.backend.Buffer) *Allocation
-```
-
-move an unpinned allocation record into device-lifetime storage before pinning or quarantining
-
-| Parameter | |
-| :--- | :--- |
-| `d` | open Vulkan device |
-| `buffer` | backend buffer holding the allocation record |
-| **returns** | device-owned or already-pinned allocation record, or nil on error |
-
 ### has_quarantined_sem
 
 ```mach
@@ -634,6 +786,22 @@ whether any unproven quarantined allocation still references sem
 | `d` | open Vulkan device |
 | `sem` | semaphore handle to test |
 | **returns** | one when sem must remain alive for quarantine tracking |
+
+### quarantine_alloc_req
+
+```mach
+pub fun quarantine_alloc_req(d: *Device, w: *Allocation, req: *QuarantineReq, sem: vk.lib.vk.Semaphore, value: u64)
+```
+
+attach a preallocated per-pin timeline requirement and quarantine an allocation
+
+| Parameter | |
+| :--- | :--- |
+| `d` | open Vulkan device |
+| `w` | allocation to quarantine |
+| `req` | preallocated QuarantineReq node from alloc_quarantine_req, or nil |
+| `sem` | timeline semaphore proving completion, or nil for indefinite quarantine |
+| `value` | timeline counter value proving completion |
 
 ### quarantine_alloc
 
@@ -656,7 +824,7 @@ move an allocation onto the device quarantine list
 pub fun reclaim_quarantine_dev(d: *Device) usize
 ```
 
-non-blocking poll of quarantined allocations, freeing only those proven complete by timeline counter
+non-blocking poll of quarantined allocations, freeing only those proven complete by timeline counters
 
 | Parameter | |
 | :--- | :--- |

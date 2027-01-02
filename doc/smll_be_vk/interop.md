@@ -175,6 +175,7 @@ pub rec ExternalSemaphore {
     timeline:   u1;
     exportable: u1;
     imported:   u1;
+    record:     *smll_be_vk.device.SemRecord;
 }
 ```
 
@@ -186,6 +187,7 @@ exportable or imported binary or timeline semaphore handle
 | `timeline` | `u1` | nonzero for timeline semaphores, zero for binary semaphores |
 | `exportable` | `u1` | nonzero when created with OPAQUE_FD export info |
 | `imported` | `u1` | nonzero when imported from an external opaque FD |
+| `record` | `*smll_be_vk.device.SemRecord` | device-owned tracking record enabling zero-alloc deferred destruction |
 
 ### Pin
 
@@ -194,6 +196,7 @@ pub rec Pin {
     buffer: *smll.backend.Buffer;
     alloc:  *smll_be_vk.device.Allocation;
     access: Access;
+    req:    *smll_be_vk.device.QuarantineReq;
     active: u1;
 }
 ```
@@ -205,6 +208,7 @@ active pin holding a backend buffer allocation alive across external handoff
 | `buffer` | `*smll.backend.Buffer` | backend buffer handle observed when the pin was acquired |
 | `alloc` | `*smll_be_vk.device.Allocation` | device-owned allocation kept alive until unpinned or reclaimed |
 | `access` | `Access` | read or write access mode enforced by the pin |
+| `req` | `*smll_be_vk.device.QuarantineReq` | preallocated per-pin timeline quarantine requirement node |
 | `active` | `u1` | nonzero while this pin has not been unpinned or quarantined |
 
 ## Functions

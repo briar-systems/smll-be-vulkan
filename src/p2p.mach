@@ -3457,20 +3457,25 @@ test p2p_fabric__host_staged_collectives_and_p2p {
 # mock-Vulkan test verifying FD export/import, Mode.peer_gpu activation, handoffs, and timeout quarantine
 #[testing]
 rec P2PMock {
-    device_id:     u8;
-    driver_id:     u8;
-    next_handle:   usize;
-    next_buf:      usize;
-    next_mem:      usize;
-    next_sem:      usize;
-    export_mem:    u32;
-    import_mem:    u32;
-    export_sem:    u32;
-    import_sem:    u32;
-    release_bar:   u32;
-    acquire_bar:   u32;
-    timeout_waits: u1;
-    destroy_devs:  u32;
+    device_id:                 u8;
+    driver_id:                 u8;
+    next_handle:               usize;
+    next_buf:                  usize;
+    next_mem:                  usize;
+    next_sem:                  usize;
+    export_mem:                u32;
+    import_mem:                u32;
+    export_sem:                u32;
+    import_sem:                u32;
+    release_bar:               u32;
+    acquire_bar:               u32;
+    timeout_waits:             u1;
+    destroy_devs:              u32;
+    wait_fences_res:           i32;
+    destroy_pipe_calls:        u32;
+    destroy_dpool_calls:       u32;
+    destroy_pipe_layout_calls: u32;
+    destroy_set_layout_calls:  u32;
 }
 
 #[testing]
@@ -3752,6 +3757,36 @@ fun pm_barrier2(cmd: vk.CommandBuffer, dep: *vk.DependencyInfo) {
 
 #[testing]
 #[convention("platform")]
+fun pm_wait_fences(dev: vk.Device, count: u32, fences: *vk.Fence, wait_all: u32, timeout: u64) i32 {
+    ret pm.wait_fences_res;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_destroy_pipe(dev: vk.Device, pipe: vk.Pipeline, a: *vk.AllocationCallbacks) {
+    pm.destroy_pipe_calls = pm.destroy_pipe_calls + 1;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_destroy_dpool(dev: vk.Device, pool: vk.DescriptorPool, a: *vk.AllocationCallbacks) {
+    pm.destroy_dpool_calls = pm.destroy_dpool_calls + 1;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_destroy_pipe_layout(dev: vk.Device, layout: vk.PipelineLayout, a: *vk.AllocationCallbacks) {
+    pm.destroy_pipe_layout_calls = pm.destroy_pipe_layout_calls + 1;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_destroy_set_layout(dev: vk.Device, layout: vk.DescriptorSetLayout, a: *vk.AllocationCallbacks) {
+    pm.destroy_set_layout_calls = pm.destroy_set_layout_calls + 1;
+}
+
+#[testing]
+#[convention("platform")]
 fun pm_gdpa(dev: vk.Device, name: *u8) vk.VoidFunction {
     if (pm_eq(name, "vkGetDeviceQueue"))              { ret pm_get_queue:~vk.VoidFunction; }
     if (pm_eq(name, "vkCreateCommandPool"))           { ret pm_ok_handle:~vk.VoidFunction; }
@@ -3759,24 +3794,24 @@ fun pm_gdpa(dev: vk.Device, name: *u8) vk.VoidFunction {
     if (pm_eq(name, "vkResetCommandPool"))            { ret pm_ok_void:~vk.VoidFunction; }
     if (pm_eq(name, "vkAllocateCommandBuffers"))      { ret pm_ok_alloc:~vk.VoidFunction; }
     if (pm_eq(name, "vkCreateDescriptorSetLayout"))   { ret pm_ok_handle:~vk.VoidFunction; }
-    if (pm_eq(name, "vkDestroyDescriptorSetLayout"))  { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyDescriptorSetLayout"))  { ret pm_destroy_set_layout:~vk.VoidFunction; }
     if (pm_eq(name, "vkCreatePipelineLayout"))        { ret pm_ok_handle:~vk.VoidFunction; }
-    if (pm_eq(name, "vkDestroyPipelineLayout"))       { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyPipelineLayout"))       { ret pm_destroy_pipe_layout:~vk.VoidFunction; }
     if (pm_eq(name, "vkCreateShaderModule"))          { ret pm_ok_handle:~vk.VoidFunction; }
     if (pm_eq(name, "vkDestroyShaderModule"))         { ret pm_noop_destroy:~vk.VoidFunction; }
     if (pm_eq(name, "vkCreatePipelineCache"))         { ret pm_ok_handle:~vk.VoidFunction; }
     if (pm_eq(name, "vkDestroyPipelineCache"))        { ret pm_noop_destroy:~vk.VoidFunction; }
     if (pm_eq(name, "vkGetPipelineCacheData"))        { ret pm_ok_void:~vk.VoidFunction; }
     if (pm_eq(name, "vkCreateComputePipelines"))      { ret pm_ok_pipes:~vk.VoidFunction; }
-    if (pm_eq(name, "vkDestroyPipeline"))             { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyPipeline"))             { ret pm_destroy_pipe:~vk.VoidFunction; }
     if (pm_eq(name, "vkCreateDescriptorPool"))        { ret pm_ok_handle:~vk.VoidFunction; }
-    if (pm_eq(name, "vkDestroyDescriptorPool"))       { ret pm_noop_destroy:~vk.VoidFunction; }
+    if (pm_eq(name, "vkDestroyDescriptorPool"))       { ret pm_destroy_dpool:~vk.VoidFunction; }
     if (pm_eq(name, "vkResetDescriptorPool"))         { ret pm_ok_void:~vk.VoidFunction; }
     if (pm_eq(name, "vkAllocateDescriptorSets"))      { ret pm_ok_alloc:~vk.VoidFunction; }
     if (pm_eq(name, "vkUpdateDescriptorSets"))        { ret pm_noop:~vk.VoidFunction; }
     if (pm_eq(name, "vkCreateFence"))                 { ret pm_ok_handle:~vk.VoidFunction; }
     if (pm_eq(name, "vkDestroyFence"))                { ret pm_noop_destroy:~vk.VoidFunction; }
-    if (pm_eq(name, "vkWaitForFences"))               { ret pm_ok_void:~vk.VoidFunction; }
+    if (pm_eq(name, "vkWaitForFences"))               { ret pm_wait_fences:~vk.VoidFunction; }
     if (pm_eq(name, "vkResetFences"))                 { ret pm_ok_void:~vk.VoidFunction; }
     if (pm_eq(name, "vkDeviceWaitIdle"))              { ret pm_ok_void:~vk.VoidFunction; }
     if (pm_eq(name, "vkDestroyDevice"))               { ret pm_destroy_dev:~vk.VoidFunction; }
@@ -3957,4 +3992,90 @@ test p2p_fabric__mock_peer_gpu_and_timeout_quarantine {
     # unproven quarantined comm buffers keep mock devices alive
     if (pm.destroy_devs != 0) { ret 16; }
     ret 0;
+}
+
+test p2p_fabric__pipeline_retained_on_wait_failure {
+    pm = P2PMock{device_id: 1, driver_id: 2};
+    var cfg: Dev.Config = Dev.Config{loader: pm_gipa:~vk.GetInstanceProcAddr, exportable: 1};
+    val drv: B.Driver   = Dev.configured(?cfg);
+    var d0:  B.Device;
+    var d1:  B.Device;
+    if (!drv.open(drv.context, 0, ?d0) || !drv.open(drv.context, 0, ?d1)) { ret 1; }
+
+    var t:     testing.Testing;
+    val began: err[A.Error] = testing.init(?t);
+    if (sel began.err) { ret 2; }
+    fin { testing.dnit(?t); }
+
+    var f:      Fabric;
+    val e_init: D.Error = init_with_chunk(?f, testing.allocator_of(?t), 2, 256);
+    if (!sel e_init.ok) { ret 3; }
+    var g0:  D.Group;
+    var g1:  D.Group;
+    val ej0: D.Error = join(?f, ?g0, 0, ?d0, 500);
+    val ej1: D.Error = join(?f, ?g1, 1, ?d1, 500);
+    if (!sel ej0.ok || !sel ej1.ok) { ret 4; }
+
+    var t0: T.Tape;
+    var t1: T.Tape;
+    if (!T.init(?t0, 0) || !T.place(?t0, ?d0)) { ret 5; }
+    if (!T.init(?t1, 0) || !T.place(?t1, ?d1)) { ret 6; }
+    var dims4: [1]usize  = [1]usize{4};
+    val s0:    *T.Tensor = T.blank_as(?t0, ?dims4[0], 1, 0, B.DType.single{});
+    val s1:    *T.Tensor = T.blank_as(?t1, ?dims4[0], 1, 0, B.DType.single{});
+    val o0:    *T.Tensor = T.blank_as(?t0, ?dims4[0], 1, 0, B.DType.single{});
+    val o1:    *T.Tensor = T.blank_as(?t1, ?dims4[0], 1, 0, B.DType.single{});
+    if (s0 == nil || s1 == nil || o0 == nil || o1 == nil) { ret 7; }
+
+    var c0:  FallbackCtx      = FallbackCtx{f: ?f, g: ?g0, src: s0, dst: o0, op: 0};
+    var c1:  FallbackCtx      = FallbackCtx{f: ?f, g: ?g1, src: s1, dst: o1, op: 0};
+    var th1: thread.Thread;
+    val sp1: thread.Operation = thread.spawn_with(fallback_worker, (?c1)::*u8, ?th1);
+    if (sel sp1.err) { ret 8; }
+    fallback_worker((?c0)::*u8);
+    thread.join(?th1);
+    if (!sel c0.err_o.ok || !sel c1.err_o.ok) { ret 9; }
+
+    val dev0: *Dev.Device = Dev.resolve_device(?d0);
+    if (dev0 == nil || f.ranks[0].gpu.pipe.ready == 0) { ret 10; }
+    dev0.frames[0].pending = 1;
+    d0.pending             = 1;
+
+    val pipes_before:   u32 = pm.destroy_pipe_calls;
+    val dpools_before:  u32 = pm.destroy_dpool_calls;
+    val playout_before: u32 = pm.destroy_pipe_layout_calls;
+    val slayout_before: u32 = pm.destroy_set_layout_calls;
+    pm.wait_fences_res = vk.ERROR_OUT_OF_HOST_MEMORY;
+    fabric_leave(?f, ?g0);
+    if (pm.destroy_pipe_calls != pipes_before)          { ret 11; }
+    if (pm.destroy_dpool_calls != dpools_before)        { ret 12; }
+    if (pm.destroy_pipe_layout_calls != playout_before) { ret 13; }
+    if (pm.destroy_set_layout_calls != slayout_before)  { ret 14; }
+
+    # once wait succeeds, B.sync drains the retained pipeline exactly once and d0.close does not double-destroy
+    pm.wait_fences_res = vk.SUCCESS;
+    if (!B.sync(?d0))                                       { ret 15; }
+    if (pm.destroy_pipe_calls != pipes_before + 1)          { ret 16; }
+    if (pm.destroy_dpool_calls != dpools_before + 1)        { ret 17; }
+    if (pm.destroy_pipe_layout_calls != playout_before + 1) { ret 18; }
+    if (pm.destroy_set_layout_calls != slayout_before + 1)  { ret 19; }
+
+    val dev_playouts: u32 = (dev0.layout != nil)::u32 + (dev0.adam_layout != nil)::u32 +
+        (dev0.sdpa_layout != nil)::u32 + (dev0.sdpa_grad_layout != nil)::u32;
+    val dev_slayouts: u32 = (dev0.set_layout != nil)::u32 + (dev0.plan_layout != nil)::u32 +
+        (dev0.adam_set_layout != nil)::u32 + (dev0.sdpa_set_layout != nil)::u32 +
+        (dev0.sdpa_grad_set_layout != nil)::u32;
+    T.dnit(?t0);
+    d0.close(d0.context);
+    if (pm.destroy_pipe_calls != pipes_before + 1)                         { ret 20; }
+    if (pm.destroy_pipe_layout_calls != playout_before + 1 + dev_playouts) { ret 21; }
+    if (pm.destroy_set_layout_calls != slayout_before + 1 + dev_slayouts)  { ret 22; }
+    if (pm.destroy_devs != 1)                                              { ret 23; }
+
+    T.dnit(?t1);
+    D.dnit(?g0);
+    D.dnit(?g1);
+    close(?f);
+    d1.close(d1.context);
+    if (pm.destroy_devs != 2) { ret 24; }
 }
