@@ -15,7 +15,7 @@ Uses types from [`smll_be_vk.cooperative`](cooperative.md).
 | [`Allocation`](#allocation) | `rec` | one buffer bound to a region of a block or to dedicated driver memory |
 | [`FrameFault`](#framefault) | `tag` | terminal or recoverable lifecycle fault recorded on a frame slot |
 | [`SemRecord`](#semrecord) | `rec` | device-owned semaphore tracking record allowing zero-alloc deferred destruction |
-| [`PipelineRecord`](#pipelinerecord) | `rec` | device-owned P2P pipeline handles retained until unproven submissions and recordings finish |
+| [`PipelineRecord`](#pipelinerecord) | `rec` | device-owned P2P pipeline handles retained with generation-bounded retirement until safe to destroy |
 | [`Frame`](#frame) | `rec` | one command buffer recorded while earlier ones execute, with its own descriptors and staging range |
 | [`Device`](#device) | `rec` | device state owned by an open Vulkan backend handle |
 | [`Config`](#config) | `rec` | options for Vulkan devices opened through a driver |
@@ -35,7 +35,7 @@ Uses types from [`smll_be_vk.cooperative`](cooperative.md).
 | [`defer_sem_record`](#defer_sem_record) | link a SemRecord onto Device.retained_sems without allocating |
 | [`alloc_pipeline_record`](#alloc_pipeline_record) | allocate a zero-initialized PipelineRecord from the device record heap |
 | [`free_pipeline_record`](#free_pipeline_record) | destroy all Vulkan handles in r and release it back to the device record heap |
-| [`release_pipeline_record`](#release_pipeline_record) | poll completed frames and destroy a P2P pipeline record immediately, or retain it while submissions or recordings remain active |
+| [`release_pipeline_record`](#release_pipeline_record) | poll completed frames and destroy a P2P pipeline record immediately, or retain it tagged with the current frame generation |
 | [`has_frame_sem`](#has_frame_sem) | whether any unproven frame submission still references sem |
 | [`end_frame`](#end_frame) | end recording on f, marking the device and frame discarded on failure or prior device loss |
 | [`finish_submit`](#finish_submit) | finalize a frame after queue submission without retrying or advancing on error |
@@ -53,7 +53,7 @@ Uses types from [`smll_be_vk.cooperative`](cooperative.md).
 | [`words`](#words) | shader words covering a byte count, at least one so every buffer can be bound |
 | [`create_dedicated`](#create_dedicated) | allocate a dedicated buffer and VkDeviceMemory, bypassing the shared 64 MiB block pool |
 | [`free_allocation`](#free_allocation) | destroy a buffer and its backing memory without touching any block pool if dedicated |
-| [`release_alloc`](#release_alloc) | poll completed frames and release an unpinned, unquarantined allocation back to its owner, or retain it without blocking while unproven submissions or recordings remain active |
+| [`release_alloc`](#release_alloc) | poll completed frames and release an unpinned, unquarantined allocation back to its owner, or retain it without blocking tagged with the current frame generation |
 | [`order_frame`](#order_frame) | order the next command of a frame, reading a, b and w and writing y, after every earlier access it conflicts with |
 | [`invalidate_bindings`](#invalidate_bindings) | clear cached pipeline and descriptor bindings so the next backend dispatch rebinds cleanly |
 | [`begin_frame`](#begin_frame) | start recording into the current frame, first waiting for its previous submission |
@@ -184,6 +184,7 @@ pub rec Allocation {
     completion_value: u64;
     qreqs:            *QuarantineReq;
     qnext:            *Allocation;
+    retire_gen:       u64;
 }
 ```
 
@@ -212,6 +213,7 @@ one buffer bound to a region of a block or to dedicated driver memory
 | `completion_value` | `u64` | timeline value that proves completion_sem finished |
 | `qreqs` | `*QuarantineReq` | per-pin timeline semaphore requirements that must all complete |
 | `qnext` | `*Allocation` | next quarantined allocation in Device.quarantine |
+| `retire_gen` | `u64` | last frame generation that may still reference this retained allocation |
 
 ### FrameFault
 
@@ -262,10 +264,11 @@ pub rec PipelineRecord {
     pipeline:   vk.lib.vk.Pipeline;
     pool:       vk.lib.vk.DescriptorPool;
     next:       *PipelineRecord;
+    retire_gen: u64;
 }
 ```
 
-device-owned P2P pipeline handles retained until unproven submissions and recordings finish
+device-owned P2P pipeline handles retained with generation-bounded retirement until safe to destroy
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -274,6 +277,7 @@ device-owned P2P pipeline handles retained until unproven submissions and record
 | `pipeline` | `vk.lib.vk.Pipeline` | compute pipeline handle |
 | `pool` | `vk.lib.vk.DescriptorPool` | descriptor pool handle |
 | `next` | `*PipelineRecord` | next retained pipeline record in Device.retained_pipelines |
+| `retire_gen` | `u64` | last frame generation that may still reference this retained pipeline |
 
 ### Frame
 
@@ -302,6 +306,7 @@ pub rec Frame {
     query_pairs:   u32;
     fresh_group:   u1;
     query_slots:   [QUERY_PAIRS]QuerySlot;
+    gen:           u64;
 }
 ```
 
@@ -332,6 +337,7 @@ one command buffer recorded while earlier ones execute, with its own descriptors
 | `query_pairs` | `u32` | query pairs recorded in query_slots |
 | `fresh_group` | `u1` | whether the next timed op starts a new barrier-ordered group |
 | `query_slots` | `[QUERY_PAIRS]QuerySlot` | metadata for each recorded timestamp pair |
+| `gen` | `u64` | monotonic frame generation assigned when recording begins |
 
 ### Device
 
@@ -398,6 +404,7 @@ pub rec Device {
     retained_sems:        *SemRecord;
     rec_heap:             *std.allocator.heap.Heap;
     rec_alloc:            std.allocator.Allocator;
+    gen:                  u64;
 }
 ```
 
@@ -460,12 +467,13 @@ device state owned by an open Vulkan backend handle
 | `discarded` | `u1` | sticky flag set when command buffer recording was discarded |
 | `submit_failed` | `u1` | sticky flag set when a queue submit failed with unproven status |
 | `device_lost` | `u1` | sticky flag set when Vulkan reported ERROR_DEVICE_LOST |
-| `retained` | `*Allocation` | allocations held until unproven submissions settle or close |
-| `retained_kernels` | `*CustomKernel` | custom kernels held until unproven submissions settle or close |
-| `retained_pipelines` | `*PipelineRecord` | P2P pipelines held until unproven submissions settle or close |
+| `retained` | `*Allocation` | allocations held for generation-bounded draining until their tagged generation completes or close |
+| `retained_kernels` | `*CustomKernel` | custom kernels held for generation-bounded draining until their tagged generation completes or close |
+| `retained_pipelines` | `*PipelineRecord` | P2P pipelines held for generation-bounded draining until their tagged generation completes or close |
 | `retained_sems` | `*SemRecord` | semaphores held until unproven submissions settle or close |
 | `rec_heap` | `*std.allocator.heap.Heap` | device-owned thread-safe slab heap for tracking records |
 | `rec_alloc` | `std.allocator.Allocator` | allocator interface backed by rec_heap |
+| `gen` | `u64` | monotonic frame generation counter incremented on each frame begin |
 
 ### Config
 
@@ -737,7 +745,7 @@ destroy all Vulkan handles in r and release it back to the device record heap
 pub fun release_pipeline_record(d: *Device, r: *PipelineRecord)
 ```
 
-poll completed frames and destroy a P2P pipeline record immediately, or retain it while submissions or recordings remain active
+poll completed frames and destroy a P2P pipeline record immediately, or retain it tagged with the current frame generation
 
 | Parameter | |
 | :--- | :--- |
@@ -1006,7 +1014,7 @@ pub fun release_alloc(d: *Device, w: *Allocation)
 ```
 
 poll completed frames and release an unpinned, unquarantined allocation back to its owner,
-or retain it without blocking while unproven submissions or recordings remain active
+or retain it without blocking tagged with the current frame generation
 
 | Parameter | |
 | :--- | :--- |

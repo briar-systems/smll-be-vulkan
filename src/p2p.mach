@@ -3472,6 +3472,8 @@ rec P2PMock {
     timeout_waits:             u1;
     destroy_devs:              u32;
     wait_fences_res:           i32;
+    submit_res:                i32;
+    forever_wait_calls:        u32;
     destroy_pipe_calls:        u32;
     destroy_dpool_calls:       u32;
     destroy_pipe_layout_calls: u32;
@@ -3758,7 +3760,16 @@ fun pm_barrier2(cmd: vk.CommandBuffer, dep: *vk.DependencyInfo) {
 #[testing]
 #[convention("platform")]
 fun pm_wait_fences(dev: vk.Device, count: u32, fences: *vk.Fence, wait_all: u32, timeout: u64) i32 {
+    if (timeout != 0) {
+        pm.forever_wait_calls = pm.forever_wait_calls + 1;
+    }
     ret pm.wait_fences_res;
+}
+
+#[testing]
+#[convention("platform")]
+fun pm_queue_submit(q: vk.Queue, count: u32, info: *vk.SubmitInfo, fence: vk.Fence) i32 {
+    ret pm.submit_res;
 }
 
 #[testing]
@@ -3838,7 +3849,7 @@ fun pm_gdpa(dev: vk.Device, name: *u8) vk.VoidFunction {
     if (pm_eq(name, "vkCmdResetQueryPool"))           { ret pm_noop:~vk.VoidFunction; }
     if (pm_eq(name, "vkCmdWriteTimestamp"))           { ret pm_noop:~vk.VoidFunction; }
     if (pm_eq(name, "vkGetQueryPoolResults"))         { ret pm_ok_void:~vk.VoidFunction; }
-    if (pm_eq(name, "vkQueueSubmit"))                 { ret pm_ok_void:~vk.VoidFunction; }
+    if (pm_eq(name, "vkQueueSubmit"))                 { ret pm_queue_submit:~vk.VoidFunction; }
     if (pm_eq(name, "vkQueueSubmit2"))                { ret pm_ok_void:~vk.VoidFunction; }
     if (pm_eq(name, "vkCreateSemaphore"))             { ret pm_create_sem:~vk.VoidFunction; }
     if (pm_eq(name, "vkDestroySemaphore"))            { ret pm_noop_destroy:~vk.VoidFunction; }
@@ -4078,4 +4089,102 @@ test p2p_fabric__pipeline_retained_on_wait_failure {
     close(?f);
     d1.close(d1.context);
     if (pm.destroy_devs != 2) { ret 24; }
+}
+
+test p2p_fabric__pipeline_bounded_retention_across_wraps {
+    # Arm 1: 8-iteration continuous recording across 3-frame wraps bounds retained P2P pipelines
+    pm = P2PMock{device_id: 1, driver_id: 2};
+    var cfg: Dev.Config = Dev.Config{loader: pm_gipa:~vk.GetInstanceProcAddr, exportable: 1};
+    val drv: B.Driver   = Dev.configured(?cfg);
+    var bd:  B.Device;
+    if (!drv.open(drv.context, 0, ?bd)) { ret 1; }
+    val dev: *Dev.Device = Dev.resolve_device(?bd);
+    if (dev == nil) { ret 2; }
+
+    var t:     testing.Testing;
+    val began: err[A.Error] = testing.init(?t);
+    if (sel began.err) { ret 3; }
+    fin { testing.dnit(?t); }
+    val alloc: *A.Allocator = testing.allocator_of(?t);
+
+    var peer_buf: I.ExternalBuffer;
+    var acc_buf:  I.ExternalBuffer;
+    var out_buf:  I.ExternalBuffer;
+    if (!I.alloc_exportable(?bd, 64, 0, 0, ?peer_buf)) { ret 4; }
+    if (!I.alloc_exportable(?bd, 64, 0, 0, ?acc_buf))  { ret 5; }
+    if (!I.alloc_exportable(?bd, 64, 0, 0, ?out_buf))  { ret 6; }
+
+    var push: PP.Push = PP.Push{
+        count:           16,
+        op:              0,
+        dtype:           0,
+        phase:           PP.PHASE_INIT,
+        world:           2,
+        in_elem_offset:  0,
+        out_elem_offset: 0
+    };
+    pm.forever_wait_calls = 0;
+    pm.wait_fences_res    = vk.SUCCESS;
+    pm.submit_res         = vk.SUCCESS;
+
+    var iter: u32 = 0;
+    for (iter < 8) {
+        var p: PP.Pipeline;
+        if (!PP.init(?p, ?bd, alloc, 2))                                            { ret 7; }
+        if (!PP.dispatch(?p, ?bd, ?peer_buf, 0, 64, ?acc_buf, ?out_buf, 64, ?push)) { ret 8; }
+        PP.destroy(?p, ?bd);
+        if (iter >= 1 && pm.destroy_pipe_calls != iter) { ret 9; }
+        if (!Dev.flush_frames(dev))                     { ret 10; }
+        if (pm.forever_wait_calls != 0)                 { ret 11; }
+        iter = iter + 1;
+    }
+
+    if (pm.destroy_pipe_calls != 7) { ret 12; }
+    if (!B.sync(?bd))               { ret 13; }
+    if (pm.destroy_pipe_calls != 8) { ret 14; }
+    I.free_external_buffer(?bd, ?peer_buf);
+    I.free_external_buffer(?bd, ?acc_buf);
+    I.free_external_buffer(?bd, ?out_buf);
+    bd.close(bd.context);
+    if (pm.destroy_devs != 1) { ret 15; }
+
+    # Arm 2: submit_failed keeps gen 2 pipeline protected across B.sync until close
+    pm = P2PMock{device_id: 1, driver_id: 2};
+    var bd2: B.Device;
+    if (!drv.open(drv.context, 0, ?bd2)) { ret 20; }
+    val dev2: *Dev.Device = Dev.resolve_device(?bd2);
+    if (dev2 == nil) { ret 21; }
+
+    var peer2: I.ExternalBuffer;
+    var acc2:  I.ExternalBuffer;
+    var out2:  I.ExternalBuffer;
+    if (!I.alloc_exportable(?bd2, 64, 0, 0, ?peer2)) { ret 22; }
+    if (!I.alloc_exportable(?bd2, 64, 0, 0, ?acc2))  { ret 23; }
+    if (!I.alloc_exportable(?bd2, 64, 0, 0, ?out2))  { ret 24; }
+    pm.wait_fences_res = vk.SUCCESS;
+    pm.submit_res      = vk.SUCCESS;
+
+    var p1: PP.Pipeline;
+    if (!PP.init(?p1, ?bd2, alloc, 2))                                   { ret 25; }
+    if (!PP.dispatch(?p1, ?bd2, ?peer2, 0, 64, ?acc2, ?out2, 64, ?push)) { ret 26; }
+    PP.destroy(?p1, ?bd2);
+    if (!Dev.flush_frames(dev2)) { ret 27; }
+
+    var p2: PP.Pipeline;
+    if (!PP.init(?p2, ?bd2, alloc, 2))                                   { ret 28; }
+    if (!PP.dispatch(?p2, ?bd2, ?peer2, 0, 64, ?acc2, ?out2, 64, ?push)) { ret 29; }
+    PP.destroy(?p2, ?bd2);
+    if (pm.destroy_pipe_calls != 1) { ret 30; }
+
+    pm.submit_res = vk.ERROR_OUT_OF_DEVICE_MEMORY;
+    if (Dev.flush_frames(dev2))     { ret 31; }
+    if (B.sync(?bd2))               { ret 32; }
+    if (pm.destroy_pipe_calls != 1) { ret 33; }
+    I.free_external_buffer(?bd2, ?peer2);
+    I.free_external_buffer(?bd2, ?acc2);
+    I.free_external_buffer(?bd2, ?out2);
+    bd2.close(bd2.context);
+    if (pm.destroy_pipe_calls != 2) { ret 34; }
+    if (pm.destroy_devs != 1)       { ret 35; }
+    if (!testing.clean(?t))         { ret 36; }
 }

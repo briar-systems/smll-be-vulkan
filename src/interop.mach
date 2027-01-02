@@ -2738,3 +2738,198 @@ test interop__poll_frames_drains_retained_on_idle_queue {
     bd.close(bd.context);
     if (ms.destroy_dev_calls != 1) { ret 14; }
 }
+
+test interop__continuous_recording_bounds_retained_across_wraps {
+    # Arm 1: 8-iteration continuous recording across 3-frame wraps bounds retained buffers
+    var bd: B.Device;
+    if (!open_mock(1, ?bd)) { ret 1; }
+    val dev: *D.Device = D.resolve_device(?bd);
+    if (dev == nil) { ret 2; }
+    var qsem: ExternalSemaphore;
+    if (!create_exportable_semaphore(?bd, 1, 0, ?qsem)) { ret 3; }
+    var qbuf: ExternalBuffer;
+    if (!alloc_exportable(?bd, 64, 0, 0, ?qbuf)) { ret 4; }
+
+    ms.sem_counter = 4;
+    quarantine_external(?bd, ?qbuf, ?qsem, 5);
+    if (qbuf.quarantined != 1 || dev.quarantine == nil) { ret 5; }
+
+    val destroys_start: u32 = ms.destroy_buf_calls;
+    ms.forever_wait_calls = 0;
+    ms.wait_fences_res    = vk.SUCCESS;
+
+    var iter: u32 = 0;
+    for (iter < 8) {
+        var src: ExternalBuffer;
+        var dst: ExternalBuffer;
+        if (!alloc_exportable(?bd, 64, 0, 0, ?src))                { ret 6; }
+        if (!alloc_exportable(?bd, 64, 0, 0, ?dst))                { ret 7; }
+        if (!copy_external_to_external(?bd, ?dst, 0, ?src, 0, 64)) { ret 8; }
+        free_external_buffer(?bd, ?dst);
+        free_external_buffer(?bd, ?src);
+        if (iter >= 1 && ms.destroy_buf_calls != destroys_start + iter * 2) { ret 9; }
+        if (!D.flush_frames(dev))                                           { ret 10; }
+        if (ms.forever_wait_calls != 0)                                     { ret 11; }
+        if (qbuf.quarantined != 1 || dev.quarantine == nil)                 { ret 12; }
+        iter = iter + 1;
+    }
+
+    if (ms.destroy_buf_calls != destroys_start + 14) { ret 13; }
+    if (!B.sync(?bd))                                { ret 14; }
+    if (ms.destroy_buf_calls != destroys_start + 16) { ret 15; }
+
+    ms.sem_counter = 5;
+    if (reclaim_quarantine(?bd) != 1) { ret 16; }
+    destroy_semaphore(?bd, ?qsem);
+    bd.close(bd.context);
+    if (ms.destroy_dev_calls != 1) { ret 17; }
+
+    # Arm 2: multi-generation LIFO selective unlinking + begin(d) wrap-time drain
+    var bd2: B.Device;
+    if (!open_mock(1, ?bd2)) { ret 20; }
+    val dev2: *D.Device = D.resolve_device(?bd2);
+    if (dev2 == nil) { ret 21; }
+    ms.wait_fences_res = vk.TIMEOUT;
+    val d2_start: u32 = ms.destroy_buf_calls;
+
+    var g: u32 = 0;
+    for (g < 3) {
+        var s: ExternalBuffer;
+        var d: ExternalBuffer;
+        if (!alloc_exportable(?bd2, 64, 0, 0, ?s))              { ret 22; }
+        if (!alloc_exportable(?bd2, 64, 0, 0, ?d))              { ret 23; }
+        if (!copy_external_to_external(?bd2, ?d, 0, ?s, 0, 64)) { ret 24; }
+        free_external_buffer(?bd2, ?d);
+        free_external_buffer(?bd2, ?s);
+        if (!D.flush_frames(dev2)) { ret 25; }
+        g = g + 1;
+    }
+    if (ms.destroy_buf_calls != d2_start) { ret 26; }
+
+    ms.wait_fence_target     = dev2.frames[0].fence;
+    ms.wait_fence_target_res = vk.SUCCESS;
+    var src4: ExternalBuffer;
+    var dst4: ExternalBuffer;
+    if (!alloc_exportable(?bd2, 64, 0, 0, ?src4))                 { ret 27; }
+    if (!alloc_exportable(?bd2, 64, 0, 0, ?dst4))                 { ret 28; }
+    if (!copy_external_to_external(?bd2, ?dst4, 0, ?src4, 0, 64)) { ret 29; }
+    if (ms.destroy_buf_calls != d2_start + 2)                     { ret 30; }
+
+    ms.wait_fence_target     = dev2.frames[1].fence;
+    ms.wait_fence_target_res = vk.SUCCESS;
+    free_external_buffer(?bd2, ?dst4);
+    if (ms.destroy_buf_calls != d2_start + 4) { ret 31; }
+
+    free_external_buffer(?bd2, ?src4);
+    if (!D.flush_frames(dev2)) { ret 32; }
+    ms.wait_fence_target = nil;
+    ms.wait_fences_res   = vk.SUCCESS;
+    if (!B.sync(?bd2))                        { ret 33; }
+    if (ms.destroy_buf_calls != d2_start + 8) { ret 34; }
+    bd2.close(bd2.context);
+    if (ms.destroy_dev_calls != 1) { ret 35; }
+
+    # Arm 3 Case 3a(i): end_frame OOM with idle prior gen drains gen 2 immediately
+    var bd3a: B.Device;
+    if (!open_mock(1, ?bd3a)) { ret 40; }
+    val dev3a: *D.Device = D.resolve_device(?bd3a);
+    if (dev3a == nil) { ret 41; }
+    val base3a: u32 = ms.destroy_buf_calls;
+    ms.wait_fences_res = vk.SUCCESS;
+
+    var s3a1: ExternalBuffer;
+    var d3a1: ExternalBuffer;
+    if (!alloc_exportable(?bd3a, 64, 0, 0, ?s3a1))                 { ret 42; }
+    if (!alloc_exportable(?bd3a, 64, 0, 0, ?d3a1))                 { ret 43; }
+    if (!copy_external_to_external(?bd3a, ?d3a1, 0, ?s3a1, 0, 64)) { ret 44; }
+    free_external_buffer(?bd3a, ?d3a1);
+    free_external_buffer(?bd3a, ?s3a1);
+    if (!D.flush_frames(dev3a)) { ret 45; }
+
+    var s3a2: ExternalBuffer;
+    var d3a2: ExternalBuffer;
+    if (!alloc_exportable(?bd3a, 64, 0, 0, ?s3a2))                 { ret 46; }
+    if (!alloc_exportable(?bd3a, 64, 0, 0, ?d3a2))                 { ret 47; }
+    if (!copy_external_to_external(?bd3a, ?d3a2, 0, ?s3a2, 0, 64)) { ret 48; }
+    free_external_buffer(?bd3a, ?d3a2);
+    free_external_buffer(?bd3a, ?s3a2);
+    if (ms.destroy_buf_calls != base3a + 2) { ret 49; }
+
+    ms.end_cmd_res = vk.ERROR_OUT_OF_HOST_MEMORY;
+    if (D.flush_frames(dev3a))              { ret 50; }
+    if (ms.destroy_buf_calls != base3a + 4) { ret 51; }
+    bd3a.close(bd3a.context);
+    if (ms.destroy_dev_calls != 1) { ret 52; }
+
+    # Arm 3 Case 3a(ii): end_frame OOM with pending prior gen keeps both gens protected until sync
+    var bd3b: B.Device;
+    if (!open_mock(1, ?bd3b)) { ret 55; }
+    val dev3b: *D.Device = D.resolve_device(?bd3b);
+    if (dev3b == nil) { ret 56; }
+    val base3b: u32 = ms.destroy_buf_calls;
+    ms.wait_fences_res = vk.TIMEOUT;
+
+    var s3b1: ExternalBuffer;
+    var d3b1: ExternalBuffer;
+    if (!alloc_exportable(?bd3b, 64, 0, 0, ?s3b1))                 { ret 57; }
+    if (!alloc_exportable(?bd3b, 64, 0, 0, ?d3b1))                 { ret 58; }
+    if (!copy_external_to_external(?bd3b, ?d3b1, 0, ?s3b1, 0, 64)) { ret 59; }
+    free_external_buffer(?bd3b, ?d3b1);
+    free_external_buffer(?bd3b, ?s3b1);
+    if (!D.flush_frames(dev3b)) { ret 60; }
+
+    var s3b2: ExternalBuffer;
+    var d3b2: ExternalBuffer;
+    if (!alloc_exportable(?bd3b, 64, 0, 0, ?s3b2))                 { ret 61; }
+    if (!alloc_exportable(?bd3b, 64, 0, 0, ?d3b2))                 { ret 62; }
+    if (!copy_external_to_external(?bd3b, ?d3b2, 0, ?s3b2, 0, 64)) { ret 63; }
+    free_external_buffer(?bd3b, ?d3b2);
+    free_external_buffer(?bd3b, ?s3b2);
+    if (ms.destroy_buf_calls != base3b) { ret 64; }
+
+    ms.end_cmd_res = vk.ERROR_OUT_OF_HOST_MEMORY;
+    if (D.flush_frames(dev3b))          { ret 65; }
+    if (ms.destroy_buf_calls != base3b) { ret 66; }
+
+    ms.end_cmd_res     = vk.SUCCESS;
+    ms.wait_fences_res = vk.SUCCESS;
+    if (B.sync(?bd3b))                      { ret 67; }
+    if (ms.destroy_buf_calls != base3b + 4) { ret 68; }
+    bd3b.close(bd3b.context);
+    if (ms.destroy_dev_calls != 1) { ret 69; }
+
+    # Arm 3 Case 3b: submit_failed keeps gen 2 protected across B.sync until close
+    var bd3c: B.Device;
+    if (!open_mock(1, ?bd3c)) { ret 70; }
+    val dev3c: *D.Device = D.resolve_device(?bd3c);
+    if (dev3c == nil) { ret 71; }
+    val base3c: u32 = ms.destroy_buf_calls;
+    ms.wait_fences_res = vk.SUCCESS;
+
+    var s3c1: ExternalBuffer;
+    var d3c1: ExternalBuffer;
+    if (!alloc_exportable(?bd3c, 64, 0, 0, ?s3c1))                 { ret 72; }
+    if (!alloc_exportable(?bd3c, 64, 0, 0, ?d3c1))                 { ret 73; }
+    if (!copy_external_to_external(?bd3c, ?d3c1, 0, ?s3c1, 0, 64)) { ret 74; }
+    free_external_buffer(?bd3c, ?d3c1);
+    free_external_buffer(?bd3c, ?s3c1);
+    if (!D.flush_frames(dev3c)) { ret 75; }
+
+    var s3c2: ExternalBuffer;
+    var d3c2: ExternalBuffer;
+    if (!alloc_exportable(?bd3c, 64, 0, 0, ?s3c2))                 { ret 76; }
+    if (!alloc_exportable(?bd3c, 64, 0, 0, ?d3c2))                 { ret 85; }
+    if (!copy_external_to_external(?bd3c, ?d3c2, 0, ?s3c2, 0, 64)) { ret 78; }
+    free_external_buffer(?bd3c, ?d3c2);
+    free_external_buffer(?bd3c, ?s3c2);
+    if (ms.destroy_buf_calls != base3c + 2) { ret 79; }
+
+    ms.submit1_res = vk.ERROR_OUT_OF_DEVICE_MEMORY;
+    if (D.flush_frames(dev3c))              { ret 80; }
+    if (B.sync(?bd3c))                      { ret 81; }
+    if (ms.destroy_buf_calls != base3c + 2) { ret 82; }
+    val dev3c_bufs: u32 = (dev3c.staging.buffer != nil)::u32 + (dev3c.scratch.buffer != nil)::u32 + (dev3c.plans.buffer != nil)::u32;
+    bd3c.close(bd3c.context);
+    if (ms.destroy_buf_calls != base3c + 4 + dev3c_bufs) { ret 83; }
+    if (ms.destroy_dev_calls != 1)                       { ret 84; }
+}

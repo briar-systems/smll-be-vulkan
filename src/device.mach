@@ -626,6 +626,7 @@ pub rec QuarantineReq {
 # completion_value: timeline value that proves completion_sem finished
 # qreqs:            per-pin timeline semaphore requirements that must all complete
 # qnext:            next quarantined allocation in Device.quarantine
+# retire_gen:       last frame generation that may still reference this retained allocation
 pub rec Allocation {
     buffer:           vk.Buffer;
     block:            *Block;
@@ -648,6 +649,7 @@ pub rec Allocation {
     completion_value: u64;
     qreqs:            *QuarantineReq;
     qnext:            *Allocation;
+    retire_gen:       u64;
 }
 
 # buffers accessed by commands recorded since the last barrier in a frame
@@ -742,19 +744,21 @@ pub rec SemRecord {
     next:      *SemRecord;
 }
 
-# device-owned P2P pipeline handles retained until unproven submissions and recordings finish
+# device-owned P2P pipeline handles retained with generation-bounded retirement until safe to destroy
 # ---
 # set_layout: descriptor set 0 layout
 # layout:     pipeline layout
 # pipeline:   compute pipeline handle
 # pool:       descriptor pool handle
 # next:       next retained pipeline record in Device.retained_pipelines
+# retire_gen: last frame generation that may still reference this retained pipeline
 pub rec PipelineRecord {
     set_layout: vk.DescriptorSetLayout;
     layout:     vk.PipelineLayout;
     pipeline:   vk.Pipeline;
     pool:       vk.DescriptorPool;
     next:       *PipelineRecord;
+    retire_gen: u64;
 }
 
 # one command buffer recorded while earlier ones execute, with its own descriptors and staging range
@@ -782,6 +786,7 @@ pub rec PipelineRecord {
 # query_pairs:   query pairs recorded in query_slots
 # fresh_group:   whether the next timed op starts a new barrier-ordered group
 # query_slots:   metadata for each recorded timestamp pair
+# gen:           monotonic frame generation assigned when recording begins
 pub rec Frame {
     pool:          vk.CommandPool;
     cmd:           vk.CommandBuffer;
@@ -806,6 +811,7 @@ pub rec Frame {
     query_pairs:   u32;
     fresh_group:   u1;
     query_slots:   [QUERY_PAIRS]QuerySlot;
+    gen:           u64;
 }
 
 # device state owned by an open Vulkan backend handle
@@ -865,12 +871,13 @@ pub rec Frame {
 # discarded:            sticky flag set when command buffer recording was discarded
 # submit_failed:        sticky flag set when a queue submit failed with unproven status
 # device_lost:          sticky flag set when Vulkan reported ERROR_DEVICE_LOST
-# retained:             allocations held until unproven submissions settle or close
-# retained_kernels:     custom kernels held until unproven submissions settle or close
-# retained_pipelines:   P2P pipelines held until unproven submissions settle or close
+# retained:             allocations held for generation-bounded draining until their tagged generation completes or close
+# retained_kernels:     custom kernels held for generation-bounded draining until their tagged generation completes or close
+# retained_pipelines:   P2P pipelines held for generation-bounded draining until their tagged generation completes or close
 # retained_sems:        semaphores held until unproven submissions settle or close
 # rec_heap:             device-owned thread-safe slab heap for tracking records
 # rec_alloc:            allocator interface backed by rec_heap
+# gen:                  monotonic frame generation counter incremented on each frame begin
 pub rec Device {
     allocator:            A.Allocator;
     instance:             vk.Instance;
@@ -933,6 +940,7 @@ pub rec Device {
     retained_sems:        *SemRecord;
     rec_heap:             *heap.Heap;
     rec_alloc:            A.Allocator;
+    gen:                  u64;
 }
 
 fun instance(d: *Device, loader: vk.GetInstanceProcAddr) u1 {
@@ -1823,6 +1831,24 @@ fun has_recording_frame(d: *Device) u1 {
     ret 0;
 }
 
+fun is_frame_active(f: *Frame) u1 {
+    ret f.recording != 0 || f.pending != 0 || sel f.fault.submit_failed || sel f.fault.wait_failed;
+}
+
+fun can_drain_gen(d: *Device, retire_gen: u64) u1 {
+    if (d == nil || d.device_lost != 0) { ret 0; }
+    var saw_submit_failed: u1  = 0;
+    var i:                 u32 = 0;
+    for (i < FRAMES) {
+        val f: *Frame = ?d.frames[i];
+        if (sel f.fault.submit_failed)                 { saw_submit_failed = 1; }
+        if (is_frame_active(f) && f.gen <= retire_gen) { ret 0; }
+        i = i + 1;
+    }
+    if (d.submit_failed != 0 && !saw_submit_failed) { ret 0; }
+    ret 1;
+}
+
 # return the device-owned thread-safe allocator used for tracking records
 # ---
 # d:   open Vulkan device
@@ -1917,14 +1943,15 @@ pub fun free_pipeline_record(d: *Device, r: *PipelineRecord) {
     A.deallocate[PipelineRecord](record_allocator(d), r, 1);
 }
 
-# poll completed frames and destroy a P2P pipeline record immediately, or retain it while submissions or recordings remain active
+# poll completed frames and destroy a P2P pipeline record immediately, or retain it tagged with the current frame generation
 # ---
 # d: open Vulkan device
 # r: initialized pipeline record to release
 pub fun release_pipeline_record(d: *Device, r: *PipelineRecord) {
     if (d == nil || r == nil) { ret; }
     poll_frames(d);
-    if (has_unproven_submission(d) || has_recording_frame(d)) {
+    if (!can_drain_gen(d, d.gen)) {
+        r.retire_gen         = d.gen;
         r.next               = d.retained_pipelines;
         d.retained_pipelines = r;
         ret;
@@ -1968,6 +1995,7 @@ pub fun end_frame(d: *Device, f: *Frame) u1 {
         f.fault     = FrameFault.discarded{};
         d.discarded = 1;
         if (r == vk.ERROR_DEVICE_LOST) { d.device_lost = 1; }
+        or                             { drain_ready_retained(d); }
         ret 0;
     }
     ret 1;
@@ -2000,9 +2028,62 @@ pub fun finish_submit(d: *Device, f: *Frame, result: i32, external_wait: u1, han
 
 fun retain_alloc(d: *Device, w: *Allocation) {
     if (d == nil || w == nil) { ret; }
+    w.quarantined   = 0;
     w.deferred_free = 1;
+    w.retire_gen    = d.gen;
     w.qnext         = d.retained;
     d.retained      = w;
+}
+
+fun drain_ready_allocs(d: *Device) {
+    var alink: **Allocation = ?d.retained;
+    for (@alink != nil) {
+        val cur: *Allocation = @alink;
+        if (!can_drain_gen(d, cur.retire_gen)) {
+            alink = ?cur.qnext;
+            cnt;
+        }
+        @alink = cur.qnext;
+        val owner: *A.Allocator = cur.owner;
+        free(d, cur);
+        if (owner != nil) { A.deallocate[Allocation](owner, cur, 1); }
+    }
+}
+
+fun drain_ready_kernels(d: *Device) {
+    var klink: **CustomKernel = ?d.retained_kernels;
+    for (@klink != nil) {
+        val kcur: *CustomKernel = @klink;
+        if (!can_drain_gen(d, kcur.retire_gen)) {
+            klink = ?kcur.next;
+            cnt;
+        }
+        @klink = kcur.next;
+        destroy_custom_handles(d, kcur);
+        A.deallocate[CustomKernel](record_allocator(d), kcur, 1);
+    }
+}
+
+fun drain_ready_pipelines(d: *Device) {
+    var plink: **PipelineRecord = ?d.retained_pipelines;
+    for (@plink != nil) {
+        val pcur: *PipelineRecord = @plink;
+        if (!can_drain_gen(d, pcur.retire_gen)) {
+            plink = ?pcur.next;
+            cnt;
+        }
+        @plink = pcur.next;
+        free_pipeline_record(d, pcur);
+    }
+}
+
+fun drain_ready_retained(d: *Device) {
+    if (d == nil || d.device_lost != 0)                                                                          { ret; }
+    if (d.retained == nil && d.retained_kernels == nil && d.retained_pipelines == nil && d.retained_sems == nil) { ret; }
+    drain_ready_allocs(d);
+    drain_ready_kernels(d);
+    drain_ready_pipelines(d);
+    drain_retained_sems(d);
 }
 
 fun drain_retained_sems(d: *Device) {
@@ -2062,7 +2143,7 @@ fun poll_frames(d: *Device) {
         if ((f.pending || sel f.fault.reset_failed) && !retire_frame(d, f, 0)) { brk; }
         k = k + 1;
     }
-    if (!has_unproven_submission(d) && !has_recording_frame(d)) { drain_retained(d); }
+    drain_ready_retained(d);
 }
 
 # whether any unproven quarantined allocation still references sem
@@ -2190,11 +2271,8 @@ pub fun reclaim_quarantine_dev(d: *Device) usize {
         }
         if (w.pins == 0 && w.indefinite == 0 && w.completion_sem == nil && w.qreqs == nil) {
             @link = w.qnext;
-            if (has_unproven_submission(d) || has_recording_frame(d)) {
-                w.quarantined   = 0;
-                w.deferred_free = 1;
-                w.qnext         = d.retained;
-                d.retained      = w;
+            if (!can_drain_gen(d, d.gen)) {
+                retain_alloc(d, w);
                 cnt;
             }
             val owner: *A.Allocator = w.owner;
@@ -2554,6 +2632,7 @@ pub rec Program {
 # bindings:   number of storage buffer bindings expected at dispatch
 # param_len:  push-constant byte length expected at dispatch
 # next:       next retained custom kernel in Device.retained_kernels
+# retire_gen: last frame generation that may still reference this retained custom kernel
 rec CustomKernel {
     owner:      *Device;
     set_layout: vk.DescriptorSetLayout;
@@ -2562,6 +2641,7 @@ rec CustomKernel {
     bindings:   u32;
     param_len:  u32;
     next:       *CustomKernel;
+    retire_gen: u64;
 }
 
 # specialization maps are normally small. check uniqueness without scratch allocation
@@ -2610,7 +2690,8 @@ fun release_custom(context: ptr, handle: ptr) {
     val ck: *CustomKernel = handle;
     if (ck.owner != d) { ret; }
     poll_frames(d);
-    if (has_unproven_submission(d) || has_recording_frame(d)) {
+    if (!can_drain_gen(d, d.gen)) {
+        ck.retire_gen      = d.gen;
         ck.next            = d.retained_kernels;
         d.retained_kernels = ck;
         ret;
@@ -3019,14 +3100,14 @@ fun trim(d: *Device, budget: usize) u1 {
 }
 
 # poll completed frames and release an unpinned, unquarantined allocation back to its owner,
-# or retain it without blocking while unproven submissions or recordings remain active
+# or retain it without blocking tagged with the current frame generation
 # ---
 # d: open Vulkan device
 # w: allocation record to free and deallocate
 pub fun release_alloc(d: *Device, w: *Allocation) {
     if (d == nil || w == nil) { ret; }
     poll_frames(d);
-    if (has_unproven_submission(d) || has_recording_frame(d)) {
+    if (!can_drain_gen(d, d.gen)) {
         retain_alloc(d, w);
         ret;
     }
@@ -3223,7 +3304,8 @@ fun begin(d: *Device) u1 {
     val f: *Frame = ?d.frames[d.current];
     if (f.recording)                                            { ret 1; }
     if ((f.pending || sel f.fault.reset_failed) && !wait(d, f)) { ret 0; }
-    if (!sel f.fault.none)                                      { ret 0; }
+    drain_ready_retained(d);
+    if (!sel f.fault.none) { ret 0; }
 
     val r_pool: i32 = d.commands.vkResetCommandPool(d.device, f.pool, 0);
     if (r_pool != vk.SUCCESS) {
@@ -3246,6 +3328,8 @@ fun begin(d: *Device) u1 {
     }
 
     f.recording     = 1;
+    d.gen           = d.gen + 1;
+    f.gen           = d.gen;
     f.external_wait = 0;
     f.handoff_sem   = nil;
     f.sets          = 0;
@@ -3383,7 +3467,7 @@ fun settle(d: *Device) u1 {
         k = k + 1;
     }
     if (!flushed || !waited || device_sticky_fault(d) || has_unproven_frame(d) || has_reset_failed_frame(d)) {
-        if (!has_unproven_submission(d) && !has_recording_frame(d)) { drain_retained(d); }
+        drain_ready_retained(d);
         ret 0;
     }
     drain_retained(d);
@@ -10980,6 +11064,7 @@ rec FailureMock {
     end_calls:           u32;
     submit_calls:        u32;
     wait_calls:          u32;
+    forever_wait_calls:  u32;
     wait_log:            [16]vk.Fence;
     wait_log_len:        u32;
     reset_calls:         u32;
@@ -11026,6 +11111,7 @@ fun fm_reset_counts() {
     fm.end_calls           = 0;
     fm.submit_calls        = 0;
     fm.wait_calls          = 0;
+    fm.forever_wait_calls  = 0;
     fm.wait_log            = zero.wait_log;
     fm.wait_log_len        = 0;
     fm.reset_calls         = 0;
@@ -11071,6 +11157,9 @@ fun fm_queue_submit(queue: vk.Queue, count: u32, infos: *vk.SubmitInfo, fence: v
 #[convention("platform")]
 fun fm_wait_fences(device: vk.Device, count: u32, fences: *vk.Fence, wait_all: u32, timeout: u64) i32 {
     fm.wait_calls = fm.wait_calls + 1;
+    if (timeout != 0) {
+        fm.forever_wait_calls = fm.forever_wait_calls + 1;
+    }
     var f: vk.Fence = nil;
     if (count > 0 && fences != nil) {
         f = fences[0];
@@ -11224,6 +11313,12 @@ fun make_failure_device(d_out: **Device) u1 {
     d.commands.vkCreateComputePipelines          = mock_create_compute_pipelines;
     d.commands.vkDestroyPipeline                 = mock_destroy_pipeline;
     d.commands.vkDestroyPipelineCache            = mock_destroy_pipeline_cache;
+    d.commands.vkAllocateDescriptorSets          = mock_alloc_descriptor_sets;
+    d.commands.vkUpdateDescriptorSets            = mock_update_descriptor_sets;
+    d.commands.vkCmdBindPipeline                 = mock_cmd_bind_pipeline;
+    d.commands.vkCmdBindDescriptorSets           = mock_cmd_bind_descriptor_sets;
+    d.commands.vkCmdPushConstants                = mock_cmd_push_constants;
+    d.commands.vkCmdDispatch                     = mock_cmd_dispatch;
     d.commands.vkCreateBuffer                    = fm_create_buffer;
     d.commands.vkDestroyBuffer                   = fm_destroy_buffer;
     d.commands.vkGetBufferMemoryRequirements     = fm_get_buf_req;
@@ -11662,4 +11757,78 @@ test frame_failure__transfer_begin_oom_keeps_prefix_pending {
     bd.release(bd.context, ?buf);
     bd.close(bd.context);
     if (fm.destroy_dev_calls != 1) { ret 12; }
+}
+
+test frame_failure__custom_kernel_bounded_retention_across_wraps {
+    # Arm 1: 8-iteration continuous recording across 3-frame wraps bounds retained custom kernels
+    fm = FailureMock{next_handle: 0x1300};
+    cm = CustomMock{next_handle: 0x620};
+    var d: *Device = nil;
+    if (!make_failure_device(?d)) { ret 1; }
+    var bd: B.Device = make_backend_device(d);
+
+    var good_words: [4]u32  = [4]u32{0x07230203, 0x00010000, 0, 1};
+    val good_ptr:   ptr     = ?good_words[0];
+    val good_bytes: *u8     = good_ptr;
+    var prog:       Program = Program{code: good_bytes, bytes: 16, entry: "empty", bindings: 0, param_len: 0};
+
+    fm.forever_wait_calls = 0;
+    fm.wait_res           = vk.SUCCESS;
+
+    var iter: u32 = 0;
+    for (iter < 8) {
+        var k: B.Kernel;
+        if (!compile(?bd, ?prog, ?k)) { ret 2; }
+        var cmd: B.Command = B.Command{kind: B.Kind.custom{B.Custom{kernel: ?k, grid: [3]u32{1, 1, 1}}}};
+        if (!B.submit(?cmd)) { ret 3; }
+        release_custom(d, k.handle);
+        B.detach(?bd);
+        k = B.Kernel{};
+        if (iter >= 1 && cm.pipeline_destroyed != iter) { ret 4; }
+        if (!flush(d))                                  { ret 5; }
+        if (fm.forever_wait_calls != 0)                 { ret 6; }
+        iter = iter + 1;
+    }
+
+    if (cm.pipeline_destroyed != 7) { ret 7; }
+    if (!B.sync(?bd))               { ret 8; }
+    if (cm.pipeline_destroyed != 8) { ret 9; }
+    bd.close(bd.context);
+    if (fm.destroy_dev_calls != 1) { ret 10; }
+    if (!cm_no_leaks())            { ret 11; }
+
+    # Arm 2: submit_failed keeps gen 2 kernel protected across B.sync until close
+    fm = FailureMock{next_handle: 0x1400};
+    cm = CustomMock{next_handle: 0x680};
+    var d2: *Device = nil;
+    if (!make_failure_device(?d2)) { ret 20; }
+    var bd2: B.Device = make_backend_device(d2);
+    fm.wait_res = vk.SUCCESS;
+
+    var k1: B.Kernel;
+    if (!compile(?bd2, ?prog, ?k1)) { ret 21; }
+    var cmd1: B.Command = B.Command{kind: B.Kind.custom{B.Custom{kernel: ?k1, grid: [3]u32{1, 1, 1}}}};
+    if (!B.submit(?cmd1)) { ret 22; }
+    release_custom(d2, k1.handle);
+    B.detach(?bd2);
+    k1 = B.Kernel{};
+    if (!flush(d2)) { ret 23; }
+
+    var k2: B.Kernel;
+    if (!compile(?bd2, ?prog, ?k2)) { ret 24; }
+    var cmd2: B.Command = B.Command{kind: B.Kind.custom{B.Custom{kernel: ?k2, grid: [3]u32{1, 1, 1}}}};
+    if (!B.submit(?cmd2)) { ret 25; }
+    release_custom(d2, k2.handle);
+    B.detach(?bd2);
+    k2 = B.Kernel{};
+    if (cm.pipeline_destroyed != 1) { ret 26; }
+
+    fm.submit_res = vk.ERROR_OUT_OF_DEVICE_MEMORY;
+    if (flush(d2))                  { ret 27; }
+    if (B.sync(?bd2))               { ret 28; }
+    if (cm.pipeline_destroyed != 1) { ret 29; }
+    bd2.close(bd2.context);
+    if (cm.pipeline_destroyed != 2) { ret 30; }
+    if (fm.destroy_dev_calls != 1)  { ret 31; }
+    if (!cm_no_leaks())             { ret 32; }
 }
