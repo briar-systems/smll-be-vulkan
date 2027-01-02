@@ -1105,6 +1105,7 @@ rec MockState {
     last_src_family:      u32;
     last_dst_family:      u32;
     last_wait_stage:      u64;
+    fail_create_buf:      u1;
     fail_alloc_mem:       u1;
     fail_bind_mem:        u1;
     fail_import_sem:      u1;
@@ -1355,6 +1356,7 @@ fun mk_create_buffer(dev: vk.Device, ci: *vk.BufferCreateInfo, a: *vk.Allocation
     }
     ms.next_buf = ms.next_buf + 1;
     @out        = ms.next_buf:~vk.Buffer;
+    if (ms.fail_create_buf) { ret vk.ERROR_OUT_OF_DEVICE_MEMORY; }
     ret vk.SUCCESS;
 }
 
@@ -1645,6 +1647,31 @@ test interop__dedicated_allocation_and_no_dup_features {
     bd.release(bd.context, ?b1);
     bd.close(bd.context);
     if (ms.destroy_dev_calls != 1) { ret 20; }
+}
+
+test interop__buffer_allocation_rollback {
+    var mode: u32 = 0;
+    for (mode < 2) {
+        var bd: B.Device;
+        if (!open_mock(mode != 0, ?bd)) { ret 1; }
+        val dev:      *D.Device = D.resolve_device(?bd);
+        var buf:      B.Buffer  = B.Buffer{device: ?bd, dtype: B.DType.single{}, bytes: 128};
+        val creates:  u32       = ms.create_buf_calls;
+        val destroys: u32       = ms.destroy_buf_calls;
+
+        # failed creation writes a non-null handle that must not be destroyed
+        ms.fail_create_buf = 1;
+        if (bd.allocate(bd.context, ?dev.allocator, ?buf) || buf.handle != nil)     { ret 2; }
+        if (ms.create_buf_calls != creates + 1 || ms.destroy_buf_calls != destroys) { ret 3; }
+        ms.fail_create_buf = 0;
+
+        # failed binding must destroy the successfully created buffer exactly once
+        ms.fail_bind_mem = 1;
+        if (bd.allocate(bd.context, ?dev.allocator, ?buf) || buf.handle != nil) { ret 4; }
+        if (ms.destroy_buf_calls != destroys + 1)                               { ret 5; }
+        bd.close(bd.context);
+        mode = mode + 1;
+    }
 }
 
 test interop__deferred_release_while_pinned {
