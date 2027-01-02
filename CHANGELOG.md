@@ -9,6 +9,13 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.24.4] - 2027-01-02
+
+### Fixed
+
+- External buffer ownership acquires now wait for the peer release at `ALL_COMMANDS` on both `vkQueueSubmit` and `vkQueueSubmit2`. This orders the ownership transfer itself without adding a host wait ([#166](https://github.com/briar-systems/smll-be-vulkan/issues/166), [#169](https://github.com/briar-systems/smll-be-vulkan/pull/169)).
+- If `vkCreateBuffer` fails, pooled and dedicated allocations no longer try to destroy an undefined buffer handle during cleanup ([#167](https://github.com/briar-systems/smll-be-vulkan/issues/167), [#170](https://github.com/briar-systems/smll-be-vulkan/pull/170)).
+
 ## [0.24.3] - 2027-01-02
 
 ### Changed
