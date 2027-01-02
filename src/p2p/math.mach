@@ -638,6 +638,17 @@ pub fun reduce_staged(staged: **u64, world: usize, count: usize, dtype: B.DType,
     if (sel dtype.single) {
         val p0: *f32  = staged[0]::*f32;
         var j:  usize = 0;
+
+        if (world == 2 && rop == OP_MEAN && count != 0) {
+            val p1: *f32 = staged[1]::*f32;
+            for (j < count) {
+                val sum: f64 = p0[j]::f64 + p1[j]::f64;
+                p0[j] = (sum / 2.0)::f32;
+                j     = j + 1;
+            }
+            ret;
+        }
+
         for (j < count) {
             if (rop == OP_SUM || rop == OP_MEAN) {
                 var acc: f64   = p0[j]::f64;
@@ -764,4 +775,21 @@ pub fun reduce_staged(staged: **u64, world: usize, count: usize, dtype: B.DType,
         }
         j = j + 1;
     }
+}
+
+test reduce_staged__two_rank_single_mean {
+    # adding two maxima would overflow in f32, and the subnormal tie must round to even
+    val max:    f32     = 0x7f7fffffu32:~f32;
+    var a:      [4]f32  = [4]f32{1.0, max, 1u32:~f32, 7.0};
+    var b:      [4]f32  = [4]f32{4.0, max, 2u32:~f32, 9.0};
+    var staged: [2]*u64 = [2]*u64{(?a[0])::*u64, (?b[0])::*u64};
+
+    reduce_staged(?staged[0], 2, 0, B.DType.single{}, OP_MEAN);
+    if (a[0] != 1.0) { ret 1; }
+
+    reduce_staged(?staged[0], 2, 3, B.DType.single{}, OP_MEAN);
+    if (a[0] != 2.5 || a[1] != max || a[2]:~u32 != 2)                { ret 2; }
+    if (a[3] != 7.0)                                                 { ret 3; }
+    if (b[0] != 4.0 || b[1] != max || b[2]:~u32 != 2 || b[3] != 9.0) { ret 4; }
+    ret 0;
 }
