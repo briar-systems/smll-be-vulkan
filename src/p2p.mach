@@ -286,23 +286,23 @@ fun bytes_to_words(bytes: usize) usize {
     ret bytes / 8 + ((bytes & 7) != 0)::usize;
 }
 
+# check the fields of the resolved Group, including callbacks added after SMLL 0.25
+# ---
+# g:   non-nil destination group
+# ret: one when every field is in its empty state
 fun group_is_empty(g: *D.Group) u1 {
-    ret g.context == nil &&
-        g.device == nil &&
-        g.world == 0 &&
-        g.rank == 0 &&
-        g.timeout_ms == 0 &&
-        g.seq == 0 &&
-        g.faulted == 0 &&
-        sel g.last_error.ok &&
-        g.busy == 0 &&
-        g.all_reduce == nil &&
-        g.all_gather == nil &&
-        g.reduce_scatter == nil &&
-        g.broadcast == nil &&
-        g.send == nil &&
-        g.recv == nil &&
-        g.leave == nil;
+    $each field in $fields(D.Group) {
+        $if (field.type == D.Error) {
+            if (!sel g.[field].ok) { ret 0; }
+        }
+        $or ($is_integer(field.type)) {
+            if (g.[field] != 0) { ret 0; }
+        }
+        $or {
+            if (g.[field] != nil) { ret 0; }
+        }
+    }
+    ret 1;
 }
 
 fun close_fd(fd: *i32) {
@@ -3290,15 +3290,22 @@ test p2p_fabric__lifecycle_and_validation {
     val ej_ne: D.Error = join(?f, ?g0, 1, ?d1, 1000);
     if (!sel ej_ne.configuration)         { ret 6; }
     if (g0.rank != 0 || g0.device != ?d0) { ret 7; }
+
+    # a callback alone also makes an otherwise zeroed group non-empty
+    g1.all_gather = g0.all_gather;
+    val ej_cb: D.Error = join(?f, ?g1, 1, ?d1, 1000);
+    if (!sel ej_cb.configuration || g1.all_gather != g0.all_gather || g1.device != nil) { ret 8; }
+    g1.all_gather = nil;
+
     val ej1: D.Error = join(?f, ?g1, 1, ?d1, 1000);
-    if (!sel ej1.ok) { ret 8; }
+    if (!sel ej1.ok) { ret 9; }
     # close fails while groups remain active
-    if (close(?f) != 0) { ret 9; }
+    if (close(?f) != 0) { ret 10; }
 
     D.dnit(?g0);
     D.dnit(?g1);
-    if (close(?f) != 1)     { ret 10; }
-    if (!testing.clean(?t)) { ret 11; }
+    if (close(?f) != 1)     { ret 11; }
+    if (!testing.clean(?t)) { ret 12; }
     ret 0;
 }
 
