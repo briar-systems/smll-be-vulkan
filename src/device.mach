@@ -1887,8 +1887,8 @@ fun adopt_alloc(d: *Device, w: *Allocation) *Allocation {
 pub fun ensure_device_owned(d: *Device, buffer: *B.Buffer) *Allocation {
     if (d == nil || buffer == nil || buffer.handle == nil) { ret nil; }
     val w: *Allocation = buffer.handle;
-    if (w.quarantined != 0)                       { ret nil; }
-    if (w.pins > 0 || w.owner == ?d.allocator)    { ret w; }
+    if (w.quarantined != 0)                    { ret nil; }
+    if (w.pins > 0 || w.owner == ?d.allocator) { ret w; }
     val copy: *Allocation = adopt_alloc(d, w);
     if (copy == nil) { ret nil; }
     buffer.handle = copy;
@@ -10900,7 +10900,7 @@ fun make_failure_device(d_out: **Device) u1 {
     }
     d.current = 0;
     d.share   = SUBMIT;
-    @d_out = d;
+    @d_out    = d;
     ret 1;
 }
 
@@ -10948,9 +10948,9 @@ test frame_failure__submit_failure_retains_buffer_and_no_retry {
     if (!make_failure_device(?d)) { ret 1; }
     var bd: B.Device = make_backend_device(d);
 
-    var good_words: [4]u32 = [4]u32{0x07230203, 0x00010000, 0, 1};
-    val good_ptr:   ptr    = ?good_words[0];
-    val good_bytes: *u8    = good_ptr;
+    var good_words: [4]u32  = [4]u32{0x07230203, 0x00010000, 0, 1};
+    val good_ptr:   ptr     = ?good_words[0];
+    val good_bytes: *u8     = good_ptr;
     var prog:       Program = Program{code: good_bytes, bytes: 16, entry: "main", bindings: 1, param_len: 4};
     var k:          B.Kernel;
     if (!compile(?bd, ?prog, ?k)) { ret 2; }
@@ -10962,12 +10962,12 @@ test frame_failure__submit_failure_retains_buffer_and_no_retry {
     val x:    *T.Tensor = T.blank_as(?tape, ?dims[0], 1, 0, B.DType.single{});
     if (x == nil || x.store == nil || x.store.buffer == nil || x.store.buffer.handle == nil) { ret 5; }
 
-    val w:           *Allocation = x.store.buffer.handle;
-    val blk:         *Block      = w.block;
+    val w:   *Allocation = x.store.buffer.handle;
+    val blk: *Block      = w.block;
     if (blk == nil || w.owner == ?d.allocator) { ret 6; }
-    val orig_offset: usize       = w.offset;
-    val orig_extent: usize       = w.extent;
-    val orig_held:   usize       = blk.space.held;
+    val orig_offset: usize = w.offset;
+    val orig_extent: usize = w.extent;
+    val orig_held:   usize = blk.space.held;
     if (d.frames[0].recording == 0) { ret 7; }
 
     fm.submit_res = vk.ERROR_OUT_OF_DEVICE_MEMORY;
@@ -10979,9 +10979,9 @@ test frame_failure__submit_failure_retains_buffer_and_no_retry {
 
     T.drop(x);
     T.dnit(?tape);
-    if (fm.destroy_buf_calls != 0)                { ret 12; }
+    if (fm.destroy_buf_calls != 0)                  { ret 12; }
     if (fm.submit_calls != 1 || fm.wait_calls != 0) { ret 23; }
-    if (blk.space.held != orig_held)              { ret 13; }
+    if (blk.space.held != orig_held)                { ret 13; }
 
     val probe: opt[usize] = R.take(?blk.space, orig_extent, 256);
     if (sel probe.none) { ret 14; }
@@ -11015,12 +11015,12 @@ test frame_failure__release_waits_for_older_pending_frame {
     if (!bd1.allocate(bd1.context, ?d1.allocator, ?buf1)) { ret 2; }
     fm.end_res = vk.ERROR_OUT_OF_HOST_MEMORY;
     bd1.release(bd1.context, ?buf1);
-    if (fm_wait_count(d1.frames[0].fence) != 1) { ret 3; }
+    if (fm_wait_count(d1.frames[0].fence) != 1)                       { ret 3; }
     if (fm.wait_calls != 1 || fm_wait_count(d1.frames[1].fence) != 0) { ret 7; }
-    if (settle(d1))                             { ret 4; }
-    if (fm.destroy_buf_calls != 1)              { ret 5; }
+    if (settle(d1))                                                   { ret 4; }
+    if (fm.destroy_buf_calls != 1)                                    { ret 5; }
     bd1.close(bd1.context);
-    if (fm.destroy_dev_calls != 1)              { ret 6; }
+    if (fm.destroy_dev_calls != 1) { ret 6; }
 
     # Case B: submit failure still waits for older pending frame and retains buffer until close
     fm = FailureMock{next_handle: 0xa00};
@@ -11035,13 +11035,13 @@ test frame_failure__release_waits_for_older_pending_frame {
     if (!bd2.allocate(bd2.context, ?d2.allocator, ?buf2)) { ret 11; }
     fm.submit_res = vk.ERROR_OUT_OF_DEVICE_MEMORY;
     bd2.release(bd2.context, ?buf2);
-    if (fm_wait_count(d2.frames[0].fence) != 1) { ret 12; }
+    if (fm_wait_count(d2.frames[0].fence) != 1)                       { ret 12; }
     if (fm.wait_calls != 1 || fm_wait_count(d2.frames[1].fence) != 0) { ret 17; }
-    if (settle(d2))                             { ret 13; }
-    if (fm.destroy_buf_calls != 0)              { ret 14; }
+    if (settle(d2))                                                   { ret 13; }
+    if (fm.destroy_buf_calls != 0)                                    { ret 14; }
     bd2.close(bd2.context);
-    if (fm.destroy_buf_calls != 1)              { ret 15; }
-    if (fm.destroy_dev_calls != 1)              { ret 16; }
+    if (fm.destroy_buf_calls != 1) { ret 15; }
+    if (fm.destroy_dev_calls != 1) { ret 16; }
 }
 
 test frame_failure__wait_and_reset_failures_distinguished {
@@ -11049,7 +11049,7 @@ test frame_failure__wait_and_reset_failures_distinguished {
     fm = FailureMock{next_handle: 0xb00};
     var d1: *Device = nil;
     if (!make_failure_device(?d1)) { ret 1; }
-    var bd1: B.Device = make_backend_device(d1);
+    var bd1:  B.Device = make_backend_device(d1);
     var buf1: B.Buffer = B.Buffer{device: ?bd1, dtype: B.DType.single{}, bytes: 64};
     if (!bd1.allocate(bd1.context, ?d1.allocator, ?buf1)) { ret 2; }
     d1.frames[0].recording = 0;
@@ -11057,16 +11057,16 @@ test frame_failure__wait_and_reset_failures_distinguished {
     var i: u32 = 0;
     for (i < FRAMES) {
         d1.frames[i].pending = 1;
-        i = i + 1;
+        i                    = i + 1;
     }
     d1.current           = 0;
     fm.wait_fence_target = d1.frames[0].fence;
     fm.wait_res          = vk.ERROR_OUT_OF_HOST_MEMORY;
-    if (settle(d1))                             { ret 3; }
-    if (fm_wait_count(d1.frames[0].fence) != 1) { ret 4; }
-    if (fm_wait_count(d1.frames[1].fence) != 1) { ret 5; }
-    if (fm_wait_count(d1.frames[2].fence) != 1) { ret 6; }
-    if (!d1.frames[0].pending)                  { ret 7; }
+    if (settle(d1))                                   { ret 3; }
+    if (fm_wait_count(d1.frames[0].fence) != 1)       { ret 4; }
+    if (fm_wait_count(d1.frames[1].fence) != 1)       { ret 5; }
+    if (fm_wait_count(d1.frames[2].fence) != 1)       { ret 6; }
+    if (!d1.frames[0].pending)                        { ret 7; }
     if (d1.frames[1].pending || d1.frames[2].pending) { ret 8; }
 
     bd1.release(bd1.context, ?buf1);
@@ -11076,9 +11076,9 @@ test frame_failure__wait_and_reset_failures_distinguished {
     val idle_before: u32 = fm.wait_idle_calls;
     fm.wait_idle_res = vk.ERROR_OUT_OF_HOST_MEMORY;
     bd1.close(bd1.context);
-    if (fm.wait_idle_calls != idle_before + 1)                    { ret 17; }
-    if (fm.destroy_buf_calls != 0 || fm.destroy_dev_calls != 0)   { ret 10; }
-    if (fm.free_mem_calls != 0)                                   { ret 18; }
+    if (fm.wait_idle_calls != idle_before + 1)                                                    { ret 17; }
+    if (fm.destroy_buf_calls != 0 || fm.destroy_dev_calls != 0)                                   { ret 10; }
+    if (fm.free_mem_calls != 0)                                                                   { ret 18; }
     if (fm.destroy_pool_calls != 0 || fm.destroy_dpool_calls != 0 || fm.destroy_fence_calls != 0) { ret 11; }
 
     # transient wait failure recovers when wait succeeds, freeing retained buffer before close
@@ -11096,7 +11096,7 @@ test frame_failure__wait_and_reset_failures_distinguished {
     fm = FailureMock{next_handle: 0xc00};
     var d2: *Device = nil;
     if (!make_failure_device(?d2)) { ret 20; }
-    var bd2: B.Device = make_backend_device(d2);
+    var bd2:  B.Device = make_backend_device(d2);
     var buf2: B.Buffer = B.Buffer{device: ?bd2, dtype: B.DType.single{}, bytes: 64};
     if (!bd2.allocate(bd2.context, ?d2.allocator, ?buf2)) { ret 21; }
     d2.frames[0].recording = 0;
@@ -11110,13 +11110,13 @@ test frame_failure__wait_and_reset_failures_distinguished {
     if (d2.frames[0].pending)         { ret 23; }
     if (begin(d2))                    { ret 24; }
     bd2.release(bd2.context, ?buf2);
-    if (fm.destroy_buf_calls != 1)    { ret 25; }
+    if (fm.destroy_buf_calls != 1) { ret 25; }
 
     fm.reset_res = vk.SUCCESS;
     if (!B.sync(?bd2) || bd2.pending) { ret 26; }
     if (!begin(d2))                   { ret 27; }
     bd2.close(bd2.context);
-    if (fm.destroy_dev_calls != 1)    { ret 28; }
+    if (fm.destroy_dev_calls != 1) { ret 28; }
 }
 
 test frame_failure__device_loss_blocks_waits_and_tears_down {
@@ -11134,8 +11134,8 @@ test frame_failure__device_loss_blocks_waits_and_tears_down {
     fm.submit_res    = vk.ERROR_DEVICE_LOST;
     fm.wait_idle_res = vk.ERROR_DEVICE_LOST;
 
-    if (settle(d1))           { ret 3; }
-    if (fm.wait_calls != 0)   { ret 4; }
+    if (settle(d1))             { ret 3; }
+    if (fm.wait_calls != 0)     { ret 4; }
     if (begin(d1) || flush(d1)) { ret 5; }
 
     bd1.release(bd1.context, ?buf1);
@@ -11154,7 +11154,7 @@ test frame_failure__device_loss_blocks_waits_and_tears_down {
     if (!make_failure_device(?d2)) { ret 20; }
     d2.staging.buffer = 0x777::usize:~ptr;
     d2.staging.mapped = ?fm.fake_mem[0];
-    var bd2: B.Device = make_backend_device(d2);
+    var bd2:  B.Device = make_backend_device(d2);
     var buf2: B.Buffer = B.Buffer{device: ?bd2, dtype: B.DType.single{}, bytes: 64};
     if (!bd2.allocate(bd2.context, ?d2.allocator, ?buf2)) { ret 21; }
     d2.frames[0].recording = 0;
